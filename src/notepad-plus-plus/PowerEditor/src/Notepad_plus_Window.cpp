@@ -161,6 +161,9 @@ void Notepad_plus_Window::init(HINSTANCE hInst, HWND parent, const TCHAR *cmdLin
 			return;
 		_startupTimer = 0;
 	}
+	// finishStartup owns its activation guard. Release the creation guard so
+	// a normal full-window launch can activate when that inner guard finishes.
+	noActivate.finish();
 	finishStartup();
 }
 
