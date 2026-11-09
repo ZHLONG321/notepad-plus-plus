@@ -1271,13 +1271,6 @@ namespace NppDarkMode
 
 			auto holdPen = static_cast<HPEN>(::SelectObject(hdc, NppDarkMode::getEdgePen()));
 
-			HRGN holdClip = CreateRectRgn(0, 0, 0, 0);
-			if (1 != GetClipRgn(hdc, holdClip))
-			{
-				DeleteObject(holdClip);
-				holdClip = nullptr;
-			}
-
 			HFONT hFont = reinterpret_cast<HFONT>(SendMessage(hWnd, WM_GETFONT, 0, 0));
 			auto hOldFont = SelectObject(hdc, hFont);
 
@@ -1305,9 +1298,9 @@ namespace NppDarkMode
 					Polyline(hdc, edges, _countof(edges));
 					rcItem.right -= 1;
 
-					HRGN hClip = CreateRectRgnIndirect(&rcItem);
-
-					SelectClipRgn(hdc, hClip);
+					// Keep clipping in logical coordinates when the paint buffer is offset.
+					const int savedDC = ::SaveDC(hdc);
+					::IntersectClipRect(hdc, rcItem.left, rcItem.top, rcItem.right, rcItem.bottom);
 
 					SetTextColor(hdc, (bHot || (i == nSelTab) ) ? NppDarkMode::getTextColor() : NppDarkMode::getDarkerTextColor());
 
@@ -1338,20 +1331,11 @@ namespace NppDarkMode
 
 					DrawText(hdc, label, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-					DeleteObject(hClip);
-
-					SelectClipRgn(hdc, holdClip);
+					::RestoreDC(hdc, savedDC);
 				}
 			}
 
 			SelectObject(hdc, hOldFont);
-
-			SelectClipRgn(hdc, holdClip);
-			if (holdClip)
-			{
-				DeleteObject(holdClip);
-				holdClip = nullptr;
-			}
 
 			SelectObject(hdc, holdPen);
 

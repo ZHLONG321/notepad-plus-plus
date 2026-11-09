@@ -906,13 +906,6 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 			auto holdPen = static_cast<HPEN>(::SelectObject(hdc, NppDarkMode::getEdgePen()));
 
-			HRGN holdClip = CreateRectRgn(0, 0, 0, 0);
-			if (1 != GetClipRgn(hdc, holdClip))
-			{
-				DeleteObject(holdClip);
-				holdClip = nullptr;
-			}
-
 			int topBarHeight = NppParameters::getInstance()._dpiManager.scaleX(4);
 
 			int nTabs = TabCtrl_GetItemCount(hwnd);
@@ -964,23 +957,15 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 						dis.rcItem.right -= 1;
 					}
 
-					HRGN hClip = CreateRectRgnIndirect(&dis.rcItem);
-
-					SelectClipRgn(hdc, hClip);
+					// Buffered painting can move the DC origin for a partial update.
+					// IntersectClipRect uses the same logical coordinates as the drawing.
+					const int savedDC = ::SaveDC(hdc);
+					::IntersectClipRect(hdc, dis.rcItem.left, dis.rcItem.top, dis.rcItem.right, dis.rcItem.bottom);
 
 					drawItem(&dis, true);
 
-					DeleteObject(hClip);
-
-					SelectClipRgn(hdc, holdClip);
+					::RestoreDC(hdc, savedDC);
 				}
-			}
-
-			SelectClipRgn(hdc, holdClip);
-			if (holdClip)
-			{
-				DeleteObject(holdClip);
-				holdClip = nullptr;
 			}
 
 			SelectObject(hdc, holdPen);
