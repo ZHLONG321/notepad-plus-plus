@@ -611,14 +611,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 				paramData.lpData = &dto;
 				paramData.cbData = sizeof(dto);
 
-				COPYDATASTRUCT fileNamesData;
-				fileNamesData.dwData = COPYDATA_FILENAMES;
-				fileNamesData.lpData = (void *)quotFileName.c_str();
-				fileNamesData.cbData = long(quotFileName.length() + 1)*(sizeof(TCHAR));
-
 				::SendMessage(hNotepad_plus, WM_COPYDATA, reinterpret_cast<WPARAM>(hInstance), reinterpret_cast<LPARAM>(&paramData));
-				::SendMessage(hNotepad_plus, WM_COPYDATA, reinterpret_cast<WPARAM>(hInstance), reinterpret_cast<LPARAM>(&fileNamesData));
 			}
+			// An empty file list is also a launch request. The running window
+			// decides whether its current mode should open a fresh page.
+			COPYDATASTRUCT fileNamesData;
+			fileNamesData.dwData = COPYDATA_FILENAMES;
+			fileNamesData.lpData = (void *)quotFileName.c_str();
+			fileNamesData.cbData = long(quotFileName.length() + 1)*(sizeof(TCHAR));
+			::SendMessage(hNotepad_plus, WM_COPYDATA, reinterpret_cast<WPARAM>(hInstance), reinterpret_cast<LPARAM>(&fileNamesData));
 			return 0;
         }
 	}

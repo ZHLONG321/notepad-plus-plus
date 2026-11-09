@@ -754,6 +754,15 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		case WM_COPYDATA:
 		{
 			COPYDATASTRUCT *pCopyData = reinterpret_cast<COPYDATASTRUCT *>(lParam);
+			auto openFiles = [&](const wchar_t* filenames) {
+				if (!*filenames)
+				{
+					if (nppParam.getNppGUI()._simpleMode)
+						fileNew();
+				}
+				else
+					loadCommandlineParams(filenames, &nppParam.getCmdLineParams());
+			};
 
 			switch (pCopyData->dwData)
 			{
@@ -780,18 +789,16 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 				case COPYDATA_FILENAMESA:
 				{
 					char *fileNamesA = static_cast<char *>(pCopyData->lpData);
-					const CmdLineParamsDTO & cmdLineParams = nppParam.getCmdLineParams();
 					WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
 					const wchar_t *fileNamesW = wmc.char2wchar(fileNamesA, CP_ACP);
-					loadCommandlineParams(fileNamesW, &cmdLineParams);
+					openFiles(fileNamesW);
 					break;
 				}
 
 				case COPYDATA_FILENAMESW:
 				{
 					wchar_t *fileNamesW = static_cast<wchar_t *>(pCopyData->lpData);
-					const CmdLineParamsDTO & cmdLineParams = nppParam.getCmdLineParams();
-					loadCommandlineParams(fileNamesW, &cmdLineParams);
+					openFiles(fileNamesW);
 					break;
 				}
 			}

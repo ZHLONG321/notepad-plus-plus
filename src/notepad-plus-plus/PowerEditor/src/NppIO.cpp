@@ -172,13 +172,9 @@ bool Notepad_plus::prepareStartupDocument(const TCHAR* commandLine, const CmdLin
 	// they need the complete command owner before accepting edits.
 	if (params._isSessionFile || !params._easterEggName.empty())
 		return false;
-	const sessionFileInfo* selected = nullptr;
 	generic_string filename;
-	int encoding = -1;
-	const TCHAR* backup = nullptr;
-	FILETIME timestamp = {};
-	if (gui._rememberLastSession && !params._isNoSession && !settings.getSession()._subViewFiles.empty() &&
-		settings.getSession()._activeView == SUB_VIEW)
+	if (names.size() && !params._openFoldersAsWorkspace && gui._rememberLastSession &&
+		!params._isNoSession && !settings.getSession()._subViewFiles.empty() && settings.getSession()._activeView == SUB_VIEW)
 		_startupDocumentView = SUB_VIEW;
 	if (names.size() && !params._openFoldersAsWorkspace)
 	{
@@ -195,26 +191,21 @@ bool Notepad_plus::prepareStartupDocument(const TCHAR* commandLine, const CmdLin
 	}
 	else if (gui._rememberLastSession && !params._isNoSession)
 	{
+		// Start with the existing empty editor. Reserve a fresh untitled name so
+		// restoring a saved scratch document cannot mistake this page for it.
 		const auto& session = settings.getSession();
-		_startupDocumentView = session._activeView == SUB_VIEW && !session._subViewFiles.empty() ? SUB_VIEW : MAIN_VIEW;
-		const auto& files = _startupDocumentView == MAIN_VIEW ? session._mainViewFiles : session._subViewFiles;
-		const size_t index = _startupDocumentView == MAIN_VIEW ? session._activeMainIndex : session._activeSubIndex;
-		if (!files.empty())
-		{
-			if (index >= files.size())
-				return false;
-			selected = &files[index];
-			filename = selected->_fileName;
-			encoding = selected->_encoding;
-			if (gui.isSnapshotMode() && ::PathFileExists(selected->_backupFilePath.c_str()))
-			{
-				backup = selected->_backupFilePath.c_str();
-				timestamp = selected->_originalFileLastModifTimestamp;
-			}
-			if (filename.size() >= MAX_PATH - 1 || isFileSession(filename.c_str()) || isFileWorkspace(filename.c_str()) ||
-				(!backup && (!::PathFileExists(filename.c_str()) || ::PathIsDirectory(filename.c_str()))))
-				return false;
-		}
+		const auto prefix = settings.getNativeLangSpeaker()->getLocalizedStrFromID("tab-untitled-string", UNTITLED_STR);
+		size_t number = 1;
+		generic_string title;
+		auto isReserved = [&](const sessionFileInfo& file) {
+			return ::lstrcmpi(title.c_str(), file._fileName.c_str()) == 0;
+		};
+		do {
+			title = prefix + std::to_wstring(number++);
+		} while (std::any_of(session._mainViewFiles.begin(), session._mainViewFiles.end(), isReserved) ||
+			std::any_of(session._subViewFiles.begin(), session._subViewFiles.end(), isReserved));
+		auto blank = _mainEditView.getCurrentBuffer();
+		blank->setFileName(title.c_str(), blank->getLangType());
 	}
 	_pEditView = _startupDocumentView == MAIN_VIEW ? &_mainEditView : &_subEditView;
 	_pNonEditView = _startupDocumentView == MAIN_VIEW ? &_subEditView : &_mainEditView;
@@ -222,44 +213,20 @@ bool Notepad_plus::prepareStartupDocument(const TCHAR* commandLine, const CmdLin
 	_mainWindowStatus = static_cast<UCHAR>(_startupDocumentView == MAIN_VIEW ? WindowMainActive : WindowSubActive);
 	if (!filename.empty())
 	{
-		if (encoding == -1)
-			encoding = getHtmlXmlEncoding(filename.c_str());
-		BufferID loaded = MainFileManager.loadFile(filename.c_str(), NULL, encoding, backup, timestamp);
+		const int encoding = getHtmlXmlEncoding(filename.c_str());
+		BufferID loaded = MainFileManager.loadFile(filename.c_str(), NULL, encoding);
 		if (loaded == BUFFER_INVALID)
 			return false;
 		MainFileManager.addBufferReference(loaded, _pEditView);
-		if (selected)
-		{
-			loaded->setPosition(*selected, _pEditView);
-			loaded->setMapPosition(selected->_mapPos);
-			loaded->setHeaderLineState(selected->_foldStates, _pEditView);
-			const int language = getLangFromMenuName(selected->_langName.c_str());
-			if (language && language != IDM_LANG_USER)
-				loaded->setLangType(menuID2LangType(language));
-			else if (settings.getULCFromName(selected->_langName.c_str()))
-				loaded->setLangType(L_USER, selected->_langName.c_str());
-			loaded->setUserReadOnly(selected->_isUserReadOnly);
-		}
-		else
-		{
-			loaded->setUserReadOnly(params._isReadOnly);
-			if (!params._udlName.empty())
-				loaded->setLangType(L_USER, params._udlName.c_str());
-			else if (params._langType != L_EXTERNAL && params._langType < settings.L_END)
-				loaded->setLangType(params._langType);
-		}
+		loaded->setUserReadOnly(params._isReadOnly);
+		if (!params._udlName.empty())
+			loaded->setLangType(L_USER, params._udlName.c_str());
+		else if (params._langType != L_EXTERNAL && params._langType < settings.L_END)
+			loaded->setLangType(params._langType);
 		const BufferID initial = _pEditView->getCurrentBufferID();
 		_pEditView->activateBuffer(loaded);
 		MainFileManager.closeBuffer(initial, _pEditView);
-		if (backup)
-		{
-			loaded->setLoadedDirty(true);
-			loaded->setDirty(true);
-		}
-		if (selected)
-			for (auto line : selected->_marks)
-				_pEditView->execute(SCI_MARKERADD, line, MARK_BOOKMARK);
-		else if (params._pos2go >= 0 || params._line2go >= 0)
+		if (params._pos2go >= 0 || params._line2go >= 0)
 		{
 			auto pos = params._pos2go;
 			if (pos > 0)
@@ -2462,6 +2429,10 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 		switchEditViewTo(static_cast<int32_t>(session._activeView));
 	else
 		switchEditViewTo(MAIN_VIEW);
+
+	// Session selection must not replace the page already accepting input.
+	if (progress)
+		yieldToInput();
 
 	if (canHideView(otherView()))
 		hideView(otherView());

@@ -4105,7 +4105,7 @@ bool Notepad_plus::canHideView(int whichOne)
 		return false;	//cannot hide only window
 	DocTabView * tabToCheck = (whichOne == MAIN_VIEW)?&_mainDocTab:&_subDocTab;
 	Buffer * buf = MainFileManager.getBufferByID(tabToCheck->getBufferByIndex(0));
-	bool canHide = ((tabToCheck->nbItem() == 1) && !buf->isDirty() && buf->isUntitled());
+	bool canHide = ((tabToCheck->nbItem() == 1) && !buf->isDirty() && buf->isUntitled() && buf != _startupDocument);
 	return canHide;
 }
 
@@ -4143,7 +4143,7 @@ void Notepad_plus::loadBufferIntoView(BufferID id, int whichOne, bool dontClose)
 	{
 		idToClose = tabToOpen->getBufferByIndex(0);
 		Buffer * buf = MainFileManager.getBufferByID(idToClose);
-		if (buf->isDirty() || !buf->isUntitled())
+		if (buf->isDirty() || !buf->isUntitled() || idToClose == _startupDocument)
 		{
 			idToClose = BUFFER_INVALID;
 		}
