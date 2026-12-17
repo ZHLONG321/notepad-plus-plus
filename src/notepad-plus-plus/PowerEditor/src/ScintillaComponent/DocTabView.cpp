@@ -42,7 +42,7 @@ TCITEM makeBufferItem(Buffer* buffer, int mask, TCHAR* encodedLabel, bool includ
 		item.iImage = buffer->isDirty() ? UNSAVED_IMG_INDEX : SAVED_IMG_INDEX;
 		if (buffer->isMonitoringOn())
 			item.iImage = MONITORING_IMG_INDEX;
-		else if (buffer->isReadOnly())
+		else if (buffer->isReadOnly() && !buffer->page())
 			item.iImage = REDONLY_IMG_INDEX;
 	}
 	if (mask & BufferChangeFilename)
@@ -219,6 +219,37 @@ void DocTabView::reSizeTo(RECT & rc)
 		rc.bottom -= (borderWidth * 2);
 		_pView->reSizeTo(rc);
 	}
+	_pageRect = rc;
+	if (auto buffer = _pView->getCurrentBuffer())
+	{
+		auto page = buffer->page();
+		if (page && page->visible(_pView->getHSelf()))
+			positionPage(*page, false);
+	}
 	SendMessage(_hParent, NPPM_INTERNAL_UPDATECLICKABLELINKS, reinterpret_cast<WPARAM>(_pView), 0);
 }
 
+
+
+void DocTabView::syncPage(bool showView)
+{
+	auto buffer = _pView->getCurrentBuffer();
+	auto page = buffer ? buffer->page() : nullptr;
+	if (!showView || !page)
+	{
+		_pView->display(showView);
+		return;
+	}
+
+	_pView->display(true);
+	positionPage(*page, true);
+}
+
+void DocTabView::positionPage(DocumentPage& page, bool show) const
+{
+	HWND window = page.window(_pView->getHSelf(), _hParent, _hInst);
+	// The tab control also covers the document area. Show the page above it
+	// without activating the host, and leave sibling order alone on resize.
+	const UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_NOZORDER);
+	::SetWindowPos(window, HWND_TOP, _pageRect.left, _pageRect.top, _pageRect.right, _pageRect.bottom, flags);
+}

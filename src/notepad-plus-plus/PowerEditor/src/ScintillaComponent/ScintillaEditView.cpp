@@ -2035,6 +2035,7 @@ void ScintillaEditView::activateBuffer(BufferID buffer)
 	if (buffer == _currentBuffer)
 		return;
 	Buffer * newBuf = MainFileManager.getBufferByID(buffer);
+	if (_currentBuffer && _currentBuffer->page()) _currentBuffer->page()->hide(_hSelf);
 
 	// before activating another document, we get the current position
 	// from the Scintilla view then save it to the current document

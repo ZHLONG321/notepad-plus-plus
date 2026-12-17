@@ -635,6 +635,7 @@ void Notepad_plus_Window::presentStartupWindow(bool editorOnly)
 
 bool Notepad_plus_Window::isDlgsMsg(MSG *msg) const
 {
+	if (_notepad_plus_plus_core.translatePageMessage(*msg)) return true;
 	for (size_t i = 0, len = _notepad_plus_plus_core._hModelessDlgs.size(); i < len; ++i)
 	{
 		if (_notepad_plus_plus_core.processIncrFindAccel(msg))

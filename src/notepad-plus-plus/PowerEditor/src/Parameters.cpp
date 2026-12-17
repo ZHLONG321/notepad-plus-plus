@@ -2108,6 +2108,7 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 			int index2 = 0;
 			TiXmlElement *actIndex = viewRoots[k]->ToElement();
 			str = actIndex->Attribute(TEXT("activeIndex"), &index2);
+			if (actIndex->Attribute(TEXT("activePageIndex"), &index2)) str = TEXT("page");
 			if (str)
 			{
 				if (k == 0)
@@ -2115,10 +2116,36 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 				else // k == 1
 					session._activeSubIndex = index2;
 			}
-			for (TiXmlNode *childNode = viewRoots[k]->FirstChildElement(TEXT("File"));
+			for (TiXmlNode *childNode = viewRoots[k]->FirstChildElement();
 				childNode ;
-				childNode = childNode->NextSibling(TEXT("File")) )
+				childNode = childNode->NextSiblingElement())
 			{
+				if (lstrcmp(childNode->Value(), TEXT("Page")) == 0)
+				{
+					const TCHAR* type = childNode->ToElement()->Attribute(TEXT("type"));
+					const TCHAR* identity = childNode->ToElement()->Attribute(TEXT("identity"));
+					if (type && identity)
+					{
+						sessionFileInfo page(identity);
+						page._pageType = type;
+						for (auto node = childNode->FirstChildElement(TEXT("Document")); node; node = node->NextSiblingElement(TEXT("Document"))) {
+							const auto filename = node->Attribute(TEXT("filename"));
+							if (!filename) continue;
+							PageFileState file; file.path = filename;
+							if (auto backup = node->Attribute(TEXT("backupFilePath"))) file.backup = backup;
+							node->Attribute(TEXT("encoding"), &file.encoding);
+							file.readOnly = node->Attribute(TEXT("userReadOnly")) && lstrcmp(node->Attribute(TEXT("userReadOnly")), TEXT("yes")) == 0;
+							int32_t low = 0, high = 0;
+							node->Attribute(TEXT("originalFileLastModifTimestamp"), &low);
+							node->Attribute(TEXT("originalFileLastModifTimestampHigh"), &high);
+							file.timestamp = {static_cast<DWORD>(low), static_cast<DWORD>(high)};
+							page._pageFiles.push_back(std::move(file));
+						}
+						(k == 0 ? session._mainViewFiles : session._subViewFiles).push_back(page);
+					}
+					continue;
+				}
+				if (lstrcmp(childNode->Value(), TEXT("File")) != 0) continue;
 				const TCHAR *fileName = (childNode->ToElement())->Attribute(TEXT("filename"));
 				if (fileName)
 				{
@@ -2170,7 +2197,7 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 					const TCHAR *encStr = (childNode->ToElement())->Attribute(TEXT("encoding"), &encoding);
 					const TCHAR *backupFilePath = (childNode->ToElement())->Attribute(TEXT("backupFilePath"));
 
-					FILETIME fileModifiedTimestamp;
+					FILETIME fileModifiedTimestamp{};
 					(childNode->ToElement())->Attribute(TEXT("originalFileLastModifTimestamp"), reinterpret_cast<int32_t*>(&fileModifiedTimestamp.dwLowDateTime));
 					(childNode->ToElement())->Attribute(TEXT("originalFileLastModifTimestampHigh"), reinterpret_cast<int32_t*>(&fileModifiedTimestamp.dwHighDateTime));
 
@@ -2180,6 +2207,7 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 						isUserReadOnly = _wcsicmp(TEXT("yes"), boolStrReadOnly) == 0;
 
 					sessionFileInfo sfi(fileName, langName, encStr ? encoding : -1, isUserReadOnly, position, backupFilePath, fileModifiedTimestamp, mapPosition);
+					sfi._pageDocument = childNode->ToElement()->Attribute(TEXT("pageDocument")) != nullptr;
 
 					for (TiXmlNode *markNode = childNode->FirstChildElement(TEXT("Mark"));
 						markNode ;
@@ -3231,11 +3259,42 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 
 		for (size_t k = 0; k < nbElem ; ++k)
 		{
-			(viewElems[k].viewNode->ToElement())->SetAttribute(TEXT("activeIndex"), static_cast<int32_t>(viewElems[k].activeIndex));
 			vector<sessionFileInfo> & viewSessionFiles = *(viewElems[k].viewFiles);
+			// Public builds read only File elements. Keep their selected-file
+			// index separate from our mixed file/page tab index.
+			size_t filesBeforeActive = 0, fileCount = 0;
+			bool hasPages = false;
+			for (size_t i = 0; i < viewSessionFiles.size(); ++i)
+			{
+				if (viewSessionFiles[i]._pageType.empty())
+				{
+					++fileCount;
+					if (i < viewElems[k].activeIndex) ++filesBeforeActive;
+				}
+				else hasPages = true;
+			}
+			size_t publicIndex = fileCount ? (std::min)(filesBeforeActive, fileCount - 1) : 0;
+			viewElems[k].viewNode->ToElement()->SetAttribute(TEXT("activeIndex"), static_cast<int32_t>(publicIndex));
+			if (hasPages) viewElems[k].viewNode->ToElement()->SetAttribute(TEXT("activePageIndex"), static_cast<int32_t>(viewElems[k].activeIndex));
 
 			for (size_t i = 0, len = viewElems[k].viewFiles->size(); i < len ; ++i)
 			{
+				if (!viewSessionFiles[i]._pageType.empty())
+				{
+					auto page = viewElems[k].viewNode->InsertEndChild(TiXmlElement(TEXT("Page")))->ToElement();
+					page->SetAttribute(TEXT("type"), viewSessionFiles[i]._pageType.c_str());
+					page->SetAttribute(TEXT("identity"), viewSessionFiles[i]._fileName.c_str());
+					for (const auto& file : viewSessionFiles[i]._pageFiles) {
+						auto node = page->InsertEndChild(TiXmlElement(TEXT("Document")))->ToElement();
+						node->SetAttribute(TEXT("filename"), file.path.c_str());
+						node->SetAttribute(TEXT("backupFilePath"), file.backup.c_str());
+						node->SetAttribute(TEXT("encoding"), file.encoding);
+						node->SetAttribute(TEXT("userReadOnly"), file.readOnly ? TEXT("yes") : TEXT("no"));
+						node->SetAttribute(TEXT("originalFileLastModifTimestamp"), static_cast<int32_t>(file.timestamp.dwLowDateTime));
+						node->SetAttribute(TEXT("originalFileLastModifTimestampHigh"), static_cast<int32_t>(file.timestamp.dwHighDateTime));
+					}
+					continue;
+				}
 				TiXmlNode *fileNameNode = viewElems[k].viewNode->InsertEndChild(TiXmlElement(TEXT("File")));
 
 				(fileNameNode->ToElement())->SetAttribute(TEXT("firstVisibleLine"), viewSessionFiles[i]._firstVisibleLine);
@@ -3278,6 +3337,25 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 					size_t foldLine = viewSessionFiles[i]._foldStates[j];
 					TiXmlNode *foldNode = fileNameNode->InsertEndChild(TiXmlElement(TEXT("Fold")));
 					foldNode->ToElement()->SetAttribute(TEXT("line"), static_cast<int32_t>(foldLine));
+				}
+			}
+		}
+
+		// Public Notepad++ ignores Page nodes. Give it ordinary File entries
+		// for documents otherwise held only by a page, including their backups.
+		// The custom reader skips one only after its working document has been restored.
+		std::vector<generic_string> publicFiles;
+		for (const auto* files : {&session._mainViewFiles, &session._subViewFiles})
+			for (const auto& file : *files) if (file._pageType.empty()) publicFiles.push_back(file._fileName);
+		for (size_t view = 0; view < nbElem; ++view) {
+			for (auto page = viewElems[view].viewNode->FirstChildElement(TEXT("Page")); page; page = page->NextSiblingElement(TEXT("Page"))) {
+				for (auto document = page->FirstChildElement(TEXT("Document")); document; document = document->NextSiblingElement(TEXT("Document"))) {
+					const TCHAR* filename = document->Attribute(TEXT("filename"));
+					if (!filename || std::find(publicFiles.begin(), publicFiles.end(), filename) != publicFiles.end()) continue;
+					publicFiles.push_back(filename);
+					auto file = viewElems[view].viewNode->InsertEndChild(*document)->ToElement();
+					file->SetValue(TEXT("File"));
+					file->SetAttribute(TEXT("pageDocument"), TEXT("yes"));
 				}
 			}
 		}

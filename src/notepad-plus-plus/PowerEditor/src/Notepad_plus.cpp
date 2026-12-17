@@ -4041,6 +4041,9 @@ void Notepad_plus::showView(int whichOne)
 
 	//Send sizing info to make windows fit
 	::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
+	auto& tabs = whichOne == MAIN_VIEW ? _mainDocTab : _subDocTab;
+	if (tabs.getScintillaEditView()->getCurrentBuffer()->page())
+		tabs.syncPage(true);
 }
 
 bool Notepad_plus::viewVisible(int whichOne)
@@ -4105,7 +4108,7 @@ bool Notepad_plus::canHideView(int whichOne)
 		return false;	//cannot hide only window
 	DocTabView * tabToCheck = (whichOne == MAIN_VIEW)?&_mainDocTab:&_subDocTab;
 	Buffer * buf = MainFileManager.getBufferByID(tabToCheck->getBufferByIndex(0));
-	bool canHide = ((tabToCheck->nbItem() == 1) && !buf->isDirty() && buf->isUntitled() && buf != _startupDocument);
+	bool canHide = ((tabToCheck->nbItem() == 1) && !buf->page() && !buf->isDirty() && buf->isUntitled() && buf != _startupDocument);
 	return canHide;
 }
 
@@ -4116,7 +4119,7 @@ bool Notepad_plus::isEmpty()
 	DocTabView * tabToCheck = (_mainWindowStatus & WindowMainActive) ? &_mainDocTab : &_subDocTab;
 	
 	Buffer * buf = MainFileManager.getBufferByID(tabToCheck->getBufferByIndex(0));
-	bool isEmpty = ((tabToCheck->nbItem() == 1) && !buf->isDirty() && buf->isUntitled());
+	bool isEmpty = ((tabToCheck->nbItem() == 1) && !buf->page() && !buf->isDirty() && buf->isUntitled());
 	return isEmpty;
 }
 
@@ -4143,7 +4146,7 @@ void Notepad_plus::loadBufferIntoView(BufferID id, int whichOne, bool dontClose)
 	{
 		idToClose = tabToOpen->getBufferByIndex(0);
 		Buffer * buf = MainFileManager.getBufferByID(idToClose);
-		if (buf->isDirty() || !buf->isUntitled() || idToClose == _startupDocument)
+		if (buf->page() || buf->isDirty() || !buf->isUntitled() || idToClose == _startupDocument)
 		{
 			idToClose = BUFFER_INVALID;
 		}
@@ -4181,7 +4184,7 @@ bool Notepad_plus::removeBufferFromView(BufferID id, int whichOne)
 	//Cannot close doc if last and clean
 	if (tabToClose->nbItem() == 1)
 	{
-		if (!buf->isDirty() && buf->isUntitled())
+		if (!buf->page() && !buf->isDirty() && buf->isUntitled())
 		{
 			return false;
 		}
@@ -4251,7 +4254,9 @@ int Notepad_plus::switchEditViewTo(int gid)
 	if (currentView() == gid)
 	{
 		//make sure focus is ok, then leave
-		if (focusView)
+		const auto buffer = _pEditView->getCurrentBuffer();
+		auto currentPage = buffer ? buffer->page() : nullptr;
+		if (focusView && (!currentPage || !currentPage->contains(_pEditView->getHSelf(), ::GetFocus())))
 			_pEditView->getFocus();
 		return gid;
 	}
@@ -4474,6 +4479,12 @@ void Notepad_plus::docGotoAnotherEditView(FileTransferMode mode)
 bool Notepad_plus::activateBuffer(BufferID id, int whichOne)
 {
 	StartupTraceScope trace(L"document.activateBuffer");
+	ScintillaEditView& pageView = whichOne == MAIN_VIEW ? _mainEditView : _subEditView;
+	DocTabView& pageTabs = whichOne == MAIN_VIEW ? _mainDocTab : _subDocTab;
+	HWND oldFocus = ::GetFocus();
+	DocumentPage* oldPage = pageView.getCurrentBuffer()->page();
+	bool focusInView = oldFocus == pageView.getHSelf() || oldFocus == pageTabs.getHSelf() ||
+		(oldPage && oldPage->contains(pageView.getHSelf(), oldFocus));
 	NppGUI& nppGui = NppParameters::getInstance().getNppGUI();
 	bool isSnapshotMode = nppGui.isSnapshotMode();
 	if (isSnapshotMode)
@@ -4516,6 +4527,9 @@ bool Notepad_plus::activateBuffer(BufferID id, int whichOne)
 		performPostReload(whichOne);
 	}
 
+	// Session restore can select a document in a view that is still hidden.
+	if (oldPage || pBuf->page())
+		pageTabs.syncPage(viewVisible(whichOne));
 	notifyBufferActivated(id, whichOne);
 
 	bool isCurrBuffDetection = (nppGui._fileAutoDetection & cdEnabledNew) ? true : false;
@@ -4524,6 +4538,14 @@ bool Notepad_plus::activateBuffer(BufferID id, int whichOne)
 		// Buffer has been activated, now check for file modification
 		// If enabled for current buffer
 		pBuf->checkFileState();
+	}
+	if (focusInView && (oldPage || pBuf->page()) && whichOne == currentView())
+	{
+		// Keep keyboard input on the visible document when a page hides its focused child.
+		// getFocus() also enforces the background-startup restriction.
+		const HWND host = _pPublicInterface->getHSelf();
+		if (::GetActiveWindow() == host && ::IsWindowEnabled(host) && pageView.isVisible())
+			pageView.getFocus();
 	}
 	return true;
 }
@@ -5206,6 +5228,11 @@ bool Notepad_plus::switchToFile(BufferID id)
 	{
 		iView = otherView();
 	}
+	else if (id->hasPageDocumentReferences())
+	{
+		loadBufferIntoView(id, currentView());
+		i = _pDocTab->getIndexByBuffer(id);
+	}
 
 	if (i != -1)
 	{
@@ -5841,6 +5868,17 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 
 			Buffer * buf = MainFileManager.getBufferByID(bufID);
 
+			if (buf->page())
+			{
+				sessionFileInfo pageInfo(buf->page()->identity());
+				pageInfo._pageType = buf->page()->type();
+				for (auto document : buf->page()->documents()) {
+					pageInfo._pageFiles.push_back({document->getFullPathName(), document->getBackupFileName(),
+						document->getEncoding(), document->getUserReadOnly(), document->getLastModifiedTimestamp()});
+				}
+				viewFiles->push_back(pageInfo);
+				continue;
+			}
 			if (buf->isUntitled() && buf->docLength() == 0)
 				continue;
 
@@ -5977,6 +6015,7 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 
 	_mainEditView.bufferUpdated(buffer, mask);
 	_subEditView.bufferUpdated(buffer, mask);
+	notifyPageDocuments(buffer, mask);
 	_mainDocTab.bufferUpdated(buffer, mask);
 	_subDocTab.bufferUpdated(buffer, mask);
 
@@ -6056,8 +6095,10 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 				{
 					//close in both views, doing current view last since that has to remain opened
 					bool isSnapshotMode = nppGUI.isSnapshotMode();
+					bool hasPages = buffer->hasPageDocumentReferences();
 					doClose(buffer->getID(), otherView(), isSnapshotMode);
 					doClose(buffer->getID(), currentView(), isSnapshotMode);
+					if (hasPages) closePagesForDocument(buffer);
 					return;
 				}
 				break;
@@ -6529,7 +6570,7 @@ bool Notepad_plus::noOpenedDoc() const
 	{
 		BufferID buffer = _pDocTab->getBufferByIndex(0);
 		Buffer * buf = MainFileManager.getBufferByID(buffer);
-		if (!buf->isDirty() && buf->isUntitled())
+		if (!buf->page() && !buf->isDirty() && buf->isUntitled())
 			return true;
 	}
 	return false;

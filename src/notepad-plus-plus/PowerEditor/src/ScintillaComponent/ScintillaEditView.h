@@ -229,6 +229,19 @@ public:
 	};
 
 	void activateBuffer(BufferID buffer);
+	bool isVisible() const override {
+		return _currentBuffer && _currentBuffer->page() ? _currentBuffer->page()->visible(_hSelf) : Window::isVisible();
+	}
+	void display(bool show = true) const override {
+		Window::display(show && (!_currentBuffer || !_currentBuffer->page()));
+		if (!show && _currentBuffer && _currentBuffer->page()) _currentBuffer->page()->hide(_hSelf);
+	}
+	void getFocus() const {
+		if (_currentBuffer && _currentBuffer->page()) {
+			HWND window = _currentBuffer->page()->window(_hSelf, _hParent, _hInst);
+			if (StartupNoActivate::permitsFocus()) ::SetFocus(window);
+		} else Window::getFocus();
+	}
 
 	void getCurrentFoldStates(std::vector<size_t> & lineStateVector);
 	void syncFoldStateWith(const std::vector<size_t> & lineStateVectorNew);
@@ -550,8 +563,8 @@ public:
 	static LanguageName langNames[L_EXTERNAL+1];
 
 	void bufferUpdated(Buffer * buffer, int mask);
-	BufferID getCurrentBufferID() { return _currentBufferID; };
-	Buffer * getCurrentBuffer() { return _currentBuffer; };
+	BufferID getCurrentBufferID() const { return _currentBufferID; };
+	Buffer * getCurrentBuffer() const { return _currentBuffer; };
 	void setCurrentBuffer(Buffer *buf2set) { _currentBuffer = buf2set; };
 	void styleChange();
 

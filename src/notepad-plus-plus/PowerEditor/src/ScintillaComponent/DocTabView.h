@@ -88,6 +88,7 @@ public :
 	}
 
 	virtual void reSizeTo(RECT & rc);
+	void syncPage(bool showView);
 
 	const ScintillaEditView* getScintillaEditView() const {
 		return _pView;
@@ -95,6 +96,8 @@ public :
 
 private :
 	ScintillaEditView *_pView;
+	RECT _pageRect{};
+	void positionPage(DocumentPage& page, bool show) const;
 	static bool _hideTabBarStatus;
 
 	std::vector<IconList *> _pIconListVector;

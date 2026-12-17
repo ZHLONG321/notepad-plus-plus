@@ -1142,9 +1142,12 @@ bool ShortcutMapper::findKeyConflicts(__inout_opt generic_string * const keyConf
 
 	bool retIsConflict = false; //returns true when a conflict is found
 	NppParameters& nppParam = NppParameters::getInstance();
+	const auto& plugins = nppParam.getPluginCommandList();
+	const bool local = _currentState == STATE_PLUGIN && itemIndexToTest < plugins.size() && plugins[itemIndexToTest].isPageShortcut();
 
 	for (size_t gridState = STATE_MENU; gridState <= STATE_SCINTILLA; ++gridState)
 	{
+		if (local && gridState != STATE_PLUGIN) continue;
 		switch (gridState)
 		{
 			case STATE_MENU:
@@ -1255,7 +1258,7 @@ bool ShortcutMapper::findKeyConflicts(__inout_opt generic_string * const keyConf
 				size_t nbItems = vShortcuts.size();
 				for (size_t itemIndex = 0; itemIndex < nbItems; ++itemIndex)
 				{
-					if (!vShortcuts[itemIndex].isEnabled()) //no key assignment
+					if (!vShortcuts[itemIndex].isEnabled() || vShortcuts[itemIndex].isPageShortcut() != local)
 						continue;
 
 					if ((itemIndex == itemIndexToTest) && (gridState == static_cast<size_t>(_currentState))) //don't catch oneself

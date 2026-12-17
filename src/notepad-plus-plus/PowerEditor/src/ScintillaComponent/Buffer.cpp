@@ -96,8 +96,19 @@ void Buffer::doNotify(int mask)
 }
 
 
+void Buffer::setPage(std::shared_ptr<DocumentPage> page)
+{
+	_page = std::move(page);
+	_fullPathName = _page->title();
+	_fileName = &_fullPathName[0];
+	_isUserReadOnly = _isFileReadOnly = true;
+	_isDirty = false;
+	doNotify(BufferChangeFilename | BufferChangeReadonly);
+}
+
 void Buffer::setDirty(bool dirty)
 {
+	if (_page) return;
 	_isDirty = dirty;
 	doNotify(BufferChangeDirty);
 }
@@ -153,6 +164,7 @@ void Buffer::updateTimeStamp()
 // If the ext is not in the list, the defaultLang passed as argument will be set.
 void Buffer::setFileName(const TCHAR *fn, LangType defaultLang)
 {
+	if (_page) return;
 	NppParameters& nppParamInst = NppParameters::getInstance();
 	if (_fullPathName == fn)
 	{
@@ -215,7 +227,7 @@ bool Buffer::checkFileState() // returns true if the status has been changed (it
 	// 1. Unsaved document cannot change by environment
 	// 2. Monitoring is sent by NPPM_INTERNAL_RELOADSCROLLTOEND
 	// So no need to check file status for both the above cases
-	if (_currentStatus == DOC_UNNAMED || isMonitoringOn())
+	if (_page || _currentStatus == DOC_UNNAMED || isMonitoringOn())
 		return false;
 
 	WIN32_FILE_ATTRIBUTE_DATA attributes;
@@ -296,6 +308,7 @@ bool Buffer::checkFileState() // returns true if the status has been changed (it
 
 void Buffer::reload()
 {
+	if (_page) return;
 	WIN32_FILE_ATTRIBUTE_DATA attributes;
 	if (GetFileAttributesEx(_fullPathName.c_str(), GetFileExInfoStandard, &attributes) != 0)
 	{
@@ -486,6 +499,11 @@ void Buffer::setDeferredReload() // triggers a reload on the next Document acces
 
 FileManager::~FileManager()
 {
+	// Page editors release their own managed documents. Dispose the pages
+	// before walking the remaining buffers during process shutdown.
+	std::vector<std::shared_ptr<DocumentPage>> pages;
+	for (auto buffer : _buffers) if (buffer->_page) pages.push_back(std::move(buffer->_page));
+	pages.clear();
 	for (std::vector<Buffer *>::iterator it = _buffers.begin(), end = _buffers.end(); it != end; ++it)
 	{
 		delete *it;
@@ -511,7 +529,9 @@ void FileManager::checkFilesystemChanges(bool bCheckOnlyCurrentBuffer)
 	if (bCheckOnlyCurrentBuffer)
 	{
 		Buffer* buffer = _pNotepadPlus->getCurrentBuffer();
-		buffer->checkFileState();
+		if (buffer->page()) {
+			for (auto document : buffer->page()->documents()) document->checkFileState();
+		} else buffer->checkFileState();
 	}
 	else
 	{
@@ -576,14 +596,15 @@ void FileManager::closeBuffer(BufferID id, ScintillaEditView * identifier)
 	int index = getBufferIndexByID(id);
 	Buffer* buf = getBufferByIndex(index);
 
+	if (buf->page()) buf->page()->detach(identifier->getHSelf());
 	int refs = buf->removeReference(identifier);
 
 	if (!refs) // buffer can be deallocated
 	{
 		_pscratchTilla->execute(SCI_RELEASEDOCUMENT, 0, buf->_doc);	//release for FileManager, Document is now gone
 		_buffers.erase(_buffers.begin() + index);
-		delete buf;
 		_nbBufs--;
+		delete buf;
 	}
 }
 
@@ -670,6 +691,7 @@ BufferID FileManager::loadFile(const TCHAR * filename, Document doc, int encodin
 bool FileManager::reloadBuffer(BufferID id)
 {
 	Buffer* buf = getBufferByID(id);
+	if (buf->page()) return false;
 	Document doc = buf->getDocument();
 	Utf8_16_Read UnicodeConvertor;
 	buf->_canNotify = false;	//disable notify during file load, we dont want dirty to be triggered
@@ -730,6 +752,7 @@ bool FileManager::reloadBufferDeferred(BufferID id)
 bool FileManager::deleteFile(BufferID id)
 {
 	Buffer* buf = getBufferByID(id);
+	if (buf->page()) return false;
 	generic_string fileNamePath = buf->getFullPathName();
 
 	// Make sure to form a string with double '\0' terminator.
@@ -755,6 +778,7 @@ bool FileManager::deleteFile(BufferID id)
 bool FileManager::moveFile(BufferID id, const TCHAR * newFileName)
 {
 	Buffer* buf = getBufferByID(id);
+	if (buf->page()) return false;
 	const TCHAR *fileNamePath = buf->getFullPathName();
 	if (::MoveFileEx(fileNamePath, newFileName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) == 0)
 		return false;
@@ -811,9 +835,17 @@ std::mutex backup_mutex;
 
 bool FileManager::backupCurrentBuffer()
 {
-	std::lock_guard<std::mutex> lock(backup_mutex);
-
 	Buffer* buffer = _pNotepadPlus->getCurrentBuffer();
+	if (!buffer->page()) return backupBuffer(buffer, _pNotepadPlus->_pEditView);
+	bool result = true;
+	for (auto document : buffer->page()->documents())
+		result = backupBuffer(document, buffer->page()->documentView(document)) && result;
+	return result;
+}
+
+bool FileManager::backupBuffer(Buffer* buffer, ScintillaEditView* view)
+{
+	std::lock_guard<std::mutex> lock(backup_mutex);
 	bool result = false;
 	bool hasModifForSession = false;
 
@@ -881,8 +913,8 @@ bool FileManager::backupCurrentBuffer()
 			FILE *fp = UnicodeConvertor.fopen(fullpath, TEXT("wbc"));
 			if (fp)
 			{
-				int lengthDoc = _pNotepadPlus->_pEditView->getCurrentDocLen();
-				char* buf = (char*)_pNotepadPlus->_pEditView->execute(SCI_GETCHARACTERPOINTER);	//to get characters directly from Scintilla buffer
+				int lengthDoc = view->getCurrentDocLen();
+				char* buf = (char*)view->execute(SCI_GETCHARACTERPOINTER);	//to get characters directly from Scintilla buffer
 				size_t items_written = 0;
 				if (encoding == -1) //no special encoding; can be handled directly by Utf8_16_Write
 				{
@@ -972,6 +1004,7 @@ SavingStatus FileManager::saveBuffer(BufferID id, const TCHAR * filename, bool i
 	std::lock_guard<std::mutex> lock(save_mutex);
 
 	Buffer* buffer = getBufferByID(id);
+	if (buffer->page()) return SaveOpenFailed;
 	bool isHiddenOrSys = false;
 	DWORD attrib = 0;
 
@@ -1079,6 +1112,8 @@ SavingStatus FileManager::saveBuffer(BufferID id, const TCHAR * filename, bool i
 			::DeleteFile(backupFilePath.c_str());
 		}
 
+		for (auto owner : _buffers)
+			if (owner->_page) owner->_page->documentSaved(buffer);
 		return SavingStatus::SaveOK;
 	}
 }
@@ -1089,10 +1124,10 @@ size_t FileManager::nextUntitledNewNumber() const
 	for (size_t i = 0; i < _buffers.size(); i++)
 	{
 		Buffer *buf = _buffers.at(i);
-		if (buf->isUntitled())
+		if (buf->isUntitled() && !buf->isPageInput())
 		{
 			// if untitled document is invisible, then don't put its number into array (so its number is available to be used)
-			if ((buf->_referees[0])->isVisible())
+			if (!buf->_referees.empty() && (buf->_referees[0])->isVisible())
 			{
 				generic_string newTitle = ((NppParameters::getInstance()).getNativeLangSpeaker())->getLocalizedStrFromID("tab-untitled-string", UNTITLED_STR);
 				TCHAR *numberStr = buf->_fileName + newTitle.length();
@@ -1514,24 +1549,24 @@ bool FileManager::loadFileData(Document& doc, const TCHAR * filename, char* data
 }
 
 
-BufferID FileManager::getBufferFromName(const TCHAR* name)
+BufferID FileManager::getBufferFromName(const TCHAR* name, bool includeHidden)
 {
-	TCHAR fullpath[MAX_PATH];
-	::GetFullPathName(name, MAX_PATH, fullpath, NULL);
-	if (_tcschr(fullpath, '~'))
-	{
+	TCHAR fullpath[MAX_PATH]{};
+	const DWORD length = ::GetFullPathName(name, MAX_PATH, fullpath, nullptr);
+	if (!length || length >= MAX_PATH)
+		fullpath[0] = 0;
+	else if (_tcschr(fullpath, '~'))
 		::GetLongPathName(fullpath, fullpath, MAX_PATH);
-	}
 
-	for (size_t i = 0; i < _buffers.size(); i++)
+	for (auto buffer : _buffers)
 	{
-		if (OrdinalIgnoreCaseCompareStrings(name, _buffers.at(i)->getFullPathName()) == 0)
-		{
-			if (_buffers.at(i)->_referees[0]->isVisible())
-			{
-				return _buffers.at(i)->getID();
-			}
-		}
+		if (buffer->page() || buffer->isPageInput()) continue;
+		const auto path = buffer->getFullPathName();
+		const bool matches = OrdinalIgnoreCaseCompareStrings(name, path) == 0 ||
+			(fullpath[0] && !buffer->isUntitled() && OrdinalIgnoreCaseCompareStrings(fullpath, path) == 0);
+		if (matches && (buffer->hasPageDocumentReferences() ||
+			(!buffer->_referees.empty() && (includeHidden || buffer->_referees[0]->isVisible()))))
+			return buffer->getID();
 	}
 	return BUFFER_INVALID;
 }

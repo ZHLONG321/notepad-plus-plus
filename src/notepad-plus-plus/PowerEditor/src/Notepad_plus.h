@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #pragma once
+#include <unordered_set>
 
 #include "ScintillaEditView.h"
 #include "DocTabView.h"
@@ -228,6 +229,17 @@ public:
     void loadLastSession();
 	bool loadSession(Session & session, bool isSnapshotMode = false, bool shouldLoadFileBrowser = false);
 	void commitStartupLayout();
+	BufferID openGitWorkspace(const generic_string& folder, int view, bool activate = true,
+		const generic_string& base = {}, const generic_string& target = {});
+	BufferID openGitDiff(GitWorkspace::DiffSelection selection, int view, bool activate = true,
+		const std::vector<PageFileState>& restore = {}, PageFocusTarget origin = {});
+	void restorePageFocus(const PageFocusTarget& target);
+	BufferID restoreDocumentPage(const sessionFileInfo& info, int view, bool snapshot);
+	void notifyPageDocuments(Buffer* buffer, int mask);
+	void closePagesForDocument(Buffer* buffer);
+	bool confirmPageClose(BufferID page, bool snapshot, bool& noSaveToAll, bool& saveToAll, std::unordered_set<BufferID>& checked);
+	void chooseGitWorkspace();
+	bool translatePageMessage(MSG& message) const;
 
 	void prepareBufferChangedDialog(Buffer * buffer);
 	void notifyBufferChanged(Buffer * buffer, int mask);

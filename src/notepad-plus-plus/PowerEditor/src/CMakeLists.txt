@@ -62,7 +62,35 @@ SET(projIncludDir	../../scintilla/include/
 
 
 
+SET_SOURCE_FILES_PROPERTIES(
+	./GitWorkspace/GitRepository.cpp
+	./GitWorkspace/GitWorkspacePage.cpp
+	./GitWorkspace/GitChanges.cpp
+	./GitWorkspace/GitDrawing.cpp
+	./GitWorkspace/GitMergeDialog.cpp
+	./GitWorkspace/GitStashDialog.cpp
+	./GitWorkspace/GitHistoryDialog.cpp
+	./GitWorkspace/GitRemoteDialog.cpp
+	./GitWorkspace/GitBranchDialog.cpp
+	./GitWorkspace/GitDiffPage.cpp
+	./NppDocumentPage.cpp
+	PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/std:c++17>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-std=c++17>")
+SET_PROPERTY(SOURCE ./GitWorkspace/GitWorkspacePage.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
+
 SET(src_files
+			./GitWorkspace/GitRepository.cpp
+			./GitWorkspace/GitWorkspacePage.cpp
+			./GitWorkspace/GitChanges.cpp
+			./GitWorkspace/GitDrawing.cpp
+			./GitWorkspace/GitMergeDialog.cpp
+			./GitWorkspace/GitStashDialog.cpp
+			./GitWorkspace/GitHistoryDialog.cpp
+			./GitWorkspace/GitRemoteDialog.cpp
+			./GitWorkspace/GitBranchDialog.cpp
+			./GitWorkspace/GitDiffPage.cpp
+			./NppDocumentPage.cpp
+			./MISC/Process/CapturedProcess.cpp
+
 			./MISC/Common/verifySignedfile.cpp
 			./MISC/md5/md5Dlgs.cpp
 			./MISC/sha2/sha-256.cpp

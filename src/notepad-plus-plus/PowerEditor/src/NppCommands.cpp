@@ -58,8 +58,28 @@ void Notepad_plus::macroPlayback(Macro macro)
 
 void Notepad_plus::command(int id)
 {
+	if (_pEditView->getCurrentBuffer()->page())
+	{
+		// These commands require a file or a Scintilla document. A hosted page
+		// must never forward them to the hidden compatibility document.
+		switch (id)
+		{
+		case IDM_FILE_SAVEAS: case IDM_FILE_SAVECOPYAS:
+		case IDM_FILE_RELOAD: case IDM_FILE_DELETE: case IDM_FILE_RENAME:
+		case IDM_FILE_PRINT: case IDM_FILE_PRINTNOW: case IDM_FILE_OPEN_FOLDER:
+		case IDM_FILE_OPEN_CMD: case IDM_FILE_OPEN_DEFAULT_VIEWER:
+		case IDM_FILE_CONTAININGFOLDERASWORKSPACE: return;
+		case IDM_VIEW_MONITORING: return;
+		}
+		if ((id >= IDM_EDIT && id < IDM_SEARCH) || (id >= IDM_SEARCH && id < IDM_VIEW) ||
+			(id >= IDM_FORMAT && id < IDM_LANG) || (id >= IDM_LANG && id < IDM_ABOUT)) return;
+	}
 	switch (id)
 	{
+		case IDM_GIT_OPEN_FOLDER:
+			chooseGitWorkspace();
+			break;
+
 		case IDM_FILE_NEW:
 		{
 			fileNew();

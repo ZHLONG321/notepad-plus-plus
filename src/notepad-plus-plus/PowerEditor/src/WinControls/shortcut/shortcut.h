@@ -321,8 +321,10 @@ private:
 class PluginCmdShortcut : public CommandShortcut {
 //friend class NppParameters;
 public:
-	PluginCmdShortcut(const Shortcut& sc, int id, const TCHAR *moduleName, unsigned short internalID) :\
-		CommandShortcut(sc, id), _id(id), _moduleName(moduleName), _internalID(internalID) {};
+	enum class Scope { Global, Page };
+	PluginCmdShortcut(const Shortcut& sc, int id, const TCHAR *moduleName, unsigned short internalID,
+		Scope scope = Scope::Global) :
+		CommandShortcut(sc, id), _id(id), _moduleName(moduleName), _internalID(internalID), _scope(scope) {}
 	bool isValid() const {
 		if (!Shortcut::isValid())
 			return false;
@@ -333,11 +335,13 @@ public:
 	const TCHAR * getModuleName() const {return _moduleName.c_str();};
 	int getInternalID() const {return _internalID;};
 	unsigned long getID() const {return _id;};
+	bool isPageShortcut() const { return _scope == Scope::Page; }
 
 private :
 	unsigned long _id;
 	generic_string _moduleName;
 	int _internalID;
+	Scope _scope;
 };
 
 class Accelerator { //Handles accelerator keys for Notepad++ menu, including custom commands

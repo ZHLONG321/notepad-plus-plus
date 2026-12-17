@@ -22,6 +22,7 @@
 #include "PluginsManager.h"
 #include "resource.h"
 #include "StartupTrace.h"
+#include "GitWorkspace/GitKeymap.h"
 
 using namespace std;
 
@@ -541,6 +542,10 @@ HMENU PluginsManager::setMenu(HMENU hMenu, const TCHAR *menuName, bool enablePlu
 		}
 
 		::InsertMenu(_hPluginsMenu, i, MF_BYPOSITION, IDM_SETTING_OPENPLUGINSDIR, TEXT("Open Plugins Folder..."));
+		HMENU gitMenu = ::CreatePopupMenu();
+		::AppendMenu(gitMenu, MF_STRING, IDM_GIT_OPEN_FOLDER, TEXT("Open Folder..."));
+		::AppendMenu(_hPluginsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(gitMenu), TEXT("IntelliJ Git"));
+		GitWorkspace::registerShortcuts();
 	}
 
 	for (size_t i = 0; i < nbPlugin; ++i)

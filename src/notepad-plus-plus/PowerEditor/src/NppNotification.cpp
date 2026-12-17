@@ -90,7 +90,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			if (notification->modificationType & (SC_MOD_DELETETEXT | SC_MOD_INSERTTEXT | SC_PERFORMED_UNDO | SC_PERFORMED_REDO))
 			{
 				// for the backup system
-				_pEditView->getCurrentBuffer()->setModifiedStatus(true);
+				notifyView->getCurrentBuffer()->setModifiedStatus(true);
 			}
 
 			if (notification->modificationType & SC_MOD_CHANGEFOLD)
@@ -187,6 +187,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				{
 					BufferID id = pTabDocView->getBufferByIndex(tbHdr->_tabOrigin);
 					Buffer *pBuf = MainFileManager.getBufferByID(id);
+					if (pBuf->page()) { _documentPeeker.display(false); break; }
 
 					Buffer *currentBufMain = _mainEditView.getCurrentBuffer();
 					Buffer *currentBufSub = _subEditView.getCurrentBuffer();
@@ -217,6 +218,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				{
 					BufferID id = pTabDocView->getBufferByIndex(tbHdr->_tabOrigin);
 					Buffer *pBuf = MainFileManager.getBufferByID(id);
+					if (pBuf->page()) { _documentPeeker.display(false); break; }
 
 					Buffer *currentBufMain = _mainEditView.getCurrentBuffer();
 					Buffer *currentBufSub = _subEditView.getCurrentBuffer();
@@ -300,6 +302,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 						// Do nothing
 						return TRUE;
 					}
+					if (_pEditView->getCurrentBuffer()->page()) { sender->resetDraggingPoint(); return TRUE; }
 					generic_string quotFileName = TEXT("\"");
 					quotFileName += _pEditView->getCurrentBuffer()->getFullPathName();
 					quotFileName += TEXT("\"");

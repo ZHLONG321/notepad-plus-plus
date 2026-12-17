@@ -407,6 +407,41 @@ copy ..\src\contextMenu.xml ..\binarm64\contextMenu.xml
     <ClCompile Include="..\src\MISC\md5\md5Dlgs.cpp" />
     <ClCompile Include="..\src\MISC\sha2\sha-256.cpp" />
     <ClCompile Include="..\src\NppDarkMode.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitRepository.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitWorkspacePage.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitDrawing.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitChanges.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitMergeDialog.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitStashDialog.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitHistoryDialog.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitRemoteDialog.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitBranchDialog.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitDiffPage.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\NppDocumentPage.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\src\MISC\Process\CapturedProcess.cpp" />
     <ClCompile Include="..\src\WinControls\AboutDlg\AboutDlg.cpp" />
     <ClCompile Include="..\src\WinControls\AnsiCharPanel\ansiCharPanel.cpp" />
     <ClCompile Include="..\src\ScintillaComponent\AutoCompletion.cpp" />
@@ -683,6 +718,29 @@ copy ..\src\contextMenu.xml ..\binarm64\contextMenu.xml
     <ClInclude Include="..\src\MISC\md5\md5Dlgs_rc.h" />
     <ClInclude Include="..\src\MISC\sha2\sha-256.h" />
     <ClInclude Include="..\src\NppDarkMode.h" />
+    <ClInclude Include="..\src\DocumentPage.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitRepository.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitControls.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDrawing.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitChanges.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitMergeDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitStashDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitHistoryDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitRemote.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitTree.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitBranches.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitBranchPopup.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitTabIdentity.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitWorktree.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitKeymap.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitGraph.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitLog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDiffPage.h" />
+    <ClInclude Include="..\src\GitWorkspace\LineDiff.h" />
+    <ClInclude Include="..\src\GitWorkspace\AsyncRead.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitWorkspacePage.h" />
+    <ClInclude Include="..\src\MISC\Process\CapturedProcess.h" />
     <ClInclude Include="..\src\ScintillaComponent\columnEditor_rc.h" />
     <ClInclude Include="..\src\ScintillaComponent\FindReplaceDlg_rc.h" />
     <ClInclude Include="..\src\ScintillaComponent\ScintillaRef.h" />

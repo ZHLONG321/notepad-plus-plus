@@ -15,6 +15,8 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #pragma once
 #include <mutex>
+#include <memory>
+#include "DocumentPage.h"
 
 #include "Utf8_16.h"
 
@@ -48,7 +50,8 @@ enum BufferStatusInfo
 	BufferChangeFilename	= 0x080,  // Filename was changed
 	BufferChangeRecentTag	= 0x100,  // Recent tag has changed
 	BufferChangeLexing		= 0x200,  // Document needs lexing
-	BufferChangeMask		= 0x3FF   // Mask: covers all changes
+	BufferChangeContent     = 0x400, // Shared document text changed
+	BufferChangeMask		= 0x7FF   // Mask: covers all changes
 };
 
 enum SavingStatus
@@ -88,7 +91,7 @@ public:
 	//If dontRef = false, then no extra reference is added for the doc. Its the responsibility of the caller to do so
 	BufferID bufferFromDocument(Document doc,  bool dontIncrease = false, bool dontRef = false);
 
-	BufferID getBufferFromName(const TCHAR * name);
+	BufferID getBufferFromName(const TCHAR* name, bool includeHidden = false);
 	BufferID getBufferFromDocument(Document doc);
 
 	void setLoadedBufferEncodingAndEol(Buffer* buf, const Utf8_16_Read& UnicodeConvertor, int encoding, EolType bkformat);
@@ -96,6 +99,7 @@ public:
 	bool reloadBufferDeferred(BufferID id);
 	SavingStatus saveBuffer(BufferID id, const TCHAR* filename, bool isCopy = false);
 	bool backupCurrentBuffer();
+	bool backupBuffer(Buffer* buffer, ScintillaEditView* view);
 	bool deleteBufferBackup(BufferID id);
 	bool deleteFile(BufferID id);
 	bool moveFile(BufferID id, const TCHAR * newFilename);
@@ -169,6 +173,15 @@ public:
 	const TCHAR * getFileName() const { return _fileName; }
 
 	BufferID getID() const { return _id; }
+	DocumentPage* page() const { return _page.get(); }
+	std::weak_ptr<DocumentPage> pageHandle() const { return _page; }
+	void setPage(std::shared_ptr<DocumentPage> page);
+	void addPageDocumentReference() { ++_pageDocumentReferences; }
+	void removePageDocumentReference() { --_pageDocumentReferences; }
+	bool hasPageDocumentReferences() const { return _pageDocumentReferences != 0; }
+	int referenceCount() const { return _references; }
+	void setPageInput() { _isPageInput = true; }
+	bool isPageInput() const { return _isPageInput; }
 
 	void increaseRecentTag() {
 		_recentTag = ++_recentTagCtr;
@@ -180,11 +193,11 @@ public:
 	bool checkFileState();
 
 	bool isDirty() const {
-		return _isDirty;
+		return _page ? _page->dirty() : _isDirty;
 	}
 
 	bool isReadOnly() const {
-		return (_isUserReadOnly || _isFileReadOnly);
+		return (_page || _isUserReadOnly || _isFileReadOnly);
 	};
 
 	bool isUntitled() const {
@@ -196,6 +209,7 @@ public:
 	}
 
 	void setFileReadOnly(bool ro) {
+		if (_page) return;
 		_isFileReadOnly = ro;
 		doNotify(BufferChangeReadonly);
 	}
@@ -205,6 +219,7 @@ public:
 	}
 
 	void setUserReadOnly(bool ro) {
+		if (_page) return;
 		_isUserReadOnly = ro;
 		doNotify(BufferChangeReadonly);
 	}
@@ -329,7 +344,7 @@ public:
 	Lang * getCurrentLang() const;
 
 	bool isModified() const { return _isModified; }
-	void setModifiedStatus(bool isModified) { _isModified = isModified; }
+	void setModifiedStatus(bool isModified) { _isModified = isModified; if (isModified && _pageDocumentReferences) doNotify(BufferChangeContent); }
 	generic_string getBackupFileName() const { return _backupFileName; }
 	void setBackupFileName(const generic_string& fileName) { _backupFileName = fileName; }
 	FILETIME getLastModifiedTimestamp() const { return _timeStamp; }
@@ -388,6 +403,7 @@ private:
 	BufferID _id = nullptr;
 
 	//document properties
+	std::shared_ptr<DocumentPage> _page;
 	Document _doc;	//invariable
 	LangType _lang;
 	generic_string _userLangExt; // it's useful if only (_lang == L_USER)
@@ -400,6 +416,8 @@ private:
 	//these properties have to be duplicated because of multiple references
 	//All the vectors must have the same size at all times
 	std::vector<ScintillaEditView *> _referees; // Instances of ScintillaEditView which contain this buffer
+	size_t _pageDocumentReferences = 0;
+	bool _isPageInput = false;
 	std::vector<Position> _positions;
 	std::vector<std::vector<size_t>> _foldStates;
 

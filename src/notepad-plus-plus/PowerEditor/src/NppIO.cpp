@@ -334,8 +334,12 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
         }
         return foundBufID;
     }
-    if (foundBufID != BUFFER_INVALID && !isSnapshotMode)
+    const bool samePageSnapshot = foundBufID && foundBufID->hasPageDocumentReferences() && isSnapshotMode &&
+		OrdinalIgnoreCaseCompareStrings(foundBufID->getBackupFileName().c_str(), backupFileName) == 0;
+    if (foundBufID != BUFFER_INVALID && (!isSnapshotMode || samePageSnapshot))
     {
+		if (foundBufID->hasPageDocumentReferences() && _mainDocTab.getIndexByBuffer(foundBufID) < 0 && _subDocTab.getIndexByBuffer(foundBufID) < 0)
+			loadBufferIntoView(foundBufID, currentView());
         if (_pTrayIco)
         {
             if (_pTrayIco->isInTray())
@@ -621,6 +625,7 @@ bool Notepad_plus::doReload(BufferID id, bool alert)
 
 	if (!mainVisisble && !subVisisble)
 	{
+		if (id->hasPageDocumentReferences()) return MainFileManager.reloadBuffer(id);
 		return MainFileManager.reloadBufferDeferred(id);
 	}
 
@@ -788,8 +793,20 @@ void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 		((_mainWindowStatus & WindowMainActive) == WindowMainActive ? _mainDocTab.nbItem() : 0) +
 		((_mainWindowStatus & WindowSubActive) == WindowSubActive ? _subDocTab.nbItem() : 0);
 
-	if (doDeleteBackup)
-		MainFileManager.deleteBufferBackup(id);
+	if (doDeleteBackup) {
+		if (!id->page() && !id->hasPageDocumentReferences()) MainFileManager.deleteBufferBackup(id);
+		else if (id->page() && id->referenceCount() == 1) {
+			for (auto document : id->page()->documents()) {
+				if (_mainDocTab.getIndexByBuffer(document) >= 0 || _subDocTab.getIndexByBuffer(document) >= 0) continue;
+				bool shared = false;
+				for (size_t b = 0; b < MainFileManager.getNbBuffers(); ++b) {
+					auto other = MainFileManager.getBufferByIndex(b);
+					if (other != id && other->page() && other->page()->documentView(document)) { shared = true; break; }
+				}
+				if (!shared) MainFileManager.deleteBufferBackup(document);
+			}
+		}
+	}
 
 	Buffer * buf = MainFileManager.getBufferByID(id);
 
@@ -1024,6 +1041,18 @@ bool Notepad_plus::fileClose(BufferID id, int curView)
 		bufferID = _pEditView->getCurrentBufferID();
 	Buffer * buf = MainFileManager.getBufferByID(bufferID);
 
+	if (buf->page()) {
+		bool noSave = false, saveAll = false;
+		std::unordered_set<BufferID> checked;
+		if (!confirmPageClose(bufferID, false, noSave, saveAll, checked)) return false;
+		const int view = curView == -1 ? currentView() : curView;
+		auto& editor = view == MAIN_VIEW ? _mainEditView : _subEditView;
+		const auto focus = view == currentView() && editor.getCurrentBufferID() == bufferID
+			? buf->page()->closeFocusTarget() : PageFocusTarget{};
+		doClose(bufferID, view, NppParameters::getInstance().getNppGUI().isSnapshotMode());
+		restorePageFocus(focus);
+		return true;
+	}
 	int res;
 
 	//process the fileNamePath into LRF
@@ -1056,12 +1085,13 @@ bool Notepad_plus::fileClose(BufferID id, int curView)
 		viewToClose = curView;
 
 	bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-	doClose(bufferID, viewToClose, isSnapshotMode);
+	doClose(bufferID, viewToClose, isSnapshotMode && !buf->page());
 	return true;
 }
 
 bool Notepad_plus::fileCloseAll(bool doDeleteBackup, bool isSnapshotMode)
 {
+	std::unordered_set<BufferID> checkedPageDocuments;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
 
@@ -1075,6 +1105,10 @@ bool Notepad_plus::fileCloseAll(bool doDeleteBackup, bool isSnapshotMode)
 	{
 		BufferID id = _mainDocTab.getBufferByIndex(i);
 		Buffer * buf = MainFileManager.getBufferByID(id);
+		if (buf->page()) {
+			if (!confirmPageClose(id, isSnapshotMode, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
+			continue;
+		}
 
 		// Put all the BufferID from main vaiew to hash table
 		// hash table is used for fast searching
@@ -1159,6 +1193,10 @@ bool Notepad_plus::fileCloseAll(bool doDeleteBackup, bool isSnapshotMode)
 	{
 		BufferID id = _subDocTab.getBufferByIndex(i);
 		Buffer * buf = MainFileManager.getBufferByID(id);
+		if (buf->page()) {
+			if (!confirmPageClose(id, isSnapshotMode, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
+			continue;
+		}
 
 		// Is this buffer already included?
 		if (uniqueBuffers.find(id) != uniqueBuffers.end())
@@ -1262,6 +1300,7 @@ bool Notepad_plus::fileCloseAllGiven(const std::vector<int>& krvecBufferIndexes)
 {
 	// First check if we need to save any file.
 
+	std::unordered_set<BufferID> checkedPageDocuments;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
 	std::vector<int> bufferIndexesToClose;
@@ -1282,6 +1321,11 @@ bool Notepad_plus::fileCloseAllGiven(const std::vector<int>& krvecBufferIndexes)
 		BufferID id = _pDocTab->getBufferByIndex(index);
 		Buffer* buf = MainFileManager.getBufferByID(id);
 
+		if (buf->page()) {
+			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) break;
+			bufferIndexesToClose.push_back(index);
+			continue;
+		}
 		if ((buf->isUntitled() && buf->docLength() == 0) || noSaveToAll || !buf->isDirty())
 		{
 			// Do nothing, these documents are already ready to close
@@ -1394,6 +1438,7 @@ bool Notepad_plus::fileCloseAllButCurrent()
 	BufferID current = _pEditView->getCurrentBufferID();
 	const int activeViewID = currentView();
 	int active = _pDocTab->getCurrentTabIndex();
+	std::unordered_set<BufferID> checkedPageDocuments;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
 	std::vector<unsigned int> mainSaveOpIndex, subSaveOpIndex;
@@ -1410,6 +1455,10 @@ bool Notepad_plus::fileCloseAllButCurrent()
 			continue;
 
 		Buffer * buf = MainFileManager.getBufferByID(id);
+		if (buf->page()) {
+			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
+			continue;
+		}
 		if (buf->isUntitled() && buf->docLength() == 0)
 		{
 			// Do nothing
@@ -1478,6 +1527,11 @@ bool Notepad_plus::fileCloseAllButCurrent()
 	{
 		BufferID id = _subDocTab.getBufferByIndex(i);
 		Buffer * buf = MainFileManager.getBufferByID(id);
+		if (buf->page()) {
+			if (id == current) continue;
+			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
+			continue;
+		}
 		if (id == current)
 			continue;
 
@@ -1598,6 +1652,11 @@ bool Notepad_plus::fileSave(BufferID id)
 		bufferID = _pEditView->getCurrentBufferID();
 	Buffer * buf = MainFileManager.getBufferByID(bufferID);
 
+	if (buf->page()) {
+		bool saved = true;
+		for (auto document : buf->page()->documents()) if (document->isDirty()) saved = fileSave(document) && saved;
+		return saved;
+	}
 	if (!buf->getFileReadOnly() && buf->isDirty())	//cannot save if readonly
 	{
 		if (buf->isUntitled())
@@ -1781,6 +1840,7 @@ bool Notepad_plus::fileSaveAs(BufferID id, bool isSaveCopy)
 	if (id == BUFFER_INVALID)
 		bufferID = _pEditView->getCurrentBufferID();
 	Buffer * buf = MainFileManager.getBufferByID(bufferID);
+	if (buf->page()) return false;
 
 	generic_string origPathname = buf->getFullPathName();
 	bool wasUntitled = buf->isUntitled();
@@ -2125,6 +2185,19 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 	BufferID lastOpened = BUFFER_INVALID;
 	auto& mainSessionBuffers = state.mainBuffers;
 	auto& subSessionBuffers = state.subBuffers;
+	auto pageFileRestored = [&](const sessionFileInfo& entry) {
+		if (!entry._pageDocument) return false;
+		const auto buffer = MainFileManager.getBufferFromName(entry._fileName.c_str(), true);
+		if (!buffer) return false;
+		if (!isSnapshotMode || entry._backupFilePath.empty() || !PathFileExists(entry._backupFilePath.c_str()))
+			return true;
+		return OrdinalIgnoreCaseCompareStrings(buffer->getBackupFileName().c_str(), entry._backupFilePath.c_str()) == 0;
+	};
+	auto erasePageEntry = [](std::vector<sessionFileInfo>& entries, size_t index, size_t& active, int& folded) {
+		entries.erase(entries.begin() + index);
+		if (index < active) --active;
+		if (folded > static_cast<int>(index)) --folded;
+	};
 	// Yield with the user's document selected. No messages are pumped inside
 	// a partially restored file; pending input runs after returning to the loop.
 	auto yieldToInput = [&]() {
@@ -2149,7 +2222,29 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 	for (size_t& i = state.mainIndex; i < session.nbMainFiles() ; )
 	{
 		startupTrace("session.main.file.begin");
-		const TCHAR *pFn = session._mainViewFiles[i]._fileName.c_str();
+		const auto& entry = session._mainViewFiles[i];
+		if (pageFileRestored(entry))
+		{
+			erasePageEntry(session._mainViewFiles, i, session._activeMainIndex, mainIndex2Update);
+			continue;
+		}
+		if (!entry._pageType.empty())
+		{
+			lastOpened = restoreDocumentPage(entry, MAIN_VIEW, isSnapshotMode);
+			if (lastOpened)
+			{
+				mainSessionBuffers.push_back(lastOpened);
+				++i;
+			}
+			else
+			{
+				allSessionFilesLoaded = false;
+				erasePageEntry(session._mainViewFiles, i, session._activeMainIndex, mainIndex2Update);
+			}
+			if (progress) { yieldToInput(); return false; }
+			continue;
+		}
+		const TCHAR* pFn = entry._fileName.c_str();
 
 		if (isFileSession(pFn) || isFileWorkspace(pFn))
 		{
@@ -2270,7 +2365,29 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 
 	for (size_t& k = state.subIndex; k < session.nbSubFiles() ; )
 	{
-		const TCHAR *pFn = session._subViewFiles[k]._fileName.c_str();
+		const auto& entry = session._subViewFiles[k];
+		if (pageFileRestored(entry))
+		{
+			erasePageEntry(session._subViewFiles, k, session._activeSubIndex, subIndex2Update);
+			continue;
+		}
+		if (!entry._pageType.empty())
+		{
+			lastOpened = restoreDocumentPage(entry, SUB_VIEW, isSnapshotMode);
+			if (lastOpened)
+			{
+				subSessionBuffers.push_back(lastOpened);
+				++k;
+			}
+			else
+			{
+				allSessionFilesLoaded = false;
+				erasePageEntry(session._subViewFiles, k, session._activeSubIndex, subIndex2Update);
+			}
+			if (progress) { yieldToInput(); return false; }
+			continue;
+		}
+		const TCHAR* pFn = entry._fileName.c_str();
 
 		if (isFileSession(pFn) || isFileWorkspace(pFn))
 		{

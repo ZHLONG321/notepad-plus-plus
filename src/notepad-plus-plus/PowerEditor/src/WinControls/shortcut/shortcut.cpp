@@ -598,7 +598,7 @@ void Accelerator::updateShortcuts(bool redrawMenuBar)
 
 	for (i = 0; i < nbPluginCmd; ++i)
 	{
-		if (pluginCommands[i].isEnabled())
+		if (!pluginCommands[i].isPageShortcut() && pluginCommands[i].isEnabled())
 		{
 			_pAccelArray[offset].cmd = (WORD)(pluginCommands[i].getID());
 			_pAccelArray[offset].fVirt = pluginCommands[i].getAcceleratorModifiers();
@@ -671,7 +671,8 @@ void Accelerator::updateFullMenu(bool redrawMenuBar)
 	vector<PluginCmdShortcut> pcommands = nppParam.getPluginCommandList();
 	for (size_t i = 0; i < pcommands.size(); ++i)
 	{
-		updateMenuItemByCommand(pcommands[i]);
+		if (!pcommands[i].isPageShortcut())
+			updateMenuItemByCommand(pcommands[i]);
 	}
 
 	if (redrawMenuBar && ::GetMenu(_hMenuParent))

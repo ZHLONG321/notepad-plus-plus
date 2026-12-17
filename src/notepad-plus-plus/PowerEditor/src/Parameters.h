@@ -30,6 +30,9 @@
 #include <assert.h>
 #include <tchar.h>
 #include <map>
+#include "DocumentPage.h"
+
+namespace GitWorkspace { struct DiffSelection; }
 
 #ifdef _WIN64
 
@@ -186,6 +189,9 @@ struct sessionFileInfo : public Position
 	sessionFileInfo(generic_string fn) : _fileName(fn) {}
 
 	generic_string _fileName;
+	generic_string _pageType;
+	std::vector<PageFileState> _pageFiles;
+	bool _pageDocument = false;
 	generic_string	_langName;
 	std::vector<size_t> _marks;
 	std::vector<size_t> _foldStates;

@@ -304,6 +304,8 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		case NPPM_INTERNAL_REFRESHDARKMODE:
 		{
 			refreshDarkMode(static_cast<bool>(wParam));
+			for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i)
+				if (auto page = MainFileManager.getBufferByIndex(i)->page()) page->themeChanged();
 			return TRUE;
 		}
 
@@ -1186,42 +1188,31 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		}
 
 		case NPPM_GETNBSESSIONFILES:
-		{
-			const TCHAR *sessionFileName = reinterpret_cast<const TCHAR *>(lParam);
-			if ((!sessionFileName) || (sessionFileName[0] == '\0'))
-				return 0;
-			Session session2Load;
-			if (nppParam.loadSession(session2Load, sessionFileName))
-				return session2Load.nbMainFiles() + session2Load.nbSubFiles();
-			return 0;
-		}
-
 		case NPPM_GETSESSIONFILES:
 		{
-			const TCHAR *sessionFileName = reinterpret_cast<const TCHAR *>(lParam);
-			TCHAR **sessionFileArray = reinterpret_cast<TCHAR **>(wParam);
+			const auto sessionFileName = reinterpret_cast<const TCHAR*>(lParam);
+			const bool copyNames = message == NPPM_GETSESSIONFILES;
+			auto fileNames = reinterpret_cast<TCHAR**>(wParam);
+			if (!sessionFileName || !*sessionFileName || (copyNames && !fileNames))
+				return 0;
 
-			if ((!sessionFileName) || (sessionFileName[0] == '\0'))
-				return FALSE;
+			Session session;
+			if (!nppParam.loadSession(session, sessionFileName))
+				return 0;
 
-			Session session2Load;
-			if (nppParam.loadSession(session2Load, sessionFileName))
+			// The plugin API enumerates file paths. Hosted page identities
+			// are internal data and can be longer than a path buffer.
+			size_t count = 0;
+			for (const auto* files : {&session._mainViewFiles, &session._subViewFiles})
 			{
-				size_t i = 0;
-				for ( ; i < session2Load.nbMainFiles() ; )
+				for (const auto& file : *files)
 				{
-					const TCHAR *pFn = session2Load._mainViewFiles[i]._fileName.c_str();
-					lstrcpy(sessionFileArray[i++], pFn);
+					if (!file._pageType.empty()) continue;
+					if (copyNames) lstrcpyn(fileNames[count], file._fileName.c_str(), MAX_PATH);
+					++count;
 				}
-
-				for (size_t j = 0, len = session2Load.nbSubFiles(); j < len ; ++j)
-				{
-					const TCHAR *pFn = session2Load._subViewFiles[j]._fileName.c_str();
-					lstrcpy(sessionFileArray[i++], pFn);
-				}
-				return TRUE;
 			}
-			return FALSE;
+			return copyNames ? TRUE : static_cast<LRESULT>(count);
 		}
 
 		case NPPM_DECODESCI:
