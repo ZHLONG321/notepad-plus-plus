@@ -73,7 +73,6 @@ BufferID Notepad_plus::openGitDiff(GitWorkspace::DiffSelection selection, int vi
 		if (candidate->page() && reuseGitDiffPage(*candidate->page(), selection, origin))
 		{
 			id = candidate;
-			if (selection.preview) tabs.bufferUpdated(id, BufferChangeFilename);
 			break;
 		}
 	}

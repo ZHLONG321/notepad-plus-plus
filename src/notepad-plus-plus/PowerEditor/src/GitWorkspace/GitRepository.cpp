@@ -292,7 +292,8 @@ namespace
 		return fromUtf8(trimLine(checkGit(std::move(value))));
 	}
 
-	void labelMerge(GitWorkspace::Snapshot& snapshot, const std::filesystem::path& directory)
+	void labelMerge(GitWorkspace::Snapshot& snapshot, const std::filesystem::path& directory,
+		const std::vector<GitWorkspace::Ref>& refs)
 	{
 		if (snapshot.mergeHead.empty()) return;
 		snapshot.mergeName = snapshot.mergeHead.substr(0, 10);
@@ -304,7 +305,7 @@ namespace
 		const auto end = start == std::string::npos ? start : message.find('\'', start + 1);
 		const auto preferred = end == std::string::npos ? std::wstring() : GitWorkspace::fromUtf8(message.substr(start + 1, end - start - 1));
 		std::vector<std::wstring> local, remote;
-		for (const auto& ref : snapshot.refs) {
+		for (const auto& ref : refs) {
 			if (ref.hash != snapshot.mergeHead || (!ref.local() && !ref.remote())) continue;
 			const auto name = ref.shortName();
 			if (name == preferred) { snapshot.mergeName = name; return; }
@@ -359,51 +360,85 @@ namespace
 		}
 		return result;
 	}
+
+	void readSnapshotState(GitWorkspace::Snapshot& result, const std::atomic_bool& cancel, bool full)
+	{
+		using namespace GitWorkspace;
+		result.operation = operationAt(result.gitDirectory);
+		if (full) result.remotes = remoteNames(result.root, cancel);
+		auto status = query(result.root, {L"status", L"--porcelain=v2", L"-z", L"--branch", L"--untracked-files=all"}, cancel);
+		size_t offset = 0;
+
+		while (offset < status.size())
+		{
+			auto record = field(status, offset, '\0');
+			if (record.compare(0, 14, "# branch.head ") == 0) result.branch = fromUtf8(record.substr(14));
+			else if (record.compare(0, 13, "# branch.oid ") == 0 && record != "# branch.oid (initial)") result.head = fromUtf8(record.substr(13));
+			if (record.empty() || record[0] == '#') continue;
+			Change change;
+			if (record[0] == '?') { change.path = fromUtf8(record.substr(2)); change.index = change.worktree = '?'; }
+			else if (record[0] == '1' || record[0] == '2' || record[0] == 'u')
+			{
+				size_t cursor = 2;
+				auto xy = field(record, cursor, ' ');
+				if (xy.size() != 2) throw std::runtime_error("Invalid Git file status.");
+				change.index = xy[0]; change.worktree = xy[1]; change.conflict = record[0] == 'u';
+				int fields = record[0] == 'u' ? 8 : record[0] == '2' ? 7 : 6;
+				for (int n = 0; n < fields; ++n) field(record, cursor, ' ');
+				change.path = fromUtf8(record.substr(cursor));
+				if (record[0] == '2') change.originalPath = fromUtf8(field(status, offset, '\0'));
+			}
+			else if (record[0] == '!') continue;
+			else throw std::runtime_error("Unsupported Git status record.");
+			result.changes.push_back(std::move(change));
+		}
+		if (result.operation != Operation::None) result.resolved = conflictEntries(result.root, true, cancel);
+		if (full) result.refs = repositoryRefs(result.root, cancel, true);
+		if (result.operation != Operation::None) {
+			result.mergeHead = operationHead(result.root, result.operation, cancel);
+			if (!full && result.operation == Operation::Merge && !result.mergeHead.empty()) {
+				const auto refs = repositoryRefs(result.root, cancel, true);
+				labelMerge(result, result.gitDirectory, refs);
+			} else {
+				labelMerge(result, result.gitDirectory, result.refs);
+			}
+		}
+	}
 }
 
 GitWorkspace::Snapshot GitWorkspace::readRepository(const std::wstring& folder, const std::atomic_bool& cancel)
 {
 	Snapshot result;
-	const auto paths = query(folder, {L"rev-parse", L"--show-toplevel", L"--absolute-git-dir"}, cancel);
+	const auto paths = query(folder, {L"rev-parse", L"--show-toplevel", L"--absolute-git-dir", L"--git-common-dir"}, cancel);
 	size_t nextPath = 0;
 	result.root = fromUtf8(trimLine(field(paths, nextPath, '\n')));
-	const auto directory = fromUtf8(trimLine(field(paths, nextPath, '\n')));
-	result.gitDirectory = directory;
-	result.operation = operationAt(directory);
-	result.remotes = remoteNames(result.root, cancel);
-	auto status = query(result.root, {L"status", L"--porcelain=v2", L"-z", L"--branch", L"--untracked-files=all"}, cancel);
-	size_t offset = 0;
-	
-	while (offset < status.size())
-	{
-		auto record = field(status, offset, '\0');
-		if (record.compare(0, 14, "# branch.head ") == 0) result.branch = fromUtf8(record.substr(14));
-		else if (record.compare(0, 13, "# branch.oid ") == 0 && record != "# branch.oid (initial)") result.head = fromUtf8(record.substr(13));
-		if (record.empty() || record[0] == '#') continue;
-		Change change;
-		if (record[0] == '?') { change.path = fromUtf8(record.substr(2)); change.index = change.worktree = '?'; }
-		else if (record[0] == '1' || record[0] == '2' || record[0] == 'u')
-		{
-			size_t cursor = 2;
-			auto xy = field(record, cursor, ' ');
-			if (xy.size() != 2) throw std::runtime_error("Invalid Git file status.");
-			change.index = xy[0]; change.worktree = xy[1]; change.conflict = record[0] == 'u';
-			int fields = record[0] == 'u' ? 8 : record[0] == '2' ? 7 : 6;
-			for (int n = 0; n < fields; ++n) field(record, cursor, ' ');
-			change.path = fromUtf8(record.substr(cursor));
-			if (record[0] == '2') change.originalPath = fromUtf8(field(status, offset, '\0'));
-		}
-		else if (record[0] == '!') continue;
-		else throw std::runtime_error("Unsupported Git status record.");
-		result.changes.push_back(std::move(change));
-	}
-	if (result.operation != Operation::None) result.resolved = conflictEntries(result.root, true, cancel);
-	result.refs = repositoryRefs(result.root, cancel, true);
-	if (result.operation != Operation::None) {
-		result.mergeHead = operationHead(result.root, result.operation, cancel);
-		labelMerge(result, directory);
-	}
+	result.gitDirectory = fromUtf8(trimLine(field(paths, nextPath, '\n')));
+	auto commonDirectory = std::filesystem::path(fromUtf8(trimLine(field(paths, nextPath, '\n'))));
+	if (commonDirectory.is_relative())
+		commonDirectory = std::filesystem::absolute(std::filesystem::path(folder) / commonDirectory);
+	result.commonDirectory = commonDirectory.lexically_normal().wstring();
+	readSnapshotState(result, cancel, true);
 	return result;
+}
+
+GitWorkspace::Snapshot GitWorkspace::readWorkingState(const std::wstring& root, const std::wstring& gitDirectory,
+	const std::atomic_bool& cancel)
+{
+	Snapshot result;
+	result.root = root;
+	result.gitDirectory = gitDirectory;
+	readSnapshotState(result, cancel, false);
+	return result;
+}
+
+bool GitWorkspace::repositoryRefsChanged(const std::wstring& root, const std::vector<Ref>& previous,
+	const std::atomic_bool& cancel)
+{
+	const auto current = repositoryRefs(root, cancel, true);
+	return !std::equal(current.begin(), current.end(), previous.begin(), previous.end(), [](const Ref& a, const Ref& b) {
+		return a.name == b.name && a.hash == b.hash && a.upstream == b.upstream && a.worktree == b.worktree &&
+			a.trackingRemote == b.trackingRemote && a.trackingRef == b.trackingRef && a.pushRemote == b.pushRemote && a.pushRef == b.pushRef;
+	});
 }
 
 std::vector<std::wstring> GitWorkspace::logAuthors(const std::wstring& root, const std::atomic_bool& stop)
@@ -897,9 +932,14 @@ std::wstring GitWorkspace::currentHead(const std::wstring& root, Stop stop)
 	return fromUtf8(trimLine(checkGit(std::move(result))));
 }
 
-std::wstring GitWorkspace::resolveCommit(const std::wstring& root, const std::wstring& name, Stop stop)
+std::wstring GitWorkspace::resolveCommit(const std::wstring& root, const std::wstring& name, Stop stop, bool allowMissing)
 {
-	return fromUtf8(trimLine(query(root, {L"rev-parse", L"--verify", L"--end-of-options", name + L"^{commit}"}, stop)));
+	std::vector<std::wstring> args{L"rev-parse", L"--verify"};
+	if (allowMissing) args.push_back(L"--quiet");
+	args.insert(args.end(), {L"--end-of-options", name + L"^{commit}"});
+	auto result = runGit(root, args, stop);
+	if (allowMissing && !result.cancelled && result.exitCode == 1) return {};
+	return fromUtf8(trimLine(checkGit(std::move(result))));
 }
 
 bool GitWorkspace::ancestorOf(const std::wstring& root, const std::wstring& from, const std::wstring& to, Stop stop)
@@ -2633,6 +2673,42 @@ std::string GitWorkspace::patchContents(const Snapshot& snapshot, const std::vec
 void GitWorkspace::exportPatch(const std::wstring& destination, const std::string& bytes)
 {
 	replaceDisk(destination, bytes);
+}
+
+std::wstring GitWorkspace::excludePath(const std::wstring& root, Stop stop)
+{
+	return gitPath(root, L"info/exclude", stop);
+}
+
+void GitWorkspace::ignoreFiles(const std::wstring& destination, const std::vector<std::wstring>& files)
+{
+	const fs::path path(destination);
+	const auto attributes = GetFileAttributesW(path.c_str());
+	std::string data;
+	if (attributes == INVALID_FILE_ATTRIBUTES) {
+		const auto code = GetLastError();
+		if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
+			throw std::runtime_error("Cannot inspect the ignore file.");
+	} else {
+		if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))
+			throw std::runtime_error("Expected a writable, regular ignore file.");
+		data = readBytes(path);
+		if (data.find('\0') != std::string::npos) throw std::runtime_error("Cannot append patterns to a binary or UTF-16 ignore file.");
+	}
+	const auto newline = data.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+	if (!data.empty() && data.back() != '\n' && data != "\xef\xbb\xbf") data += newline;
+	for (const auto& file : files) {
+		if (!relativeGitPath(file) || file.find_first_of(L"\r\n") != std::wstring::npos)
+			throw std::runtime_error("Invalid path for an ignore rule.");
+		// Anchor to the root and quote metacharacters so a single file never becomes a glob.
+		data += '/';
+		for (const auto ch : utf8(file)) {
+			if (ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '\\' || ch == ' ') data += '\\';
+			data += ch;
+		}
+		data += newline;
+	}
+	replaceDisk(path, data);
 }
 
 void GitWorkspace::importPatch(const Snapshot& snapshot, const std::wstring& path, Stop stop)

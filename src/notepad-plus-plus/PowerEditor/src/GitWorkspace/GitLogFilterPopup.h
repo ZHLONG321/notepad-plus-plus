@@ -22,6 +22,7 @@ namespace GitWorkspace
 			std::vector<Choice> children;
 			std::wstring reference;
 			size_t repository = SIZE_MAX;
+			std::wstring comment;
 
 			static Choice branch(const std::wstring& name, const std::wstring& ref) {
 				Choice item{name, {}};
@@ -33,6 +34,7 @@ namespace GitWorkspace
 		std::function<void(const std::wstring&)> toggleFavorite;
 		std::function<bool(size_t)> isRootChecked;
 		std::function<void(size_t, bool)> toggleRoot;
+		Submit jumpFailed;
 
 	private:
 		static constexpr UINT checkFocus = WM_APP + 1;
@@ -56,10 +58,12 @@ namespace GitWorkspace
 		Press _pressed;
 		int _fieldHeight = 0;
 		std::wstring _notice;
+		bool _revisions = false;
 		Values _authorRoots;
 		std::shared_ptr<Pending<Values>> _authors;
 		HWND _jumpLog = nullptr;
 		Values _jumpRoots;
+		std::vector<size_t> _jumpOrder;
 		std::shared_ptr<Pending<std::wstring>> _resolving;
 		bool _branchEdit = false;
 		std::function<void()> _reset;
@@ -109,18 +113,20 @@ namespace GitWorkspace
 			RECT bounds{}; GetClientRect(parent, &bounds);
 			auto at = below(_owner);
 			ScreenToClient(parent, &at);
-			const int width = (std::min)(int(bounds.right), pixels(_editing || _jumpLog ? 390 : 250));
-			const int top = _jumpLog ? pixels(51) : _editing ? pixels(86) : (SendMessageW(_text, SCI_GETLENGTH, 0, 0) ? pixels(27) : 0);
-			const int footer = pixels(23);
+			const int width = (std::min)(int(bounds.right), pixels(_revisions ? 520 : _editing || _jumpLog ? 390 : 250));
+			const int top = _revisions || _jumpLog ? pixels(51) : _editing ? pixels(86) : (SendMessageW(_text, SCI_GETLENGTH, 0, 0) ? pixels(27) : 0);
+			const int footer = pixels(_revisions ? 86 : 23);
 			const int wanted = top + footer + 2 + _rows.size() * Rows::rowHeight();
 			if (_jumpLog) {
 				RECT anchor{}; GetWindowRect(_jumpLog, &anchor);
 				MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&anchor), 2);
 				at = {(anchor.left + anchor.right - width) / 2, (anchor.top + anchor.bottom - top - footer) / 2};
 			}
-			const int height = (std::min)(wanted, (std::max)(top + footer + Rows::rowHeight(), int(bounds.bottom - at.y)));
+			const int height = _revisions ? (std::min)(int(bounds.bottom), pixels(416)) :
+				(std::min)(wanted, (std::max)(top + footer + Rows::rowHeight(), int(bounds.bottom - at.y)));
+			if (_revisions) at = {(bounds.right - width) / 2, (bounds.bottom - height) / 2};
 			_fieldHeight = top;
-			const int fieldTop = _jumpLog ? pixels(26) : pixels(5);
+			const int fieldTop = _revisions || _jumpLog ? pixels(26) : pixels(5);
 			place(_text, pixels(4), top ? fieldTop : 1, width - pixels(8), top ? top - fieldTop - pixels(2) : 0);
 			place(_rows.window(), 1, top + 1, width - 2, height - top - footer - 2);
 			SetWindowPos(window, HWND_TOP, bounded(at.x, bounds.right - width), bounded(at.y, bounds.bottom - height),
@@ -193,32 +199,32 @@ namespace GitWorkspace
 			if (!lock.owns_lock() || !pending->done) return;
 			KillTimer(_panel.window(), 1);
 			_resolving.reset();
-			const auto hash = std::move(pending->value);
+			auto hash = std::move(pending->value);
+			auto error = std::move(pending->error);
 			lock.unlock();
-			if (hash.empty()) {
-				_notice = L"Commit or reference not found";
-				_panel.repaint();
-				return;
-			}
 			const auto accept = _submit;
 			const auto log = _jumpLog;
+			if (hash.empty() && error.empty()) error = L"Commit or reference not found: " + editorText(_text);
 			close(false);
 			focus(log);
-			accept(hash);
+			if (hash.empty()) jumpFailed(error);
+			else accept(hash);
 		}
 		void submit(const std::wstring& value) {
 			if (_jumpLog) {
 				if (_resolving || value.empty()) return;
-				_resolving = start<std::wstring>([roots = _jumpRoots, value](const std::atomic_bool& stop) {
-					for (size_t i = 0; i < roots.size(); ++i) {
-						if (roots[i].empty()) continue;
+				_resolving = start<std::wstring>([roots = _jumpRoots, order = _jumpOrder, value](const std::atomic_bool& stop) {
+					std::string error;
+					for (size_t i : order) {
 						try {
-							auto hash = resolveCommit(roots[i], value, stop);
+							auto hash = resolveCommit(roots[i], value, stop, true);
 							if (!hash.empty()) return Commit::key(i, hash);
-						} catch (const std::exception&) {
-							if (stop || roots.size() == 1) throw;
+						} catch (const std::exception& e) {
+							if (stop) throw;
+							if (error.empty()) error = e.what();
 						}
 					}
+					if (!error.empty()) throw std::runtime_error(error);
 					return std::wstring{};
 				});
 				_notice = L"Finding commit...";
@@ -360,6 +366,19 @@ namespace GitWorkspace
 			Appearance::fill(dc, rect, Appearance::border());
 			InflateRect(&rect, -1, -1);
 			Appearance::fill(dc, rect, Appearance::background());
+			if (_revisions) {
+				Appearance::label(dc, {pixels(8), 1, rect.right, pixels(24)}, L"File Revisions", Appearance::text());
+				rect.top = rect.bottom - pixels(86);
+				Appearance::fill(dc, {1, rect.top, rect.right, rect.top + 1}, Appearance::border());
+				InflateRect(&rect, -pixels(8), -pixels(6));
+				const auto row = _rows.cursor();
+				if (_rows.valid(row)) {
+					SetTextColor(dc, Appearance::text());
+					SetBkMode(dc, TRANSPARENT);
+					DrawTextW(dc, _matches[row].item->comment.c_str(), -1, &rect, DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+				}
+				return;
+			}
 			if (_jumpLog) Appearance::label(dc, {pixels(8), 1, rect.right, pixels(24)}, L"Enter hash or branch/tag name:", Appearance::text());
 			if (_fieldHeight)
 				Appearance::fill(dc, {1, _fieldHeight, rect.right, _fieldHeight + 1}, Appearance::border());
@@ -436,6 +455,7 @@ namespace GitWorkspace
 			SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, &_delay, 0);
 			for (auto control : {_text, _rows.window(), _submenu.window()})
 				SetWindowSubclass(control, child, 0, reinterpret_cast<DWORD_PTR>(this));
+			_rows.onSelection = [this](int) { if (_revisions) _panel.repaint(); };
 			_rows.drawRow = [this](HDC dc, int row, RECT rect, COLORREF fg, COLORREF) {
 				drawChoice(dc, _rows, row, rect, fg);
 			};
@@ -503,15 +523,18 @@ namespace GitWorkspace
 			if (!PtInRect(&frame, point) && !PtInRect(&button, point)) close(false);
 		}
 		void open(HWND owner, HFONT font, std::vector<Choice> items, std::function<void()> reset,
-			const std::wstring& initial, Submit accept, Values variants = {}, Values roots = {}, HWND jumpLog = nullptr) {
+			const std::wstring& initial, Submit accept, Values variants = {}, Values roots = {}, HWND jumpLog = nullptr,
+			std::vector<size_t> jumpOrder = {}, bool revisions = false) {
 			close(false);
 			if (!_panel.window()) create(GetParent(owner));
 			_owner = owner;
+			_revisions = revisions;
 			_items = std::move(items); _reset = std::move(reset); _submit = std::move(accept);
 			_variants = std::move(variants); _notice.clear();
 			_jumpLog = jumpLog;
 			_authorRoots = jumpLog ? Values{} : std::move(roots);
 			_jumpRoots = jumpLog ? std::move(roots) : Values{};
+			_jumpOrder = std::move(jumpOrder);
 			_editing = _items.empty() && !_jumpLog;
 			_branchEdit = _editing && _authorRoots.empty() && !_variants.empty();
 			_panel.font(font); _rows.font(font); _submenu.font(font);

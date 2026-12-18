@@ -24,3 +24,5 @@
 <!-- task:requirements:end -->
 
 [组件行为、宿主接入与成本评估草案](ref/design.md)
+
+[Git 工作区与 IntelliJ 的交互对照及修复复测](ref/intellij-interaction-audit.md)

@@ -1,6 +1,7 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "GitWorkspacePage.h"
 #include "GitRepository.h"
+#include "GitWorktree.h"
 #include "GitKeymap.h"
 #include "GitLog.h"
 #include "GitGraphCell.h"
@@ -10,11 +11,14 @@
 #include "GitLogPeriod.h"
 #include "GitControls.h"
 #include "GitDialog.h"
+#include "GitFileMenu.h"
+#include <wrl/client.h>
 #include "GitChanges.h"
 #include "GitMergeDialog.h"
 #include "GitStashDialog.h"
 #include "GitHistoryDialog.h"
 #include "GitTree.h"
+#include "GitAutoRefresh.h"
 #include "GitRemote.h"
 #include "GitBranches.h"
 #include "GitBranchPopup.h"
@@ -59,23 +63,7 @@ namespace
 	using GitWorkspace::drawIcon;
 	using GitWorkspace::marked;
 
-	bool copyText(HWND owner, const std::wstring& value)
-	{
-		if (value.empty() || !OpenClipboard(owner)) return false;
-		bool copied = false;
-		HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (value.size() + 1) * sizeof(wchar_t));
-		if (data) {
-			void* pointer = GlobalLock(data);
-			if (pointer) {
-				memcpy(pointer, value.c_str(), (value.size() + 1) * sizeof(wchar_t));
-				GlobalUnlock(data);
-				if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) { copied = true; data = nullptr; }
-			}
-			if (data) GlobalFree(data);
-		}
-		CloseClipboard();
-		return copied;
-	}
+	using GitWorkspace::copyText;
 
 	struct RepositoryState
 	{
@@ -254,7 +242,12 @@ namespace
 			size_t generation = 0;
 		};
 		size_t listGeneration = 0;
-		bool savedFilesPending = false;
+		std::vector<std::unique_ptr<GitWorkspace::RepositoryWatch>> watches;
+		std::shared_ptr<Pending<std::vector<GitWorkspace::WorkingRead>>> workingRead;
+		std::set<std::wstring> savedRoots;
+		size_t readGeneration = 0;
+		bool checkingSaved = false;
+		ULONGLONG nextCheck = 0;
 		struct ProjectRead {
 			GitWorkspace::ProjectRoots mapping;
 			std::vector<WorkspaceRead> roots;
@@ -268,6 +261,7 @@ namespace
 		{
 			filterPopup.close(false);
 			if (hwnd) { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); KillTimer(hwnd, 1); }
+			pauseWatching();
 			cancel(loading); cancel(historyLoading); cancel(detailLoading);
 			cancel(shelfLoading); cancel(relatedLoading);
 			closePreview();
@@ -397,7 +391,15 @@ namespace
 					place(button.window(), tabX, scale(2), space, top - scale(4));
 					tabX += space + scale(1);
 				};
-				tab(logTab, true, 110);
+				const int logSpace = (std::max)(0, width - tabX - padding - scale((activeLog ? 23 : 0) +
+					(worktreesShown ? 110 : 0) + (comparisonRef.name.empty() ? 0 : 368)));
+				const int slot = extraLogs.empty() ? 110 : MulDiv(logSpace, 96, scale(96)) / (1 + static_cast<int>(extraLogs.size())) - 1;
+				tab(logTab, true, (std::min)(110, (std::max)(slot, 55)));
+				if (!activeLog) ShowWindow(closeExtraLog.window(), SW_HIDE);
+				for (const auto& item : extraLogs) {
+					tab(item->tab, true, (std::min)(95, (std::max)(slot, 50)));
+					if (item.get() == activeLog) tab(closeExtraLog, true, 22);
+				}
 				tab(worktreesTab, worktreesShown, 86);
 				tab(closeTrees, worktreesShown, 22);
 				tab(comparisonTab, !comparisonRef.name.empty(), 344);
@@ -454,7 +456,7 @@ namespace
 					historyButton.window(), refreshChanges.window(), rollbackButton.window(), showChangesDiff.window(), shelveButton.window(),
 					hideBranches.window(), newBranch.window(), checkoutBranch.window(), deleteBranch.window(), compareBranch.window(),
 					myBranch.window(), fetchBranches.window(), favoriteBranch.window(), branchOptions.window(), updateBranches.window(),
-					branchPopupButton.window(), logTab.window(), worktreesTab.window(), comparisonTab.window(), closeComparison.window(),
+					branchPopupButton.window(), logTab.window(), closeExtraLog.window(), worktreesTab.window(), comparisonTab.window(), closeComparison.window(),
 					swapBranches.window(), closeTrees.window(), clearBranch.window(),
 					expandChanges.window(), collapseButton.window(), groupChanges.window(), branches.window(), branchSearch, filters[0].window()})
 					ShowWindow(control, SW_HIDE);
@@ -529,6 +531,7 @@ namespace
 			}
 			menu.closeCommands();
 			hint.hide();
+			layoutJump();
 			InvalidateRect(hwnd, nullptr, FALSE);
 		}
 
@@ -547,6 +550,9 @@ namespace
 			for (auto* button : {&expandFiles, &collapseFiles, &groupFiles, &fileDiff, &fileSource, &refreshLog, &previewButton,
 				&graphButton, &viewButton, &jumpButton, &cherryButton})
 				button->font(replacement);
+			jumpNotice.font(replacement);
+			for (auto* button : {&clearJump, &newLogJump, &closeJump, &closeExtraLog}) button->font(replacement);
+			for (const auto& item : extraLogs) item->tab.font(replacement);
 			for (auto& button : filters) button.font(replacement);
 			for (auto* button : {&hideBranches, &newBranch, &checkoutBranch, &deleteBranch, &compareBranch, &myBranch,
 				&fetchBranches, &favoriteBranch, &branchOptions, &updateBranches, &branchPopupButton, &logTab,
@@ -656,8 +662,10 @@ namespace
 
 		void refresh()
 		{
+			dismissJump();
 			if (lowerLog) { otherLog->refresh(); return; }
-			savedFilesPending = false;
+			pauseWatching();
+			savedRoots.clear();
 			cancel(loading); cancel(historyLoading); cancel(detailLoading);
 			std::map<std::wstring, GitWorkspace::Changelists> saved;
 			for (size_t i = 0; i < repositories.size(); ++i) {
@@ -677,12 +685,7 @@ namespace
 					auto data = readWorkspace(path, std::move(lists), generation, mineOnly, comparison, stopped);
 					// Git reports an untracked embedded repository as a single directory.
 					// Never turn it into a gitlink when committing its parent's files.
-					auto& entries = data.snapshot.changes;
-					entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& entry) {
-						if (entry.index != '?' || entry.path.empty() || entry.path.back() != L'/') return false;
-						const auto nested = std::filesystem::path(data.snapshot.root) / entry.path;
-						return std::filesystem::exists(nested / L".git");
-					}), entries.end());
+					GitWorkspace::excludeEmbeddedRepositories(data.snapshot);
 					result.roots.push_back(std::move(data));
 				}
 				return result;
@@ -693,6 +696,8 @@ namespace
 		static std::wstring hashOf(const GitWorkspace::Snapshot& source, const std::wstring& name)
 		{
 			if (name == L"HEAD") return source.head;
+			if ((name.size() == 40 || name.size() == 64) && name.find_first_not_of(L"0123456789abcdef") == std::wstring::npos)
+				return name;
 			for (const auto& ref : source.refs) if (ref.name == name) return ref.hash;
 			return {};
 		}
@@ -765,6 +770,15 @@ namespace
 			return queries;
 		}
 
+		void updateBranchCaption()
+		{
+			filters[0].checked = !selectedRefs.empty();
+			const auto name = selectedRefs.empty() ? L"Branch" : (excludeRef.empty() ? L"" : branchName(excludeRef) + L"..") +
+				(selectedRefs.size() == 1 ? branchName(*selectedRefs.begin()) : std::to_wstring(selectedRefs.size()) + L" branches");
+			filters[0].setContent((selectedRefs.empty() ? name : L"Branch: " + name).c_str());
+			if (!activeLog) logTab.setContent(multiple() && selectedRefs.empty() ? L"Log" : (L"Log: " + (selectedRefs.empty() ? snapshot.branch : name)).c_str());
+		}
+
 		void setBranchFilter(std::set<std::wstring> selection, std::wstring exclude = {}, bool sync = true, BranchRoots scope = {})
 		{
 			if (otherLog) return;
@@ -778,11 +792,7 @@ namespace
 				treeSelection = branchRoots;
 				populateBranches();
 			}
-			filters[0].checked = !selectedRefs.empty();
-			const auto name = selectedRefs.empty() ? L"Branch" : (excludeRef.empty() ? L"" : branchName(excludeRef) + L"..") +
-				(selectedRefs.size() == 1 ? branchName(*selectedRefs.begin()) : std::to_wstring(selectedRefs.size()) + L" branches");
-			filters[0].setContent((selectedRefs.empty() ? name : L"Branch: " + name).c_str());
-			logTab.setContent(multiple() && selectedRefs.empty() ? L"Log" : (L"Log: " + (selectedRefs.empty() ? snapshot.branch : name)).c_str());
+			updateBranchCaption();
 			if (changed) { resize(); loadHistory(true); }
 		}
 
@@ -791,6 +801,30 @@ namespace
 		std::array<std::wstring, 4> filterDescriptions;
 		GitWorkspace::LogFilterPopup filterPopup;
 		bool currentAuthor = false;
+		GitWorkspace::Surface jumpNotice;
+		GitWorkspace::Button clearJump, newLogJump, closeJump, closeExtraLog;
+		std::wstring jumpMessage, jumpTarget;
+
+		// The repository, changes and commit draft belong to the workspace.
+		// Inactive log tabs only need their query and the commit to reveal.
+		struct SavedLog {
+			GitWorkspace::LogFilter filter;
+			std::optional<std::set<std::wstring>> roots;
+			BranchRoots branches, selection;
+			std::set<std::wstring> refs, highlights;
+			std::wstring exclude, target;
+			std::array<std::wstring, 4> labels;
+			bool compare = false;
+			void resetProject() {
+				roots.reset(); branches.clear(); selection.clear(); refs.clear(); highlights.clear();
+				exclude.clear(); target.clear(); filter.paths.clear(); labels[3].clear(); compare = false;
+			}
+		};
+		struct ExtraLog { GitWorkspace::Button tab; SavedLog saved; };
+		SavedLog primaryLog;
+		std::vector<std::unique_ptr<ExtraLog>> extraLogs;
+		ExtraLog* activeLog = nullptr;
+		int logNumber = 1;
 
 		static std::wstring joined(const FilterValues& values, const wchar_t* separator)
 		{
@@ -821,11 +855,11 @@ namespace
 		}
 
 		using RefLabels = std::map<std::wstring, std::wstring>;
-		RefLabels refLabels() const
+		RefLabels refLabels(bool all = false) const
 		{
 			RefLabels labels;
 			std::map<std::wstring, unsigned> occurrences;
-			for (size_t i = 0; i < repositories.size(); ++i) if (visibleRoot(i)) {
+			for (size_t i = 0; i < repositories.size(); ++i) if (all || visibleRoot(i)) {
 				const auto& source = repository(i).snapshot;
 				if (!source.head.empty() && labels.emplace(L"HEAD", L"HEAD").second) ++occurrences[L"HEAD"];
 				for (const auto& ref : source.refs) {
@@ -900,17 +934,192 @@ namespace
 			rememberFilter(0, branchValues());
 		}
 
+		void dismissJump()
+		{
+			if (jumpMessage.empty()) return;
+			jumpMessage.clear();
+			jumpTarget.clear();
+			if (IsChild(jumpNotice.window(), GetFocus())) focus(log.window());
+			ShowWindow(jumpNotice.window(), SW_HIDE);
+		}
+
+		void layoutJump()
+		{
+			if (jumpMessage.empty()) return;
+			using GitWorkspace::place;
+			RECT rect{};
+			GetClientRect(hwnd, &rect);
+			const int gap = scale(10);
+			const int width = (std::min)(scale(460), (std::max)(0, static_cast<int>(rect.right) - 2 * gap));
+			const bool actions = !jumpTarget.empty();
+			const bool stacked = actions && !otherLog && width < scale(360);
+			const int height = scale(actions ? (stacked ? 101 : 73) : 41);
+			auto panel = jumpNotice.window();
+			place(closeJump.window(), width - scale(32), scale(6), scale(25), scale(25));
+			ShowWindow(clearJump.window(), actions ? SW_SHOWNA : SW_HIDE);
+			ShowWindow(newLogJump.window(), actions && !otherLog ? SW_SHOWNA : SW_HIDE);
+			if (actions) {
+				place(clearJump.window(), gap, scale(36), stacked ? width - 2 * gap : scale(160), scale(26));
+				if (!otherLog) place(newLogJump.window(), stacked ? gap : scale(176), scale(stacked ? 64 : 36),
+					width - gap - (stacked ? gap : scale(176)), scale(26));
+			}
+			SetWindowPos(panel, HWND_TOP, rect.right - width - gap, (std::max)(0L, rect.bottom - height - gap),
+				width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+			jumpNotice.repaint();
+		}
+
+		void notifyJump(std::wstring message, std::wstring target = {})
+		{
+			jumpMessage = std::move(message);
+			jumpTarget = std::move(target);
+			SetWindowTextW(jumpNotice.window(), jumpMessage.c_str());
+			layoutJump();
+		}
+
+		void createJumpNotice(HINSTANCE instance)
+		{
+			jumpNotice.create(hwnd, instance, 70, L"Git log notification", WS_CLIPCHILDREN);
+			const auto panel = jumpNotice.window();
+			jumpNotice.draw = [this](HDC dc, const RECT& bounds) {
+				Appearance::fill(dc, bounds, Appearance::background());
+				SetDCBrushColor(dc, Appearance::border());
+				FrameRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+				Appearance::label(dc, {scale(12), scale(4), bounds.right - scale(35), scale(35)}, jumpMessage, Appearance::text());
+			};
+			clearJump.create(panel, instance, 71, L"Clear Filters and Jump", L"Clear Filters and Jump");
+			newLogJump.create(panel, instance, 72, L"Open in New Log Tab", L"Open in New Log Tab");
+			closeJump.create(panel, instance, 73, L"Dismiss", Icon::Close);
+			clearJump.link = newLogJump.link = true;
+			clearJump.action = [this] { retryJump(false); };
+			newLogJump.action = [this] { retryJump(true); };
+			closeJump.action = [this] { dismissJump(); };
+			filterPopup.jumpFailed = [this](const std::wstring& error) { notifyJump(error); };
+		}
+
+		bool jumpKey(HWND current, const GitWorkspace::KeyStroke& key)
+		{
+			if (jumpMessage.empty() || key.control || key.alt) return false;
+			const bool inside = IsChild(jumpNotice.window(), current);
+			if (!inside && current != log.window()) return false;
+			if (key.key == VK_ESCAPE) { dismissJump(); return true; }
+			if (key.key != VK_TAB) return false;
+			std::vector<HWND> cycle{log.window()};
+			if (!jumpTarget.empty()) {
+				cycle.push_back(clearJump.window());
+				if (!otherLog) cycle.push_back(newLogJump.window());
+			}
+			cycle.push_back(closeJump.window());
+			const auto pos = std::find(cycle.begin(), cycle.end(), current) - cycle.begin();
+			focus(cycle[(pos + (key.shift ? cycle.size() - 1 : 1)) % cycle.size()]);
+			return true;
+		}
+
+		void restoreLog(SavedLog state)
+		{
+			filterPopup.close(false);
+			dismissJump();
+			filter = std::move(state.filter);
+			rootFilter = std::move(state.roots);
+			branchRoots = std::move(state.branches);
+			treeSelection = std::move(state.selection);
+			selectedRefs = std::move(state.refs);
+			highlightedRefs = std::move(state.highlights);
+			excludeRef = std::move(state.exclude);
+			filterDescriptions = std::move(state.labels);
+			style.compareBranch = state.compare;
+			GitWorkspace::editorText(search, filter.text);
+			SendMessageW(search, SCI_EMPTYUNDOBUFFER, 0, 0);
+			updateSearchCue();
+			regex.checked = filter.regex; regex.repaint();
+			matchCase.checked = filter.matchCase; matchCase.repaint();
+			const wchar_t* names[]{L"Branch", L"User", L"Date", L"Paths"};
+			for (size_t i = 1; i < filters.size(); ++i) {
+				filters[i].checked = !filterDescriptions[i].empty();
+				filters[i].setContent(filters[i].checked ? filterDescriptions[i] : names[i]);
+			}
+			updateBranchCaption();
+			if (!otherLog) populateBranches();
+			log.setCount(0);
+			commits.clear();
+			clearDetails();
+			loadHistory(true);
+			pendingNavigation = std::move(state.target);
+			if (otherLog) { resize(); focus(log.window()); }
+			else showArea(Area::Log);
+		}
+
+		void switchLog(ExtraLog* next)
+		{
+			if (next == activeLog) { showArea(Area::Log); return; }
+			auto target = pendingNavigation;
+			const int row = selectedCommit();
+			if (target.empty() && row >= 0 && static_cast<size_t>(row) < commits.size()) target = commits[row].key();
+			auto& previous = activeLog ? activeLog->saved : primaryLog;
+			previous = {filter, rootFilter, branchRoots, treeSelection, selectedRefs, highlightedRefs, excludeRef,
+				std::move(target), filterDescriptions, style.compareBranch};
+			activeLog = next;
+			restoreLog(std::move(next ? next->saved : primaryLog));
+		}
+
+		void closeActiveLog()
+		{
+			const auto it = std::find_if(extraLogs.begin(), extraLogs.end(),
+				[this](const auto& item) { return item.get() == activeLog; });
+			if (it == extraLogs.end()) return;
+			auto closing = std::move(*it);
+			auto previous = it == extraLogs.begin() ? nullptr : (it - 1)->get();
+			extraLogs.erase(it);
+			switchLog(previous);
+		}
+
+		void retryJump(bool newTab)
+		{
+			if (jumpTarget.empty()) return;
+			SavedLog clean;
+			clean.target = jumpTarget;
+			clean.filter.matchCase = filter.matchCase;
+			clean.filter.regex = filter.regex;
+			if (filter.order == GitWorkspace::LogOrder::Topological) clean.filter.order = filter.order;
+			if (!newTab) { restoreLog(std::move(clean)); return; }
+			openLogTab(std::move(clean));
+		}
+
+		void openLogTab(SavedLog clean)
+		{
+			try {
+				auto tab = std::make_unique<ExtraLog>();
+				const auto label = L"Log (" + std::to_wstring(++logNumber) + L")";
+				auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+				tab->tab.create(hwnd, instance, 78 + logNumber, label.c_str(), label.c_str());
+				tab->tab.font(font);
+				tab->tab.action = [this, item = tab.get()] { switchLog(item); };
+				tab->saved = std::move(clean);
+				extraLogs.push_back(std::move(tab));
+				switchLog(extraLogs.back().get());
+			} catch (const std::exception& error) { issue(L"Open Log Tab", error); }
+		}
+
 		void goToRef()
 		{
 			if (filterPopup.anchoredAt(jumpButton.window())) { filterPopup.close(true); return; }
+			dismissJump();
+			// Prefer the current view for duplicate refs, but also resolve excluded roots.
+			std::vector<size_t> order;
+			const auto visible = logRoots();
+			if (!visible[activeRoot].empty()) order.push_back(activeRoot);
+			for (size_t i = 0; i < visible.size(); ++i)
+				if (i != activeRoot && !visible[i].empty()) order.push_back(i);
+			for (size_t i = 0; i < visible.size(); ++i)
+				if (visible[i].empty()) order.push_back(i);
 			filterPopup.open(jumpButton.window(), font, {}, {}, {},
-				[this](const std::wstring& hash) { selectHash(hash); }, refVariants(refLabels(), true), logRoots(), log.window());
+				[this](const std::wstring& hash) { selectHash(hash); }, refVariants(refLabels(true), true),
+				logRoots(true), log.window(), std::move(order));
 		}
 
 		void loadHistory(bool replace)
 		{
 			if (snapshot.root.empty()) return;
-			if (replace) { cancel(historyLoading); pendingNavigation.clear(); }
+			if (replace) { dismissJump(); cancel(historyLoading); pendingNavigation.clear(); }
 			else if (historyLoading || !historyMore || historyFailed) return;
 			replaceHistory = replace; historyFailed = false;
 			auto sources = replace ? historyQueries() : historySources;
@@ -1407,6 +1616,7 @@ namespace
 
 		void selectHash(const std::wstring& hash)
 		{
+			if (historyLoading && replaceHistory) { pendingNavigation = hash; return; }
 			if (commits.folding()) projectLog([&] { return commits.reveal(hash); });
 			for (size_t i = 0; i < commits.size(); ++i) if (commits[i].key() == hash) {
 				log.select(static_cast<int>(i));
@@ -1415,7 +1625,10 @@ namespace
 			if (historyMore && !historyFailed) { pendingNavigation = hash; loadHistory(false); }
 			else {
 				pendingNavigation.clear();
-				status(L"The commit is outside the current log filters.");
+				const bool filtered = rootFilter || !selectedRefs.empty() || filter.filtered() || filter.noMerges ||
+					filter.order == GitWorkspace::LogOrder::FirstParent;
+				if (filtered) notifyJump(L"The commit is outside the current log filters.", hash);
+				else notifyJump(L"The commit is not in this log.");
 			}
 		}
 
@@ -1451,23 +1664,38 @@ namespace
 			return result;
 		}
 
+		std::vector<GitWorkspace::FileTarget> fileTargets(HWND list) const
+		{
+			std::vector<GitWorkspace::FileTarget> targets;
+			std::set<std::pair<size_t, std::wstring>> seen;
+			if (list == changes.window()) {
+				for (const auto& entry : chosenRows()) {
+					const auto& file = changedFile(entry);
+					if (!seen.emplace(entry.repository, file.path).second) continue;
+					targets.push_back({repository(entry.repository).snapshot.root, file.path, file.originalPath, {},
+						file.worktree == 'D' || file.index == 'D', file.index == '?', file.conflict});
+				}
+			} else if (list == related.window()) {
+				for (int index : localSelection()) {
+					const auto& file = relatedData.files[index];
+					targets.push_back({repository(relatedRoot).snapshot.root, file.path, file.originalPath, {}, file.status == L"D"});
+				}
+			} else if (list == files.window()) {
+				for (int index : selectedFiles()) {
+					const auto& file = visibleFiles[index];
+					if (!seen.emplace(file.repository, file.path).second) continue;
+					targets.push_back({repository(file.repository).snapshot.root, file.path, file.originalPath, file.revision, file.status == L"D"});
+				}
+			}
+			return targets;
+		}
+
 		std::vector<std::wstring> selectedPaths(HWND list) const
 		{
 			std::vector<std::wstring> paths;
-			if (list == changes.window()) {
-				for (const auto& entry : chosenRows()) {
-					const auto path = repository(entry.repository).snapshot.root + L"/" + changedFile(entry).path;
-					if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths.push_back(path);
-				}
-			} else if (list == related.window()) {
-				for (int index : localSelection()) paths.push_back(repository(relatedRoot).snapshot.root + L"/" + relatedData.files[index].path);
-			} else if (list == files.window()) {
-				for (int index : selectedFiles()) paths.push_back(repository(visibleFiles[index].repository).snapshot.root + L"/" + visibleFiles[index].path);
-			}
-			for (auto& path : paths) std::replace(path.begin(), path.end(), L'/', L'\\');
+			for (const auto& file : fileTargets(list)) paths.push_back(file.fullPath());
 			return paths;
 		}
-
 		void editSource(HWND list)
 		{
 			auto paths = selectedPaths(list);
@@ -1613,7 +1841,7 @@ namespace
 			catch (const std::exception& error) { status(GitWorkspace::fromUtf8(error.what())); }
 		}
 
-		void showDiff(HWND list, bool threeVersions = false)
+		void showDiff(HWND list, bool threeVersions = false, bool standalone = false)
 		{
 			if (list == changes.window()) {
 				if (shelfShown) { showShelfPatch(); return; }
@@ -1629,7 +1857,10 @@ namespace
 
 			activateContext();
 			try {
-				selection.preview = list == files.window() || list == related.window();
+				selection.preview = !standalone && !threeVersions;
+				if (standalone && selection.index < selection.files.size())
+					std::rotate(selection.files.begin(), selection.files.begin() + selection.index, selection.files.end());
+				if (standalone) selection.index = 0;
 				openDiff(std::move(selection), editor, GetDlgCtrlID(list), true);
 			} catch (const std::exception& error) {
 				status(GitWorkspace::fromUtf8(error.what()));
@@ -1645,6 +1876,7 @@ namespace
 			HWND current = GetFocus();
 			if (keymap.hostCommand(stroke)) { activateContext(); return false; }
 			if (filterPopup.translate(message)) return true;
+			if (jumpKey(current, stroke)) return true;
 			if (!stroke.alt && !stroke.control && !stroke.shift && (stroke.key == VK_DOWN || stroke.key == VK_DELETE)) {
 				for (size_t i = 0; i < filters.size(); ++i) if (current == filters[i].window()) {
 					if (stroke.key == VK_DELETE) clearFilter(i);
@@ -1661,7 +1893,7 @@ namespace
 				}
 				if (preview->translate(message)) return true;
 			}
-			if (menu.visible() && current == menu.window()) {
+			if (menu.visible() && menu.contains(current)) {
 				DispatchMessageW(&message);
 				return true;
 			}
@@ -1706,7 +1938,13 @@ namespace
 			const bool logContext = area == Area::Log && (current == log.window() || current == files.window() ||
 				current == details || current == branches.window() || current == search || current == branchSearch);
 			if ((list || logContext) && keymap.startsShortcut(stroke)) {
-				if (list) contextual = contextActions(current);
+				if (list) {
+					contextual = contextActions(current);
+					for (size_t i = 0; i < contextual.size(); ++i) {
+						auto children = std::move(contextual[i].children);
+						for (auto& child : children) contextual.push_back(std::move(child));
+					}
+				}
 				if (logContext) {
 					logShortcutItems(contextual);
 					if (!list) contextual.push_back({L"Refresh", true, [this] { refresh(); }, GitCommand::Refresh});
@@ -1922,6 +2160,7 @@ namespace
 		{
 			if (otherLog) return;
 			if (area != next) {
+				dismissJump();
 				cancel(relatedLoading);
 				related.setCount(0);
 				relatedData = {};
@@ -1930,7 +2169,11 @@ namespace
 			area = next;
 				related.twoLines = area == Area::Worktrees;
 			}
-			logTab.checked = area == Area::Log; logTab.repaint();
+			logTab.checked = area == Area::Log && !activeLog; logTab.repaint();
+			for (const auto& item : extraLogs) {
+				item->tab.checked = area == Area::Log && item.get() == activeLog;
+				item->tab.repaint();
+			}
 			worktreesTab.checked = area == Area::Worktrees; worktreesTab.repaint();
 			comparisonTab.checked = area == Area::Local; comparisonTab.repaint();
 			if (area != Area::Log) loadRelated();
@@ -2245,6 +2488,8 @@ namespace
 			activeRoot = selected;
 			static_cast<RepositoryState&>(*this) = std::move(repositories[activeRoot]);
 			if (structureChanged) {
+				primaryLog.resetProject();
+				for (auto& item : extraLogs) item->saved.resetProject();
 				cancel(shelfLoading);
 				shelves.clear();
 				expandedChanges.clear();
@@ -2260,8 +2505,14 @@ namespace
 				if (multiple()) style.showHash = true;
 				if (area != Area::Log) showArea(Area::Log);
 			}
+			std::optional<ChangesPosition> position;
+			if (!structureChanged && !otherLog && !shelfShown) position.emplace(sideTree, changes);
 			++listGeneration;
 			applyRepository(std::move(snapshot));
+			if (position) {
+				position->restore(sideTree, changes);
+				enableChangeActions();
+			}
 			if (otherLog) {
 				otherLog->branchDisplay = branchDisplay;
 				otherLog->recent = recent;
@@ -2274,6 +2525,7 @@ namespace
 
 		void applyRepository(GitWorkspace::Snapshot next)
 		{
+			pauseWatching();
 			branchPicker.close(false);
 			filterPopup.close(false);
 			updating = true;
@@ -2286,7 +2538,7 @@ namespace
 			for (size_t i = 0; i < repositories.size(); ++i) style.addReferences(repository(i).snapshot, i);
 			historySources.clear();
 			if (!otherLog) {
-				if (selectedRefs.empty()) logTab.setContent(multiple() ? L"Log" : (L"Log: " + snapshot.branch).c_str());
+				if (!activeLog && selectedRefs.empty()) logTab.setContent(multiple() ? L"Log" : (L"Log: " + snapshot.branch).c_str());
 				showCurrentRoot();
 				populateChanges();
 				if (shelfShown) loadShelf();
@@ -2297,10 +2549,145 @@ namespace
 			loadHistory(true);
 		}
 
+		bool activeWorkspace() const
+		{
+			if (lowerLog || !IsWindowVisible(hwnd)) return false;
+			const HWND host = owner();
+			if (GetActiveWindow() != host || IsIconic(host) || !IsWindowEnabled(host)) return false;
+			// Both panes can be visible in a split window. Only the current page
+			// in the focused view should initiate background reads.
+			const auto active = reinterpret_cast<Buffer*>(SendMessageW(host, NPPM_GETCURRENTBUFFERID, 0, 0));
+			return active && active->page() && active->page()->contains(editor, hwnd);
+		}
+
+		void pauseWatching()
+		{
+			cancel(workingRead);
+			watches.clear();
+			nextCheck = 0;
+		}
+
+		bool interacting() const
+		{
+			return menu.visible() || branchPicker.visible() || filterPopup.visible() ||
+				commitPopup.visible() || GetCapture() != nullptr;
+		}
+
+		void applyWorkingRead(std::vector<GitWorkspace::WorkingRead> results)
+		{
+			using namespace GitWorkspace;
+			if (readGeneration != listGeneration) {
+				// A checkbox or a changelist changed while the worker owned its copy.
+				// Re-read from the current selection instead of applying stale choices.
+				for (const auto& item : results) {
+					const auto index = findRoot(item.before.root);
+					if (index < watches.size()) watches[index].reset();
+				}
+				return;
+			}
+			for (const auto& item : results)
+				if (item.reload) { refresh(); return; }
+
+			bool rebuild = false, relatedChanged = false;
+			std::wstring reviews, error;
+			for (auto& item : results) {
+				const auto index = findRoot(item.before.root);
+				if (index == SIZE_MAX) continue;
+				if (item.initialWatch) watches[index] = std::move(item.initialWatch);
+				if (!item.error.empty()) {
+					error = item.before.root + L": " + item.error;
+					continue;
+				}
+				if (!watches[index] || !watches[index]->available())
+					error = L"Directory notifications unavailable: " + item.before.root;
+				if (!item.changed) continue;
+				auto& state = repository(index);
+				state.snapshot.changes = std::move(item.before.changes);
+				state.changelists = std::move(item.lists);
+				rebuild = true;
+				if (index == relatedRoot) relatedChanged = true;
+				if (!item.review.empty()) reviews += item.before.root + L"\n" + item.review + L"\n";
+			}
+			if (rebuild) {
+				++listGeneration;
+				if (!shelfShown) {
+					const ChangesPosition position(sideTree, changes);
+					populateChanges();
+					position.restore(sideTree, changes);
+					enableChangeActions();
+				}
+				if (area == Area::Local && relatedChanged) loadRelated();
+			}
+			if (!error.empty()) status(error);
+			if (!reviews.empty()) showDetails(owner(), L"Review Changelists",
+				L"Some changed lines no longer match a single changelist. Review these files before committing.", reviews);
+		}
+
+		void pollWorkingTree()
+		{
+			using namespace GitWorkspace;
+			if (loading || snapshot.root.empty() || interacting()) return;
+			if (workingRead) {
+				auto result = workingRead;
+				std::unique_lock<std::mutex> lock(result->mutex, std::try_to_lock);
+				if (!lock.owns_lock() || !result->done) return;
+				workingRead.reset();
+				lock.unlock();
+				if (!result->error.empty()) { status(result->error); return; }
+				applyWorkingRead(std::move(result->value));
+				return;
+			}
+			const auto now = GetTickCount64();
+			if (now < nextCheck) return;
+			nextCheck = now + 3000;
+			watches.resize(repositories.size());
+			std::vector<WorkingRead> batch;
+			for (size_t i = 0; i < watches.size(); ++i) {
+				const auto& state = repository(i);
+				const auto& source = state.snapshot;
+				auto& watch = watches[i];
+				const bool metadata = !watch || watch->takeMetadata();
+				const bool work = !watch || watch->work.take();
+				if (!metadata && !work && !savedRoots.count(source.root)) continue;
+				auto& item = batch.emplace_back();
+				item.before.root = source.root;
+				item.before.gitDirectory = source.gitDirectory;
+				item.before.commonDirectory = source.commonDirectory;
+				item.before.head = source.head;
+				item.before.branch = source.branch;
+				item.before.operation = source.operation;
+				item.before.mergeHead = source.mergeHead;
+				item.before.resolved = source.resolved;
+				item.before.changes = source.changes;
+				item.checkRefs = metadata;
+				if (item.checkRefs) item.before.refs = source.refs;
+				item.lists = state.changelists;
+				item.activate = !watch;
+			}
+			if (batch.empty()) return;
+			readGeneration = listGeneration;
+			checkingSaved = !savedRoots.empty();
+			savedRoots.clear();
+			workingRead = start<std::vector<WorkingRead>>([items = std::move(batch)](const std::atomic_bool& stop) mutable {
+				for (auto& item : items) {
+					if (stop) break;
+					try { item.read(stop); }
+					catch (const std::exception& e) { item.error = fromUtf8(e.what()); }
+					if (item.reload) break;
+				}
+				return std::move(items);
+			});
+		}
+
 		void poll()
 		{
+			const bool active = activeWorkspace();
+			if (!active && (workingRead || !watches.empty())) pauseWatching();
 			if (!IsWindowEnabled(owner())) return;
-			if (savedFilesPending) refresh();
+			// Command handlers use the selected rows and active repository. Let
+			// workers finish, but publish their results after the menu closes.
+			if (menu.visible() && !menu.showingOptions()) return;
+			if (active) pollWorkingTree();
 			pollRelated();
 			if (loading) {
 				auto state = loading;
@@ -3095,7 +3482,7 @@ namespace
 		bool performCommit(bool withPush, bool all = false, const CommitDraft* draft = nullptr)
 		{
 			using namespace GitWorkspace;
-			if (snapshot.root.empty() || loading || savedFilesPending) return false;
+			if (snapshot.root.empty() || loading || !savedRoots.empty() || (workingRead && checkingSaved)) return false;
 			const auto message = draft ? draft->message : editorText(commitMessage);
 			if (message.find_first_not_of(L" \t\r\n") == std::wstring::npos) { focus(commitMessage); status(L"Enter a commit message."); return false; }
 			try {
@@ -3203,34 +3590,44 @@ namespace
 			});
 		}
 
-		bool syncBranch(GitWorkspace::RemoteTarget& target, GitWorkspace::UpdateMethod method, const std::wstring& title)
+		static GitWorkspace::Snapshot checkUpdateSource(const GitWorkspace::RemoteTarget& target, const std::atomic_bool& stop)
+		{
+			using namespace GitWorkspace;
+			auto state = readRepository(target.root, stop);
+			if (state.head != target.hash || state.branch != (target.current.empty() ? L"(detached)" : target.current))
+				throw std::runtime_error("The checked-out branch changed. Review the update again.");
+			if (state.operation != Operation::None || std::any_of(state.changes.begin(), state.changes.end(), [](const auto& f) { return f.conflict; }))
+				throw std::runtime_error(std::filesystem::path(target.root).u8string() + "\nFinish the current Git operation before updating.");
+			return state;
+		}
+
+		bool syncBranch(GitWorkspace::RemoteTarget& target, GitWorkspace::UpdateMethod method, const std::wstring& title,
+			const std::wstring& fetchedTip = {})
 		{
 			using namespace GitWorkspace;
 			const auto root = target.root;
-			checkSaved({}, true);
+			checkSaved({}, true, root);
 			const auto source = runOperation<Snapshot>(owner(), L"Check Working Tree", [target](const std::atomic_bool& stop) {
 				validateTarget(target, stop);
-				auto state = readRepository(target.root, stop);
-				if (state.head != target.hash || state.branch != (target.current.empty() ? L"(detached)" : target.current))
-					throw std::runtime_error("The checked-out branch changed. Review the update again.");
-				if (state.operation != Operation::None || std::any_of(state.changes.begin(), state.changes.end(), [](const auto& f) { return f.conflict; }))
-					throw std::runtime_error("Finish the current Git operation before updating.");
-				return state;
+				return checkUpdateSource(target, stop);
 			});
 			const bool reset = method == UpdateMethod::Reset;
 			if (!reset && !source.head.empty() && std::any_of(source.changes.begin(), source.changes.end(),
 				[](const auto& change) { return change.index != '?'; })) {
 				if (!confirm(owner(), L"Local Changes",
+					(fetchedTip.empty() ? std::wstring{} : rootLabel + L"\n") +
 					L"Save tracked changes in Git Stash and restore them with their staging state after updating?", L"Stash and Update")) return false;
 				savedChanges = runOperation<std::wstring>(owner(), L"Save Local Changes", [source](const std::atomic_bool& stop) {
 					return saveLocalChanges(source, {}, stop);
 				});
 			}
-			return gitOperation(title, [root, target, method, reset](const std::atomic_bool& stop) {
+			return gitOperation(title, [root, target, method, reset, fetchedTip](const std::atomic_bool& stop) {
 				const auto ensureSource = [&] {
 					const auto current = readTarget(root, {}, {}, false, stop);
 					if (current.current != target.current || current.hash != target.hash)
 						throw std::runtime_error("The checked-out branch changed while updating.");
+					if (!fetchedTip.empty() && (current.trackingRemote != target.trackingRemote || current.trackingBranch != target.trackingBranch))
+						throw std::runtime_error("The upstream changed. Review the project update again.");
 				};
 				if (reset) {
 					const auto tip = fetchBranch(target, stop);
@@ -3238,6 +3635,10 @@ namespace
 					return gitCommand(root, {L"switch", L"-C", target.current, tip}, stop);
 				}
 				ensureSource();
+				if (!fetchedTip.empty()) {
+					if (method == UpdateMethod::Rebase) return gitCommand(root, {L"rebase", L"--no-autostash", fetchedTip}, stop);
+					return gitCommand(root, {L"merge", L"--ff", L"--no-edit", L"--no-autostash", fetchedTip}, stop);
+				}
 				std::vector<std::wstring> args{L"pull", L"--no-edit", L"--no-autostash"};
 				if (method == UpdateMethod::Rebase) args.push_back(L"--rebase");
 				else if (method == UpdateMethod::Merge) args.insert(args.end(), {L"--no-rebase", L"--ff"});
@@ -3250,7 +3651,7 @@ namespace
 				}
 				args.insert(args.end(), {L"--", target.remote, L"refs/heads/" + target.branch});
 				return gitCommand(root, args, stop);
-			}, true, true, &target.hash);
+			}, true, true, &target.hash, fetchedTip.empty());
 		}
 
 		bool showPush(GitWorkspace::RemoteTarget target)
@@ -3414,10 +3815,6 @@ namespace
 				items.push_back({L"Create Patch", true, [this, selected] { createPatch(selected); }, GitCommand::CreatePatch});
 				items.push_back({L"Rollback", true, [this, selected] { rollbackChanges(selected); }, GitCommand::Rollback});
 				items.push_back({L"Create Patch to Clipboard", true, [this, selected] { createPatch(selected, true); }, GitCommand::CopyPatch});
-			} else {
-				std::vector<ChangeRow> untracked;
-				for (const auto& row : selected) if (snapshot.changes[row.file].index == '?') untracked.push_back(row);
-				if (!untracked.empty()) items.push_back({L"Add to VCS", true, [this, untracked] { stageRows(untracked, false); }, GitCommand::AddFiles});
 			}
 			if (!stagingMode) items.push_back({L"Commit Files...", !loading, [this, selected] { commitSelection(selected); }, GitCommand::CommitFiles});
 		}
@@ -4230,7 +4627,7 @@ namespace
 		}
 
 		bool gitOperation(const std::wstring& title, std::function<std::string(const std::atomic_bool&)> work,
-			bool resolve, bool manageOperation, std::wstring* updated = nullptr)
+			bool resolve, bool manageOperation, std::wstring* updated = nullptr, bool refreshAfter = true)
 		{
 			using namespace GitWorkspace;
 			const auto root = snapshot.root;
@@ -4262,7 +4659,7 @@ namespace
 				}
 			}
 			if (!error.empty()) showDetails(owner(), title, L"Git reported an error.", error);
-			refresh();
+			if (refreshAfter) refresh();
 			return error.empty() && complete;
 		}
 
@@ -4467,11 +4864,16 @@ namespace
 			} catch (const std::exception& error) { issue(L"Compare Revisions", error); }
 		}
 
-		void compareWithLocal(const GitWorkspace::CommitFile& file)
+		void compareWithLocal(GitWorkspace::CommitFile file, bool before = false)
 		{
 			using namespace GitWorkspace;
 			DiffRequest request;
 			request.root = repository(file.repository).snapshot.root;
+			if (before) {
+				file.revision = file.parent;
+				if (!file.originalPath.empty()) file.path = file.originalPath;
+				file.status = L"M";
+			}
 			request.left = {file.status[0] == L'D' ? L"" : file.revision, file.path, file.revision.substr(0, 10)};
 			request.right = {L"", file.path, L"Local"};
 			const auto local = request.root + L"\\" + file.path;
@@ -4491,17 +4893,21 @@ namespace
 			return head;
 		}
 
-		bool isCurrent(const GitWorkspace::Ref& ref) const
+		static bool isCurrent(const GitWorkspace::Snapshot& source, const GitWorkspace::Ref& ref)
 		{
-			return ref.name == L"HEAD" || (ref.local() && ref.shortName() == snapshot.branch);
+			return ref.name == L"HEAD" || (ref.local() && ref.shortName() == source.branch);
+		}
+		bool isCurrent(const GitWorkspace::Ref& ref) const { return isCurrent(snapshot, ref); }
+
+		static bool hasUpstream(const GitWorkspace::Ref& ref)
+		{
+			return ref.local() && !ref.trackingRemote.empty() && !ref.trackingRef.empty();
 		}
 
 		bool canUpdate(const std::vector<GitWorkspace::Ref>& refs) const
 		{
 			return !refs.empty() && snapshot.operation == GitWorkspace::Operation::None &&
-				std::all_of(refs.begin(), refs.end(), [](const auto& ref) {
-					return ref.local() && !ref.trackingRemote.empty() && !ref.trackingRef.empty();
-				});
+				std::all_of(refs.begin(), refs.end(), hasUpstream);
 		}
 
 		void enableBranchActions()
@@ -4538,18 +4944,24 @@ namespace
 			for (const auto& ref : selectedBranches()) if (!ref.tag() && !isCurrent(ref)) compareBranches(current, ref);
 		}
 
-		bool changeBranchDisplay(GitWorkspace::BranchDisplay next)
+		bool changeBranchDisplay(size_t index, GitWorkspace::BranchDisplay next)
 		{
-			if (!displayError.empty()) { status(displayError); return false; }
-			try { GitWorkspace::saveBranchDisplay(snapshot, next); }
+			auto& state = repository(index);
+			if (!state.displayError.empty()) { status(state.displayError); return false; }
+			try { GitWorkspace::saveBranchDisplay(state.snapshot, next); }
 			catch (const std::exception& error) { issue(L"Git Branches", error); return false; }
-			const bool redraw = next.tags != branchDisplay.tags || next.group != branchDisplay.group ||
-				next.favorites != branchDisplay.favorites;
-			branchDisplay = std::move(next);
+			const bool redraw = next.tags != state.branchDisplay.tags || next.group != state.branchDisplay.group ||
+				next.favorites != state.branchDisplay.favorites;
+			state.branchDisplay = std::move(next);
 			if (redraw && !otherLog) populateBranches();
 			// An already-running refresh may have read the previous preferences.
 			if (loading || (lowerLog && otherLog->loading)) refresh();
 			return true;
+		}
+
+		bool changeBranchDisplay(GitWorkspace::BranchDisplay next)
+		{
+			return changeBranchDisplay(activeRoot, std::move(next));
 		}
 
 		void toggleFavorites()
@@ -4642,7 +5054,7 @@ namespace
 					updateOtherBranches(source, others, stop);
 					return true;
 				});
-				if (includeCurrent) updateProject();
+				if (includeCurrent) updateCurrentBranch();
 				if (!others.empty()) refresh();
 			} catch (const std::exception& error) { issue(L"Update Selected Branches", error); refresh(); }
 		}
@@ -4678,7 +5090,7 @@ namespace
 				const bool success = gitOperation(L"Checkout", [source = snapshot, ref, plan](const std::atomic_bool& stop) {
 					return checkout(source, ref, plan, stop);
 				}, true, !plan.rebase.empty());
-				if (success && update) updateProject();
+				if (success && update) updateCurrentBranch();
 			} catch (const std::exception& error) { issue(L"Checkout", error); refresh(); }
 		}
 
@@ -4691,13 +5103,14 @@ namespace
 			} catch (const std::exception& error) { issue(L"New Worktree", error); }
 		}
 
-		void referenceActions(std::vector<GitWorkspace::Menu::Item>& items, const GitWorkspace::Ref& ref)
+		void referenceActions(std::vector<GitWorkspace::Menu::Item>& items, const GitWorkspace::Ref& ref,
+			const GitWorkspace::Snapshot& source)
 		{
 			using namespace GitWorkspace;
 			const auto name = ref.shortName();
-			const bool current = isCurrent(ref), linked = !current && !ref.worktree.empty();
-			const bool idle = !loading && snapshot.operation == Operation::None;
-			const bool hasHead = !snapshot.head.empty();
+			const bool current = isCurrent(source, ref), linked = !current && !ref.worktree.empty();
+			const bool idle = !loading && source.operation == Operation::None;
+			const bool hasHead = !source.head.empty();
 			if (!current) {
 				if (linked) items.push_back({L"Open Worktree", true, [this, ref] { switchBranch(ref); }, GitCommand::CheckoutWorktree});
 				else items.push_back({L"Checkout", idle, [this, ref] { switchBranch(ref); }, GitCommand::Checkout});
@@ -4723,7 +5136,7 @@ namespace
 						runGitAction(L"Rename Branch", {L"branch", L"-m", L"--", name, fields[0].second}, false);
 				}, GitCommand::RenameBranch});
 			} else if (ref.tag()) {
-				for (const auto& remote : snapshot.remotes) {
+				for (const auto& remote : source.remotes) {
 					items.push_back({L"Push Tag to " + remote, true, [this, remote, ref] {
 						gitOperation(L"Push Tag", [root = snapshot.root, remote, ref](const std::atomic_bool& stop) {
 							checkRemote(root, remote, stop);
@@ -4732,41 +5145,49 @@ namespace
 					}, GitCommand::PushTag});
 				}
 			} else if (ref.remote()) {
-				const auto target = remoteBranch(snapshot, ref);
+				const auto target = remoteBranch(source, ref);
 				if (!target.first.empty()) {
-					const bool enabled = idle && snapshot.branch != L"(detached)";
-					items.push_back({L"Pull into " + snapshot.branch + L" Using Merge", enabled, [this, target] {
+					const bool enabled = idle && source.branch != L"(detached)";
+					items.push_back({L"Pull into " + source.branch + L" Using Merge", enabled, [this, target] {
 						pullBranch(target.first, target.second, UpdateMethod::Merge);
 					}, GitCommand::PullWithMerge});
-					items.push_back({L"Pull into " + snapshot.branch + L" Using Rebase", enabled, [this, target] {
+					items.push_back({L"Pull into " + source.branch + L" Using Rebase", enabled, [this, target] {
 						pullBranch(target.first, target.second, UpdateMethod::Rebase);
 					}, GitCommand::PullWithRebase});
 				}
 			}
 			if (!current && !linked && !ref.tag()) {
-				items.push_back({L"Checkout and Rebase onto " + snapshot.branch, idle && hasHead, [this, ref] {
+				items.push_back({L"Checkout and Rebase onto " + source.branch, idle && hasHead, [this, ref] {
 					switchBranch(ref, true);
 				}, GitCommand::CheckoutRebase});
-				if (ref.local() && !snapshot.remotes.empty()) items.push_back({L"Checkout and Update", idle && canUpdate({ref}),
+				if (ref.local() && !source.remotes.empty()) items.push_back({L"Checkout and Update", idle && hasUpstream(ref),
 					[this, ref] { switchBranch(ref, false, true); }, GitCommand::CheckoutUpdate});
 			}
-			if (ref.local() && !snapshot.remotes.empty()) items.push_back({L"Update", idle && canUpdate({ref}),
+			if (ref.local() && !source.remotes.empty()) items.push_back({L"Update", idle && hasUpstream(ref),
 				[this, ref] { updateSelected({ref}); }, GitCommand::UpdateBranch});
 			items.push_back({L"Show Diff with Working Tree", true, [this, ref] { showWorkingDiff(ref); }, GitCommand::CompareLocal});
 			items.push_back({L"New Worktree...", hasHead, [this, ref] { createWorktree(ref); }, GitCommand::NewWorktree});
-			if (!current) items.push_back({L"Delete...", canDeleteRefs(snapshot, {ref}), [this, ref] {
+			if (!current) items.push_back({L"Delete...", canDeleteRefs(source, {ref}), [this, ref] {
 				deleteSelection({ref});
 			}, GitCommand::DeleteRef});
 		}
 
-		std::vector<GitWorkspace::Menu::Item> popupReferences(const GitWorkspace::Ref& ref)
+		std::vector<GitWorkspace::Menu::Item> popupReferences(size_t index, const GitWorkspace::Ref& ref)
 		{
 			using namespace GitWorkspace;
 			std::vector<Menu::Item> items;
-			referenceActions(items, ref);
+			const auto& source = repository(index).snapshot;
+			referenceActions(items, ref, source);
 			if (ref.local()) items.push_back({L"Push...", true, [this, ref] { push(ref.shortName()); }, GitCommand::Push});
 			const auto name = ref.shortName();
 			for (auto& item : items) {
+				// Hover and search must not change the active repository.
+				item.action = [this, root = source.root, action = std::move(item.action)] {
+					const auto index = findRoot(root);
+					if (index == SIZE_MAX) return;
+					useRoot(index);
+					action();
+				};
 				if (item.id == GitCommand::CheckoutNew) item.label = L"New Branch from '" + name + L"'...";
 				if (item.id == GitCommand::NewWorktree) item.label = L"New Worktree from '" + name + L"'...";
 			}
@@ -4796,7 +5217,7 @@ namespace
 			if (snapshot.root.empty()) return;
 			menu.close(); hint.hide();
 			std::vector<Menu::Item> items{
-				{L"Update Project...", !snapshot.head.empty() && snapshot.operation == Operation::None,
+				{L"Update Project...", multiple() || (!snapshot.head.empty() && snapshot.operation == Operation::None),
 					[this] { updateProject(); }, GitCommand::UpdateProject},
 				{L"Commit...", true, [this] { openCommit(); }, GitCommand::OpenCommit},
 				{L"Push...", multiple() || !snapshot.head.empty(), [this] { pushProject(); }, GitCommand::Push}
@@ -4813,11 +5234,16 @@ namespace
 			items.push_back({L"New Worktree...", !snapshot.head.empty(), [this] { createWorktree(headRef()); }, GitCommand::NewWorktree});
 			items.push_back({L"Checkout Tag or Revision...", !snapshot.head.empty(), [this] { checkoutRevision(); }, GitCommand::CheckoutRevision});
 			try {
-				branchPicker.open(otherLog ? log.window() : branchPopupButton.window(), font, keymap, snapshot, branchDisplay,
+				std::vector<BranchPopupSource> sources;
+				for (size_t i = 0; i < repositories.size(); ++i) {
+					const auto& state = repository(i);
+					sources.push_back({&state.snapshot, &state.branchDisplay, state.rootLabel});
+				}
+				branchPicker.open(otherLog ? log.window() : branchPopupButton.window(), font, keymap, std::move(sources), activeRoot,
 					recent, std::move(items), {L"Fetch", !snapshot.remotes.empty(),
 						[this] { runGitAction(L"Fetch", {L"fetch", L"--all"}, false); }, GitCommand::Fetch},
-					[this](const Ref& ref) { return popupReferences(ref); },
-					[this](BranchDisplay updated) { return changeBranchDisplay(std::move(updated)); });
+					[this](size_t i, const Ref& ref) { return popupReferences(i, ref); },
+					[this](size_t i, BranchDisplay updated) { return changeBranchDisplay(i, std::move(updated)); });
 			} catch (const std::exception& error) { issue(L"Git Branches", error); }
 		}
 
@@ -4993,7 +5419,7 @@ namespace
 					const auto name = ref.shortName();
 					items[2] = {L"Push " + name + L"...", true, [this, name] { push(name); }, GitCommand::Push};
 				}
-				referenceActions(items, ref);
+				referenceActions(items, ref, snapshot);
 			} else if ((!hasHead && refs.size() == 2) || (hasHead && refs.size() == 1)) {
 				const auto one = hasHead ? headRef() : refs.front();
 				const auto two = refs.back();
@@ -5006,7 +5432,7 @@ namespace
 					[this, refs] { updateSelected(refs); }, GitCommand::UpdateBranch});
 				items.push_back({L"Delete...", canDeleteRefs(snapshot, refs), [this, refs] { deleteSelection(refs); }, GitCommand::DeleteRef});
 			}
-			items.push_back({L"Update Project", snapshot.operation == Operation::None && !snapshot.head.empty(),
+			items.push_back({L"Update Project", multiple() || (snapshot.operation == Operation::None && !snapshot.head.empty()),
 				[this] { updateProject(); }, GitCommand::UpdateProject});
 			items.push_back({L"Manage Remotes...", !snapshot.root.empty(), [this] { remotes(); }, GitCommand::Remotes});
 			if (refs.empty()) {
@@ -5037,6 +5463,78 @@ namespace
 		}
 
 		void updateProject()
+		{
+			using namespace GitWorkspace;
+			if (!multiple()) { updateCurrentBranch(); return; }
+			const auto original = activeRoot;
+			std::vector<std::wstring> completed;
+			std::wstring current;
+			try {
+				const auto roots = logRoots(true);
+				auto targets = runOperation<std::vector<RemoteTarget>>(owner(), L"Read Project Branches",
+					[roots](const std::atomic_bool& stop) {
+						std::vector<RemoteTarget> result;
+						for (const auto& root : roots) result.push_back(readTarget(root, {}, {}, false, stop));
+						return result;
+					});
+				std::vector<std::wstring> rows;
+				std::vector<size_t> eligible;
+				for (size_t i = 0; i < targets.size(); ++i) {
+					const auto& target = targets[i];
+					auto label = repository(i).rootLabel + L"    ";
+					if (target.current.empty()) label += L"Skipped (detached HEAD)";
+					else if (target.hash.empty()) label += L"Skipped (no commits)";
+					else if (!target.tracking()) label += target.current + L"    Skipped (no upstream)";
+					else {
+						label += target.current + L"  \u2190  " + target.remote + L"/" + target.branch;
+						eligible.push_back(i);
+					}
+					rows.push_back(std::move(label));
+				}
+				for (const auto& path : project.unavailable) rows.push_back(path + L"    Skipped (unavailable)");
+				if (eligible.empty()) {
+					showDetails(owner(), L"Update Project", L"No checked-out branch has an upstream.", joined(rows, L"\n"));
+					return;
+				}
+				const auto method = updateDialog(owner(), targets[eligible.front()], false, false, rows);
+				if (method == UpdateMethod::Cancel) return;
+				// Check all working trees and fetch all tips before changing the first branch.
+				for (size_t i : eligible) checkSaved({}, true, targets[i].root);
+				const auto tips = runOperation<std::vector<std::wstring>>(owner(), L"Fetch Project Branches",
+					[targets, eligible](const std::atomic_bool& stop) {
+						std::vector<std::wstring> result(targets.size());
+						for (size_t i : eligible) checkUpdateSource(targets[i], stop);
+						for (size_t i : eligible) {
+							const auto& target = targets[i];
+							try {
+								const auto tip = fetchBranch(target, stop);
+								if (!ancestorOf(target.root, tip, target.hash, stop)) result[i] = tip;
+							} catch (const std::exception& error) {
+								throw std::runtime_error(std::filesystem::path(target.root).u8string() + "\n" + error.what());
+							}
+						}
+						return result;
+					});
+				for (size_t i : eligible) {
+					if (tips[i].empty()) continue;
+					current = repository(i).rootLabel;
+					useRoot(i);
+					if (!syncBranch(targets[i], method, L"Update " + current, tips[i])) break;
+					completed.push_back(current);
+					current.clear();
+				}
+			} catch (const std::exception& error) { issue(L"Update Project", error); }
+			if (!current.empty()) {
+				auto outcome = L"Stopped at " + current + L". Check its Git status before resuming.";
+				if (!completed.empty()) outcome += L"\nUpdated: " + joined(completed, L", ");
+				showDetails(owner(), L"Update Project", L"Project update did not finish.", outcome);
+			}
+			useRoot(original);
+			refresh();
+		}
+
+		// Branch actions and push recovery must never widen to other project roots.
+		void updateCurrentBranch()
 		{
 			using namespace GitWorkspace;
 			if (snapshot.root.empty()) return;
@@ -5138,25 +5636,352 @@ namespace
 			}
 		}
 
+		using Targets = std::vector<GitWorkspace::FileTarget>;
+		using FileGroups = std::map<std::wstring, std::vector<std::wstring>>;
+
+		static FileGroups pathsByRepository(const Targets& targets)
+		{
+			FileGroups groups;
+			for (const auto& file : targets) groups[file.root].push_back(file.path);
+			return groups;
+		}
+
+		void updateIndex(const Targets& targets, bool remove)
+		{
+			using namespace GitWorkspace;
+			const auto groups = pathsByRepository(targets);
+			gitOperation(remove ? L"Remove from Repository" : L"Add", [groups, remove](const std::atomic_bool& stop) {
+				std::string errors;
+				for (const auto& group : groups) {
+					if (stop) break;
+					std::vector<std::wstring> args{L"--literal-pathspecs", remove ? L"rm" : L"add"};
+					if (remove) args.emplace_back(L"--cached");
+					args.emplace_back(L"--");
+					args.insert(args.end(), group.second.begin(), group.second.end());
+					try { gitCommand(group.first, std::move(args), stop); }
+					catch (const std::exception& error) {
+						errors += std::string(WcharMbcsConvertor::getInstance().wchar2char(group.first.c_str(), CP_UTF8)) + "\n" + error.what() + "\n";
+					}
+				}
+				if (!errors.empty()) throw std::runtime_error(errors);
+				return std::string{};
+			}, false, false);
+		}
+
+		void deleteFiles(const Targets& targets)
+		{
+			using namespace GitWorkspace;
+			using Microsoft::WRL::ComPtr;
+			try {
+				const auto question = targets.size() == 1 ?
+					L"Delete '" + std::filesystem::path(targets.front().path).filename().wstring() + L"'?" :
+					L"Delete the " + std::to_wstring(targets.size()) + L" selected files?";
+				if (!confirm(owner(), L"Delete", question, L"Delete")) return;
+				for (const auto& group : pathsByRepository(targets)) checkSaved(group.second, false, group.first);
+				ShellApartment apartment;
+				ComPtr<IFileOperation> operation;
+				if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation))) ||
+					FAILED(operation->SetOwnerWindow(owner())) ||
+					FAILED(operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION)))
+					throw std::runtime_error("Cannot start the Windows file operation.");
+				for (const auto& file : targets) {
+					ComPtr<IShellItem> item;
+					if (!file.onDisk() || FAILED(SHCreateItemFromParsingName(file.fullPath().c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+						FAILED(operation->DeleteItem(item.Get(), nullptr)))
+						throw std::runtime_error("The selected files are no longer available. Refresh Changes.");
+				}
+				const auto result = operation->PerformOperations();
+				BOOL cancelled = FALSE;
+				if (FAILED(result) || FAILED(operation->GetAnyOperationsAborted(&cancelled)) || cancelled)
+					throw std::runtime_error("Windows did not complete the deletion.");
+			} catch (const std::exception& error) { issue(L"Delete", error); }
+			refresh();
+		}
+
+		void addIgnore(const Targets& targets, const std::wstring& name)
+		{
+			using namespace GitWorkspace;
+			namespace fs = std::filesystem;
+			try {
+				const auto groups = pathsByRepository(targets);
+				const auto paths = runOperation<FilterValues>(owner(), L"Add to .gitignore", [groups, name](const std::atomic_bool& stop) {
+					FilterValues result;
+					for (const auto& group : groups)
+						result.push_back(name.empty() ? excludePath(group.first, stop) : name);
+					return result;
+				});
+				size_t index = 0;
+				for (const auto& group : groups) {
+					const fs::path path(paths.at(index++));
+					if (!fs::exists(path)) {
+						if (name.empty()) continue;
+						if (!confirm(owner(), L"Create .gitignore", L"Create " + path.wstring() + L"?", L"Create")) return;
+					}
+					checkSaved({path.filename().wstring()}, false, path.parent_path().wstring());
+					FilterValues relative;
+					const auto base = name.empty() ? fs::path(group.first) : path.parent_path();
+					for (const auto& file : group.second)
+						relative.push_back((fs::path(group.first) / file).lexically_relative(base).generic_wstring());
+					ignoreFiles(path.wstring(), relative);
+					SendMessageW(owner(), NPPM_DOOPEN, 0, reinterpret_cast<LPARAM>(path.c_str()));
+				}
+			} catch (const std::exception& error) { issue(L"Add to .gitignore", error); }
+			refresh();
+		}
+
+		void ignoreActions(std::vector<Menu::Item>& items, const Targets& targets)
+		{
+			using namespace GitWorkspace;
+			namespace fs = std::filesystem;
+			std::vector<Menu::Item> options;
+			const fs::path root(targets.front().root);
+			if (std::all_of(targets.begin(), targets.end(), [&](const auto& file) { return file.root == targets.front().root; })) {
+				auto directory = fs::path(targets.front().path).parent_path();
+				for (const auto& file : targets) {
+					const auto parent = fs::path(file.path).parent_path();
+					while (!directory.empty()) {
+						const auto part = parent.lexically_relative(directory);
+						if (!part.empty() && *part.begin() != L"..") break;
+						directory = directory.parent_path();
+					}
+				}
+				for (;;) {
+					const auto candidate = directory / L".gitignore";
+					const auto path = (root / candidate).wstring();
+					const auto attributes = GetFileAttributesW(path.c_str());
+					if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+						options.emplace_back(candidate.generic_wstring(), true, [this, targets, path] { addIgnore(targets, path); }, GitCommand::IgnoreFile);
+					if (directory.empty()) break;
+					directory = directory.parent_path();
+				}
+				if (options.empty()) options.emplace_back(L"Add to .gitignore", true,
+					[this, targets, path = (root / L".gitignore").wstring()] { addIgnore(targets, path); }, GitCommand::IgnoreFile);
+			}
+			options.emplace_back(L".git/info/exclude", true, [this, targets] { addIgnore(targets, {}); }, GitCommand::ExcludeFile);
+			if (options.size() == 1) {
+				options.front().label = L"Add to .gitignore";
+				items.push_back(std::move(options.front()));
+			} else items.push_back(Menu::Item::group(L"Add to .gitignore", std::move(options)));
+		}
+
+		void showFileHistory(const Targets& targets, bool upToRevision = false)
+		{
+			SavedLog next;
+			for (const auto& file : targets) {
+				const auto& path = file.revision.empty() && !file.original.empty() ? file.original : file.path;
+				next.filter.paths.push_back(multiple() ? file.root + L"/" + path : path);
+			}
+			if (upToRevision) next.refs.insert(targets.front().revision);
+			next.labels[3] = L"Paths: " + joined(next.filter.paths, L", ");
+			if (filter == next.filter && selectedRefs == next.refs && !rootFilter) { showArea(Area::Log); return; }
+			for (const auto& tab : extraLogs) {
+				const auto& state = tab->saved;
+				if (tab.get() != activeLog && state.filter == next.filter && state.refs == next.refs && !state.roots) { switchLog(tab.get()); return; }
+			}
+			openLogTab(std::move(next));
+		}
+
+		void compareFile(const GitWorkspace::FileTarget& file, const GitWorkspace::Ref& ref)
+		{
+			using namespace GitWorkspace;
+			try {
+				const auto path = runOperation<std::wstring>(owner(), L"Compare", [file, ref](const std::atomic_bool& stop) {
+					for (const auto& name : {file.path, file.original}) {
+						if (name.empty()) continue;
+						const auto entry = gitCommand(file.root, {L"--literal-pathspecs", L"ls-tree", L"-z", ref.hash, L"--", name}, stop);
+						if (!entry.empty()) return name;
+					}
+					return std::wstring{};
+				});
+				if (path.empty() && (file.deleted || file.untracked))
+					throw std::runtime_error("The file does not exist in the selected revision.");
+				DiffRequest request;
+				request.root = file.root;
+				request.left = {path.empty() ? L"" : ref.hash, path.empty() ? file.path : path, ref.shortName()};
+				request.right = {L"", file.path, L"Local"};
+				if (file.onDisk()) request.workingFile = file.fullPath();
+				openDiff({{std::move(request)}, 0}, editor, GetDlgCtrlID(changes.window()), true);
+			} catch (const std::exception& error) { issue(L"Compare", error); }
+		}
+
+		void chooseFileRevision(const GitWorkspace::FileTarget& file)
+		{
+			using namespace GitWorkspace;
+			try {
+				auto records = runOperation<std::string>(owner(), L"File Revisions", [file](const std::atomic_bool& stop) {
+					return gitCommand(file.root, {L"--literal-pathspecs", L"log", L"--no-show-signature", L"--no-color",
+						L"--encoding=UTF-8", L"--follow", L"--name-only", L"-z", L"--format=%H%x00%as%x00%an%x00%B",
+						L"--", file.original.empty() ? file.path : file.original}, stop);
+				});
+				std::vector<FilterChoice> choices;
+				std::istringstream stream(std::move(records));
+				std::string hash, date, author, message, path;
+				while (std::getline(stream, hash, '\0')) {
+					if (hash.empty()) continue;
+					if (!std::getline(stream, date, '\0') || !std::getline(stream, author, '\0') ||
+						!std::getline(stream, message, '\0') || !std::getline(stream, path, '\0'))
+						throw std::runtime_error("Incomplete file history.");
+					Ref revision;
+					revision.hash = fromUtf8(hash);
+					revision.name = revision.hash.substr(0, 10);
+					auto entry = file;
+					entry.original = fromUtf8(path.substr(!path.empty() && path.front() == '\n' ? 1 : 0));
+					FilterChoice choice{revision.name + L"     " + fromUtf8(date) + L"     " + fromUtf8(author),
+						[this, entry, revision] { compareFile(entry, revision); }};
+					choice.comment = fromUtf8(message);
+					choices.push_back(std::move(choice));
+				}
+				if (choices.empty()) throw std::runtime_error("No revisions found for this file.");
+				filterPopup.open(changes.window(), font, std::move(choices), {}, {}, {}, {}, {}, nullptr, {}, true);
+			} catch (const std::exception& error) { issue(L"Compare with Revision", error); }
+		}
+
+		void chooseFileBranch(const GitWorkspace::FileTarget& file)
+		{
+			using namespace GitWorkspace;
+			const auto index = findRoot(file.root);
+			if (index == SIZE_MAX) return;
+			const auto& state = repository(index);
+			branchPicker.open(changes.window(), font, keymap, {{&state.snapshot, &state.branchDisplay, state.rootLabel}},
+				0, state.recent, {}, {}, {}, [this, index](size_t, BranchDisplay next) {
+					return changeBranchDisplay(index, std::move(next));
+				}, [this, file](Ref ref) { compareFile(file, ref); });
+		}
+
+		void annotateFile(const GitWorkspace::FileTarget& file)
+		{
+			using namespace GitWorkspace;
+			try {
+				const auto path = file.fullPath();
+				checkSaved({file.path}, false, file.root);
+				activateContext();
+				SendMessageW(owner(), NPPM_DOOPEN, 0, reinterpret_cast<LPARAM>(path.c_str()));
+				auto* buffer = MainFileManager.getBufferFromName(path.c_str());
+				if (!buffer) throw std::runtime_error("Cannot open the file for annotation.");
+				if (buffer->gitRevision(0)) { buffer->setGitAnnotations({}); return; }
+				using Lines = std::vector<std::pair<std::string, std::string>>;
+				auto lines = runOperation<Lines>(owner(), L"Annotate", [file](const std::atomic_bool& stop) {
+					const auto result = gitCommand(file.root, {L"--literal-pathspecs", L"blame", L"--root", L"-l", L"--date=short",
+						L"--encoding=UTF-8", L"--", file.path}, stop);
+					std::istringstream input(result);
+					Lines entries;
+					std::string line;
+					while (std::getline(input, line)) {
+						const auto endHash = line.find(' ');
+						const auto start = line.find('(', endHash);
+						const auto end = line.find(") ", start);
+						if (start == std::string::npos || end == std::string::npos)
+							throw std::runtime_error("Cannot read Git annotation data.");
+						const auto last = line.find_last_not_of(" 0123456789", end - 1);
+						auto hash = line.substr(0, endHash);
+						const bool local = hash.find_first_not_of('0') == std::string::npos;
+						auto label = line.substr(start + 1, last + 2 - start);
+						entries.emplace_back(local ? std::string{} : hash, local ? "  " : "  " + label + "  ");
+					}
+					return entries;
+				});
+				if (buffer == MainFileManager.getBufferFromName(path.c_str()) && !buffer->isDirty())
+					buffer->setGitAnnotations(std::move(lines));
+			} catch (const std::exception& error) { issue(L"Annotate", error); }
+		}
+
+		void workingFileActions(std::vector<Menu::Item>& items, const Targets& targets)
+		{
+			using namespace GitWorkspace;
+			if (targets.empty()) return;
+			filePathActions(hwnd, targets, items);
+			Targets existing, missing, untracked;
+			for (const auto& file : targets) {
+				if (file.onDisk()) {
+					existing.push_back(file);
+					if (file.untracked) untracked.push_back(file);
+				} else if (file.deleted && !file.conflict) missing.push_back(file);
+			}
+			if (!existing.empty()) items.push_back({L"Delete...", true, [this, existing] { deleteFiles(existing); }, GitCommand::DeleteFile});
+			if (!untracked.empty()) {
+				if (!stagingMode) items.push_back({L"Add to VCS", true, [this, untracked] { updateIndex(untracked, false); }, GitCommand::AddFiles});
+				ignoreActions(items, existing);
+			}
+			if (!missing.empty()) items.push_back({L"Remove from VCS", true, [this, missing] { updateIndex(missing, false); }, GitCommand::RecordDeletion});
+
+			std::vector<Menu::Item> git;
+			for (const auto& item : items) if (item.id == GitCommand::CommitFiles) git.push_back(item);
+			if (!existing.empty()) git.push_back({L"Add", true, [this, existing] { updateIndex(existing, false); }, GitCommand::AddToIndex});
+			if (!untracked.empty()) ignoreActions(git, existing);
+			if (!existing.empty() && untracked.empty())
+				git.push_back({L"Remove from Repository", true, [this, existing] { updateIndex(existing, true); }, GitCommand::UntrackFile});
+			const auto& file = targets.front();
+			const auto& source = repository(findRoot(file.root)).snapshot;
+			const bool single = targets.size() == 1 && !existing.empty();
+			const bool tracked = single && !file.untracked && !file.conflict && !source.head.empty();
+			if (tracked) {
+				const auto* buffer = MainFileManager.getBufferFromName(file.fullPath().c_str());
+				git.push_back({Menu::Toggle{L"Annotate", buffer && buffer->gitRevision(0)}, true,
+					[this, file] { annotateFile(file); }, GitCommand::FileBlame, true});
+				Ref head;
+				head.name = L"HEAD"; head.hash = source.head;
+				git.push_back({L"Compare with Same Repository Version", true,
+					[this, file, head] { compareFile(file, head); }, GitCommand::CompareHeadFile});
+				git.push_back({L"Compare with Revision...", true, [this, file] { chooseFileRevision(file); }, GitCommand::FileRevision});
+			}
+			const bool available = single && std::any_of(source.refs.begin(), source.refs.end(), [&](const auto& ref) {
+				return ref.remote() || (ref.local() && ref.shortName() != source.branch);
+			});
+			git.push_back({L"Compare with Branch or Tag...", available, [this, file] { chooseFileBranch(file); }, GitCommand::CompareFileBranch});
+			git.push_back({L"Show History", targets.size() == 1 && untracked.empty(), [this, targets] { showFileHistory(targets); }, GitCommand::FileHistory});
+			items.push_back(Menu::Item::group(L"Git", std::move(git)));
+
+			// Match ChangesViewPopupMenu while preserving the order of staging and changelist actions.
+			auto rank = [](const Menu::Item& item) {
+				switch (item.id) {
+				case GitCommand::CommitFiles: return 0;
+				case GitCommand::Rollback: return 1;
+				case GitCommand::MoveChanges: case GitCommand::MoveLines: return 2;
+				case GitCommand::ShowDiff: case GitCommand::StandaloneDiff: case GitCommand::EditSource: return 3;
+				case GitCommand::ShowInExplorer: return 4;
+				case GitCommand::DeleteFile: case GitCommand::AddFiles: case GitCommand::RecordDeletion:
+				case GitCommand::IgnoreFile: case GitCommand::ExcludeFile: return 5;
+				case GitCommand::Refresh: return 8;
+				default: break;
+				}
+				if (!item.children.empty()) {
+					switch (item.children.front().id) {
+					case GitCommand::CopyFullPath: return 4;
+					case GitCommand::IgnoreFile: return 5;
+					default: return 9;
+					}
+				}
+				return 6;
+			};
+			std::stable_sort(items.begin(), items.end(), [&](const auto& left, const auto& right) { return rank(left) < rank(right); });
+			for (auto& item : items) if (item.id == GitCommand::DeleteFile || rank(item) >= 8) item.divider = true;
+		}
+
 		std::vector<GitWorkspace::Menu::Item> contextActions(HWND target)
 		{
 			std::vector<GitWorkspace::Menu::Item> items;
 			useContextRoot(target);
 			if (target == branches.window()) return gitActions();
-			if (target == related.window()) return relatedMenu();
+			if (target == related.window()) {
+				items = relatedMenu();
+				if (area == Area::Worktrees) return items;
+			}
 			if (target == changes.window() && shelfShown) return shelfActions();
 			if (target == changes.window() || target == files.window()) {
-				const auto paths = selectedPaths(target);
-				items.push_back({L"Show Diff", !paths.empty(), [this, target] { showDiff(target); }, GitCommand::ShowDiff});
-				const bool available = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& path) {
-					const auto attributes = GetFileAttributesW(path.c_str());
-					return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-				});
+				const auto targets = fileTargets(target);
+				const bool comparable = std::any_of(targets.begin(), targets.end(), [](const auto& file) { return !file.conflict; });
+				items.push_back({L"Show Diff", !targets.empty(), [this, target] { showDiff(target); }, GitCommand::ShowDiff});
+				if (comparable) items.push_back({L"Show Diff in a New Tab", true,
+					[this, target] { showDiff(target, false, true); }, GitCommand::StandaloneDiff});
+				const bool available = std::any_of(targets.begin(), targets.end(), [](const auto& file) { return file.onDisk(); });
 				items.push_back({L"Edit Source", available, [this, target] { editSource(target); }, GitCommand::EditSource});
 			}
 			if (target == changes.window()) {
 				changeActions(items);
 				listActions(items);
+				items.push_back({L"Refresh", true, [this] { refresh(); }, GitCommand::Refresh});
+				workingFileActions(items, fileTargets(target));
+				return items;
 			}
 			if (target == log.window()) commitActions(items);
 			if (target == files.window()) {
@@ -5164,11 +5989,23 @@ namespace
 				if (selected.size() == 1) {
 					const auto file = visibleFiles[selected.front()];
 					items.push_back({L"Compare with Local", true, [this, file] { compareWithLocal(file); }, GitCommand::DiffLocal});
+					if (!file.parent.empty() && file.status != L"A" && !file.combined)
+						items.push_back({L"Compare Before with Local", true, [this, file] { compareWithLocal(file, true); }, GitCommand::CompareBefore});
 				} else if (commitDetails.parents.size() > 1) {
 					// Rebuilding the file tree clears selection. Keep the parent toggle under the pointer.
 					items.push_back({L"Compare with Local", false, {}, GitCommand::DiffLocal});
 				}
 				appendParentOption(items);
+			}
+			if (target == files.window() || target == related.window()) {
+				const auto targets = fileTargets(target);
+				GitWorkspace::filePathActions(hwnd, targets, items);
+				if (!otherLog && !targets.empty()) {
+					const bool atRevision = target == files.window() && targets.size() == 1 && !targets.front().revision.empty();
+					items.push_back({atRevision ? L"History Up to Here" : L"Show History", targets.size() == 1,
+						[this, targets, atRevision] { showFileHistory(targets, atRevision); }, GitCommand::FileHistory});
+				}
+				if (target == related.window()) return items;
 			}
 			items.push_back({L"Refresh", true, [this] { refresh(); }, GitCommand::Refresh});
 			return items;
@@ -5220,7 +6057,6 @@ namespace
 			case WM_PARENTNOTIFY:
 				if (LOWORD(wParam) == WM_LBUTTONDOWN || LOWORD(wParam) == WM_RBUTTONDOWN) {
 					const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-					self->branchPicker.outsideClick(at);
 					self->filterPopup.outsideClick(at);
 				}
 				break;
@@ -5232,12 +6068,16 @@ namespace
 			}
 			case WM_PRINTCLIENT: self->drawBackground(reinterpret_cast<HDC>(wParam)); return 0;
 			case WM_TIMER: self->poll(); return 0;
-			case WM_GIT_INDEX_CHANGED: self->refresh(); return 0;
+			case WM_GIT_INDEX_CHANGED:
+				if (self->activeWorkspace()) self->refresh();
+				else self->pauseWatching();
+				return 0;
 				case showRelatedArea:
 					if (lParam) self->showWorkingDiff(*reinterpret_cast<const GitWorkspace::Ref*>(lParam));
 					else self->showWorktrees();
 					return 0;
 			case WM_LBUTTONDOWN: {
+				self->branchPicker.close(false);
 				self->filterPopup.close(false);
 				const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 				if (self->area == Area::Log && PtInRect(&self->searchFrame, point)) { focus(self->search); return 0; }
@@ -5405,7 +6245,14 @@ namespace
 			});
 			toolbarButton(updateBranches, 44, L"Update Selected Branches", Icon::Update, [this] { useContextRoot(branches.window()); updateSelected(selectedBranches()); });
 			toolbarButton(branchPopupButton, 45, L"Git Branches", Caption(L"Git", Icon::Down), [this] { branchPopup(); });
-			toolbarButton(logTab, 46, L"Log", L"Log", [this] { showArea(Area::Log); });
+			branchPopupButton.dismissPopup = [this] {
+				if (!branchPicker.visible()) return false;
+				branchPicker.close(true);
+				return true;
+			};
+			toolbarButton(logTab, 46, L"Log", L"Log", [this] { switchLog(nullptr); });
+			toolbarButton(closeExtraLog, 74, L"Close Log Tab", Icon::Close, [this] { closeActiveLog(); });
+			createJumpNotice(instance);
 			logTab.checked = true;
 			toolbarButton(worktreesTab, 47, L"Worktrees", L"Worktrees", [this] { showWorktrees(); });
 			toolbarButton(comparisonTab, 48, L"Changes with Working Tree", L"", [this] { showArea(Area::Local); });
@@ -5471,7 +6318,10 @@ namespace
 				};
 			}
 			enableBranchActions();
-			changes.onSelection = [this](int) { useContextRoot(changes.window()); enableChangeActions(); };
+			changes.onSelection = [this](int) {
+				useContextRoot(changes.window()); enableChangeActions();
+				if (!shelfShown && sideTree.fileAt(changes.cursor()) >= 0) updateEditorPreview(changes.window());
+			};
 			enableChangeActions();
 			toolbarButton(graphButton, 62, L"Graph Options", Icon::Vcs, [this] {
 				menu.openOptions(graphButton.window(), font, [this] { return graphOptions(); });
@@ -5553,7 +6403,9 @@ namespace
 				else if (!highlightedRefs.empty()) filterSelectedBranches();
 			};
 			branches.onSelection = [this](int) { branchSelection(); };
-			log.onSelection = [this](int) { if (!updating) selectCommit(); };
+			log.onSelection = [this](int) {
+				if (!updating) { pendingNavigation.clear(); dismissJump(); selectCommit(); }
+			};
 			log.onPointer = [this](int row, RECT cell, POINT point) { return graphPointer(row, cell, point); };
 			log.onElementClick = [this] { graphClick(); };
 			log.onHint = [this](int row) {
@@ -5610,6 +6462,10 @@ namespace
 		}
 		std::wstring type() const override { return _base.empty() ? L"git-workspace" : L"git-branches"; }
 		std::wstring identity() const override { return _base.empty() ? _folder : branchPageIdentity(_folder, _base, _target); }
+		std::wstring containingDirectory(HWND editor) const override {
+			const auto i = _views.find(editor);
+			return i == _views.end() ? std::wstring{} : i->second->top.snapshot.root;
+		}
 		HWND window(HWND editor, HWND parent, HINSTANCE instance) override {
 			auto& slot = _views[editor];
 			if (slot) return slot->window();
@@ -5638,7 +6494,11 @@ namespace
 				tab->split.handle = [state = tab.get()](UINT msg, WPARAM w, LPARAM l) -> LRESULT {
 					if (msg == WM_SIZE) { state->layout(); return 0; }
 					if (msg == WM_SETFOCUS) { focus(state->top.log.window()); return 0; }
-					if (msg == WM_GIT_INDEX_CHANGED) { state->top.refresh(); return 0; }
+					if (msg == WM_GIT_INDEX_CHANGED) {
+						if (state->top.activeWorkspace()) state->top.refresh();
+						else state->top.pauseWatching();
+						return 0;
+					}
 					return DefWindowProcW(state->split.window(), msg, w, l);
 				};
 				tab->split.draw = [](HDC dc, const RECT& bounds) { Appearance::fill(dc, bounds, Appearance::border()); };
@@ -5653,6 +6513,7 @@ namespace
 			auto i = _views.find(editor);
 			if (i == _views.end()) return;
 			auto& tab = *i->second;
+			tab.top.pauseWatching();
 			tab.top.branchPicker.close(false);
 			tab.top.filterPopup.close(false);
 			if (tab.bottom) {
@@ -5681,13 +6542,14 @@ namespace
 			std::replace(name.begin(), name.end(), L'\\', L'/');
 			for (auto& item : _views) {
 				auto& view = item.second->top;
-				if (view.savedFilesPending || view.snapshot.root.empty()) continue;
-				view.savedFilesPending = view.pathOwner(name) != SIZE_MAX;
-				if (!view.savedFilesPending && view.multiple()) {
+				if (view.snapshot.root.empty()) continue;
+				auto index = view.pathOwner(name);
+				if (index == SIZE_MAX && view.multiple()) {
 					std::error_code error;
 					const auto actual = std::filesystem::canonical(name, error);
-					view.savedFilesPending = !error && view.pathOwner(actual.generic_wstring()) != SIZE_MAX;
+					if (!error) index = view.pathOwner(actual.generic_wstring());
 				}
+				if (index != SIZE_MAX) view.savedRoots.insert(view.repository(index).snapshot.root);
 			}
 		}
 		View* commitView(HWND editor) const
@@ -5701,6 +6563,20 @@ namespace
 				if (view) { view->updateFont(); view->resize(); }
 		}
 		bool translate(MSG& message) override {
+			// A title bar or another view can receive the press without taking focus.
+			switch (message.message) {
+			case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
+			case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
+			case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_NCRBUTTONDOWN: case WM_NCRBUTTONDBLCLK:
+			case WM_NCMBUTTONDOWN: case WM_NCMBUTTONDBLCLK: case WM_NCXBUTTONDOWN: case WM_NCXBUTTONDBLCLK:
+				for (auto& item : _views) for (auto view : {&item.second->top, item.second->bottom.get()}) {
+					if (!view || !view->branchPicker.visible()) continue;
+					if ((message.message == WM_LBUTTONDOWN || message.message == WM_LBUTTONDBLCLK) &&
+						message.hwnd == view->branchPopupButton.window()) continue;
+					view->branchPicker.outsideClick(message.hwnd);
+				}
+				break;
+			}
 			for (auto& item : _views) for (auto view : {&item.second->top, item.second->bottom.get()}) {
 				if (view && IsWindowVisible(view->hwnd) && (message.hwnd == view->hwnd || IsChild(view->hwnd, message.hwnd)))
 					return view->translate(message);

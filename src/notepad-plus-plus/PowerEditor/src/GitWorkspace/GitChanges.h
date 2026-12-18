@@ -9,6 +9,80 @@
 
 namespace GitWorkspace
 {
+	inline size_t firstDiffLine(HWND editor)
+	{
+		const auto row = SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+		return static_cast<size_t>(SendMessageW(editor, SCI_DOCLINEFROMVISIBLE, row, 0));
+	}
+
+	// A band may cross the viewport even when one endpoint is off screen.
+	inline auto firstConnector(const std::vector<DiffBlock>& blocks, HWND left, HWND right)
+	{
+		const auto a = firstDiffLine(left), b = firstDiffLine(right);
+		return std::partition_point(blocks.begin(), blocks.end(), [a, b](const DiffBlock& block) {
+			return block.leftEnd < a && block.rightEnd < b;
+		});
+	}
+
+	// Scintilla reports SC_UPDATE_V_SCROLL during paint. Propagate user input
+	// before either view paints and consume the later notification only once.
+	class DiffScroll
+	{
+		HWND editor = nullptr;
+		LRESULT top = 0;
+		bool following = false;
+		std::function<void(LRESULT)> moved;
+
+		static LRESULT CALLBACK input(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
+		{
+			if (msg == WM_NCDESTROY) {
+				reinterpret_cast<DiffScroll*>(data)->editor = nullptr;
+				RemoveWindowSubclass(hwnd, input, id);
+			}
+			const auto result = DefSubclassProc(hwnd, msg, w, l);
+			if (msg == WM_MOUSEWHEEL || msg == WM_VSCROLL || msg == WM_KEYDOWN ||
+				(msg == WM_MOUSEMOVE && (w & MK_LBUTTON)) || (msg == WM_TIMER && GetCapture() == hwnd) ||
+				msg == SCI_SETFIRSTVISIBLELINE || msg == SCI_LINESCROLL || msg == SCI_SCROLLCARET) {
+				DWORD_PTR current{};
+				if (GetWindowSubclass(hwnd, input, id, &current) && current == data)
+					reinterpret_cast<DiffScroll*>(data)->notify();
+			}
+			return result;
+		}
+
+		LRESULT first() const { return SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0); }
+		void moveTo(LRESULT row) {
+			following = true;
+			SendMessageW(editor, SCI_SETFIRSTVISIBLELINE, (std::max)(LRESULT{0}, row), 0);
+			// A shorter document can clamp the requested position.
+			top = first();
+			following = false;
+		}
+
+	public:
+		~DiffScroll() { if (editor) RemoveWindowSubclass(editor, input, 0); }
+
+		void bind(HWND hwnd, std::function<void(LRESULT)> onScroll) {
+			if (editor) RemoveWindowSubclass(editor, input, 0);
+			editor = hwnd;
+			moved = std::move(onScroll);
+			top = first();
+			SetWindowSubclass(editor, input, 0, reinterpret_cast<DWORD_PTR>(this));
+		}
+
+		void remember() { if (editor) top = first(); }
+		void notify() {
+			if (!editor || following) return;
+			const auto row = first();
+			if (row == top) return;
+			const auto previous = std::exchange(top, row);
+			moved(row - previous);
+		}
+		size_t line() const { return firstDiffLine(editor); }
+		void align(size_t line) { moveTo(SendMessageW(editor, SCI_VISIBLEFROMDOCLINE, line, 0)); }
+		void advance(LRESULT delta) { moveTo(first() + delta); }
+	};
+
 	struct LineSelection
 	{
 		std::vector<bool> removed, added;
@@ -274,7 +348,7 @@ namespace GitWorkspace
 			copy(checkedLines, source.checkedLines);
 		}
 
-		bool remap(const Change& file, const FileContents& fresh, const std::atomic_bool& stop)
+		bool remap(const Change& file, const FileContents& fresh, const std::atomic_bool& stop, bool* remapped = nullptr)
 		{
 			const auto& path = file.path;
 			auto parts = fragments.find(path);
@@ -284,6 +358,7 @@ namespace GitWorkspace
 				return false;
 			const auto& old = split ? parts->second.groups.begin()->second.file : checked->second.file;
 			if (old.matches(fresh)) return false;
+			if (remapped) *remapped = true;
 			const std::wstring fallback = group(file);
 			if (!fresh.text || fresh.blocks.empty()) {
 				clearChoices(path);
@@ -359,7 +434,7 @@ namespace GitWorkspace
 			return damaged;
 		}
 
-		std::wstring reconcile(const Snapshot& source, const std::atomic_bool& stop, Changelists* draft = nullptr)
+		std::wstring reconcile(const Snapshot& source, const std::atomic_bool& stop, Changelists* draft = nullptr, bool* remapped = nullptr)
 		{
 			std::set<std::wstring> tracked, present;
 			for (const auto& entry : fragments) tracked.insert(entry.first);
@@ -373,7 +448,7 @@ namespace GitWorkspace
 				if (!tracked.count(change.path)) continue;
 				const auto updated = readChange(source, change, ChangeSide::Working, stop);
 				const bool reviewDraft = draft && draft->remap(change, updated, stop);
-				if (remap(change, updated, stop) || reviewDraft) review += change.path + L"\n";
+				if (remap(change, updated, stop, remapped) || reviewDraft) review += change.path + L"\n";
 			}
 			for (auto it = whole.begin(); it != whole.end();) {
 				if (present.count(it->first)) { ++it; continue; }

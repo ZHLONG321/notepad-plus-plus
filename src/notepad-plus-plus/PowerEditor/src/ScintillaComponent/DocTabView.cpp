@@ -208,7 +208,6 @@ void DocTabView::reSizeTo(RECT & rc)
 	{
 		RECT rcTmp = rc;
 		TabBar::reSizeTo(rcTmp);
-		_pView->reSizeTo(rc);
 	}
 	else
 	{
@@ -217,8 +216,18 @@ void DocTabView::reSizeTo(RECT & rc)
 		rc.right -= borderWidth * 2;
 		rc.top   += borderWidth;
 		rc.bottom -= (borderWidth * 2);
-		_pView->reSizeTo(rc);
 	}
+
+	// A document page and its backing editor are siblings sharing this rectangle.
+	// The editor can regain WS_VISIBLE independently (e.g. via WM_SETREDRAW).
+	// Hide only the backing HWND before resizing it. display(false) hides the page too.
+	const HWND editor = _pView->getHSelf();
+	const auto current = _pView->getCurrentBuffer();
+	if (current && current->page() &&
+		(::GetWindowLongPtr(editor, GWL_STYLE) & WS_VISIBLE))
+		::ShowWindow(editor, SW_HIDE);
+
+	_pView->reSizeTo(rc);
 	_pageRect = rc;
 	if (auto buffer = _pView->getCurrentBuffer())
 	{

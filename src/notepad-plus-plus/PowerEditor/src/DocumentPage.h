@@ -32,6 +32,7 @@ public:
 	virtual std::wstring title() const = 0;
 	virtual std::wstring type() const = 0;
 	virtual std::wstring identity() const = 0;
+	virtual std::wstring containingDirectory(HWND) const { return {}; }
 	virtual HWND window(HWND editor, HWND parent, HINSTANCE instance) = 0;
 	virtual void hide(HWND editor) = 0;
 	virtual bool visible(HWND editor) const = 0;

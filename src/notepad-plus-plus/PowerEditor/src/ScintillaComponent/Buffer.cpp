@@ -159,13 +159,63 @@ void Buffer::updateTimeStamp()
 }
 
 
+static LangType detectFileLanguage(const TCHAR* path, TCHAR* fileName, LangType defaultLang, generic_string& userLangName)
+{
+	NppParameters& nppParamInst = NppParameters::getInstance();
+	LangType newLang = defaultLang;
+	TCHAR *ext = PathFindExtension(path);
+	if (*ext == '.') // extension found
+	{
+		ext += 1;
+
+		// Define User Lang firstly
+		const TCHAR* langName = nppParamInst.getUserDefinedLangNameFromExt(ext, fileName);
+		if (langName)
+		{
+			newLang = L_USER;
+			userLangName = langName;
+		}
+		else // if it's not user lang, then check if it's supported lang
+		{
+			userLangName.clear();
+			newLang = nppParamInst.getLangFromExt(ext);
+		}
+	}
+
+	if (newLang == defaultLang || newLang == L_TEXT)	//language can probably be refined
+	{
+		if ((OrdinalIgnoreCaseCompareStrings(fileName, TEXT("makefile")) == 0) || (OrdinalIgnoreCaseCompareStrings(fileName, TEXT("GNUmakefile")) == 0))
+			newLang = L_MAKEFILE;
+		else if (OrdinalIgnoreCaseCompareStrings(fileName, TEXT("CmakeLists.txt")) == 0)
+			newLang = L_CMAKE;
+		else if ((OrdinalIgnoreCaseCompareStrings(fileName, TEXT("SConstruct")) == 0) || (OrdinalIgnoreCaseCompareStrings(fileName, TEXT("SConscript")) == 0) || (OrdinalIgnoreCaseCompareStrings(fileName, TEXT("wscript")) == 0))
+			newLang = L_PYTHON;
+		else if ((OrdinalIgnoreCaseCompareStrings(fileName, TEXT("Rakefile")) == 0) || (OrdinalIgnoreCaseCompareStrings(fileName, TEXT("Vagrantfile")) == 0))
+			newLang = L_RUBY;
+	}
+	return newLang;
+}
+
+bool Buffer::setPageInputLanguage(const generic_string& path)
+{
+	if (!isPageInput()) return false;
+	const auto separator = path.find_last_of(TEXT("/\\"));
+	generic_string fileName = separator == generic_string::npos ? path : path.substr(separator + 1);
+	generic_string userLangName;
+	const auto lang = fileName.empty() ? L_TEXT : detectFileLanguage(fileName.c_str(), &fileName[0], L_TEXT, userLangName);
+	if (lang == _lang && userLangName == _userLangExt) return false;
+	_lang = lang;
+	_userLangExt = std::move(userLangName);
+	return true;
+}
+
+
 // Set full path file name in buffer object,
 // and determinate its language by its extension.
 // If the ext is not in the list, the defaultLang passed as argument will be set.
 void Buffer::setFileName(const TCHAR *fn, LangType defaultLang)
 {
 	if (_page) return;
-	NppParameters& nppParamInst = NppParameters::getInstance();
 	if (_fullPathName == fn)
 	{
 		updateTimeStamp();
@@ -176,38 +226,7 @@ void Buffer::setFileName(const TCHAR *fn, LangType defaultLang)
 	_fullPathName = fn;
 	_fileName = PathFindFileName(_fullPathName.c_str());
 
-	// for _lang
-	LangType newLang = defaultLang;
-	TCHAR *ext = PathFindExtension(_fullPathName.c_str());
-	if (*ext == '.') // extension found
-	{
-		ext += 1;
-
-		// Define User Lang firstly
-		const TCHAR* langName = nppParamInst.getUserDefinedLangNameFromExt(ext, _fileName);
-		if (langName)
-		{
-			newLang = L_USER;
-			_userLangExt = langName;
-		}
-		else // if it's not user lang, then check if it's supported lang
-		{
-			_userLangExt.clear();
-			newLang = nppParamInst.getLangFromExt(ext);
-		}
-	}
-
-	if (newLang == defaultLang || newLang == L_TEXT)	//language can probably be refined
-	{
-		if ((OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("makefile")) == 0) || (OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("GNUmakefile")) == 0))
-			newLang = L_MAKEFILE;
-		else if (OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("CmakeLists.txt")) == 0)
-			newLang = L_CMAKE;
-		else if ((OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("SConstruct")) == 0) || (OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("SConscript")) == 0) || (OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("wscript")) == 0))
-			newLang = L_PYTHON;
-		else if ((OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("Rakefile")) == 0) || (OrdinalIgnoreCaseCompareStrings(_fileName, TEXT("Vagrantfile")) == 0))
-			newLang = L_RUBY;
-	}
+	const auto newLang = detectFileLanguage(_fullPathName.c_str(), _fileName, defaultLang, _userLangExt);
 
 	updateTimeStamp();
 
@@ -577,6 +596,22 @@ Buffer* FileManager::getBufferByIndex(size_t index)
 	return _buffers.at(index);
 }
 
+
+void FileManager::updatePageTitle(const DocumentPage& page)
+{
+	// A hosted page may be in either view or in a background preview tab.
+	// Embedded comparisons have no tab buffer of their own.
+	for (auto* buffer : _buffers)
+	{
+		if (buffer->page() != &page) continue;
+		const auto title = page.title();
+		if (title == buffer->_fullPathName) return;
+		buffer->_fullPathName = title;
+		buffer->_fileName = &buffer->_fullPathName[0];
+		buffer->doNotify(BufferChangeFilename);
+		return;
+	}
+}
 
 void FileManager::beNotifiedOfBufferChange(Buffer* theBuf, int mask)
 {

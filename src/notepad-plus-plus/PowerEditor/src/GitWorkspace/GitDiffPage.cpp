@@ -4,6 +4,8 @@
 #include "GitWorkspacePage.h"
 #include "GitKeymap.h"
 #include "GitControls.h"
+#include "GitCodeEditor.h"
+#include "GitFileMenu.h"
 #include "GitChanges.h"
 #include "AsyncRead.h"
 #include "ScintillaEditView.h"
@@ -16,6 +18,7 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <limits>
+#include <filesystem>
 #include <map>
 
 namespace
@@ -90,6 +93,7 @@ namespace
 			DiffPage& page;
 			HWND hwnd = nullptr, hostEditor = nullptr;
 			Button previousHunk, nextHunk, previousFile, nextFile, viewerMode, whitespaceMode, collapseButton, settings;
+			GitCodeEditor unifiedCode, indexCode;
 			HWND unifiedEditor = nullptr, indexEditor = nullptr;
 			EditorScroll unifiedScroll{true};
 			EditorScroll indexScroll{true}, indexHorizontal{false};
@@ -123,7 +127,9 @@ namespace
 				ScintillaEditView& operator[](int side) { return side == 1 && active ? *active : history[side]; }
 				const ScintillaEditView& operator[](int side) const { return side == 1 && active ? *active : history[side]; }
 			} editors;
-			bool attached[2]{}, working = false, ready = false, scrolling = false, activating = false;
+			bool attached[2]{}, working = false, ready = false, activating = false;
+			DiffScroll scroll[3];
+			int pendingScroll = -1;
 			bool syncScroll = true;
 			DiffFolds folds;
 			Keymap keymap;
@@ -166,6 +172,8 @@ namespace
 				}
 				if (indexEditor) RemoveWindowSubclass(indexEditor, editorProcedure, 2);
 				if (unifiedEditor) RemoveWindowSubclass(unifiedEditor, unifiedProcedure, 0);
+				indexCode.destroy();
+				unifiedCode.destroy();
 				if (hwnd) DestroyWindow(hwnd);
 				if (font) DeleteObject(font);
 			}
@@ -585,12 +593,7 @@ namespace
 				const auto technology = editor.execute(SCI_GETTECHNOLOGY);
 				if (technology == SC_TECHNOLOGY_DIRECTWRITE || technology == SC_TECHNOLOGY_DIRECTWRITERETAIN)
 					editor.execute(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC);
-				editor.defineDocType(editor.getCurrentBuffer()->getLangType());
-				editor.execute(SCI_SETSELFORE, TRUE, Appearance::selectionText());
-				editor.execute(SCI_SETSELBACK, TRUE, Appearance::selection());
-				const auto paper = static_cast<COLORREF>(editor.execute(SCI_STYLEGETBACK, STYLE_DEFAULT));
-				editor.execute(SCI_STYLESETBACK, STYLE_LINENUMBER, Appearance::blend(paper, Appearance::background(), 24));
-				editor.execute(SCI_STYLESETFORE, STYLE_LINENUMBER, Appearance::muted());
+				styleCodeEditor(editor);
 				hideEditorScrollbars(editor.getHSelf());
 				editor.execute(SCI_SETMARGINWIDTHN, 1, 0);
 				editor.execute(SCI_SETMARGINWIDTHN, 2, 0);
@@ -608,9 +611,9 @@ namespace
 					if (font) DeleteObject(font);
 					font = replacement;
 				}
-				textStyle(unifiedEditor, font, true);
+				unifiedCode.theme();
 				if (indexEditor) {
-					textStyle(indexEditor, font, true);
+					indexCode.theme();
 					SendMessageW(indexEditor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
 					SendMessageW(indexEditor, SCI_SETMARGINWIDTHN, 0, scale(41));
 				}
@@ -637,20 +640,7 @@ namespace
 				}
 				for (int side = 0; side < 2; ++side) stylePane(side);
 				commitMargins();
-				if (indexEditor) {
-					const auto reference = editors[0].getHSelf();
-					char family[256]{};
-					SendMessageW(reference, SCI_STYLEGETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>(family));
-					SendMessageW(indexEditor, SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>(family));
-					SendMessageW(indexEditor, SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT,
-						SendMessageW(reference, SCI_STYLEGETSIZEFRACTIONAL, STYLE_DEFAULT, 0));
-					SendMessageW(indexEditor, SCI_STYLESETBACK, STYLE_DEFAULT, SendMessageW(reference, SCI_STYLEGETBACK, STYLE_DEFAULT, 0));
-					SendMessageW(indexEditor, SCI_STYLESETFORE, STYLE_DEFAULT, SendMessageW(reference, SCI_STYLEGETFORE, STYLE_DEFAULT, 0));
-					SendMessageW(indexEditor, SCI_STYLECLEARALL, 0, 0);
-					SendMessageW(indexEditor, SCI_STYLESETBACK, STYLE_LINENUMBER, SendMessageW(reference, SCI_STYLEGETBACK, STYLE_LINENUMBER, 0));
-					SendMessageW(indexEditor, SCI_STYLESETFORE, STYLE_LINENUMBER, Appearance::muted());
-					SendMessageW(indexEditor, SCI_SETZOOM, SendMessageW(reference, SCI_GETZOOM, 0, 0), 0);
-				}
+				if (indexEditor) SendMessageW(indexEditor, SCI_SETZOOM, editors[0].execute(SCI_GETZOOM), 0);
 				RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 			}
 			void invalidateDiff() {
@@ -753,7 +743,11 @@ namespace
 							std::to_wstring(count) + (count == 1 ? L" difference" : L" differences"));
 					}
 				}
-				if (result->error.empty()) present();
+				const int source = std::exchange(pendingScroll, -1);
+				if (result->error.empty()) {
+					present();
+					if (source >= 0) synchronize(source, 0);
+				}
 				updateNavigation();
 				InvalidateRect(hwnd, nullptr, TRUE);
 			}
@@ -973,7 +967,7 @@ namespace
 					if (!modal) { activate(); return false; }
 					if (command == IDM_FILE_CLOSE) { PostMessageW(owner(), WM_COMMAND, IDCANCEL, 0); return true; }
 				}
-				if (menu.visible() && focus == menu.window()) { if (modal) return false; DispatchMessageW(&message); return true; }
+				if (menu.visible() && menu.contains(focus)) { if (modal) return false; DispatchMessageW(&message); return true; }
 				if (page._selection.preview && stroke.key == VK_ESCAPE && !stroke.control && !stroke.alt && !stroke.shift) {
 					activate();
 					PostMessageW(owner(), WM_COMMAND, IDM_FILE_CLOSE, 0);
@@ -1004,6 +998,15 @@ namespace
 				if (canApply() && !threeWay()) actions.push_back(localFirst() ? GitCommand::AppendRight : GitCommand::AppendLeft);
 				actions.push_back(GitCommand::Find);
 				actions.push_back(GitCommand::SwitchPane);
+				std::vector<Menu::Item> paths;
+				if (editorFocus && keymap.startsShortcut(stroke)) {
+					pathActions(focus, paths);
+					if (!paths.empty()) {
+						auto copies = std::move(paths.front().children);
+						for (auto& item : copies) paths.push_back(std::move(item));
+						for (const auto& item : paths) if (item.id != GitCommand::None) actions.push_back(item.id);
+					}
+				}
 				if (!modal) actions.insert(actions.end(), {GitCommand::ApplyLeft, GitCommand::ApplyRight});
 				bool consumed = false;
 				const auto action = keymap.action(stroke, actions,
@@ -1028,8 +1031,15 @@ namespace
 					else if (fromRight == localFirst()) applyBlocks(selectedBlocks());
 				}
 				else if (action == GitCommand::AppendLeft || action == GitCommand::AppendRight) applyBlocks(selectedBlocks(), true);
+				else if (action != GitCommand::None) for (const auto& item : paths) if (item.id == action) item.action();
 				return consumed;
 			}
+			void pathActions(HWND input, std::vector<Menu::Item>& items) {
+				const auto& request = page.request();
+				const auto& path = input == pane(0) && !request.left.path.empty() ? request.left.path : request.right.path;
+				if (!request.root.empty() && !path.empty()) filePathActions(hwnd, {{request.root, path}}, items);
+			}
+
 			int lineY(int side, size_t line) const
 			{
 				const auto editor = pane(side);
@@ -1540,10 +1550,13 @@ namespace
 				const auto saved = SaveDC(dc);
 				IntersectClipRect(dc, left, top, right, bottom);
 				Appearance::fill(dc, {left, top, right, bottom}, Appearance::blend(Appearance::background(), Appearance::text(), 5));
-				for (const auto& block : changes) {
+				const auto first = firstConnector(changes, pane(before), pane(after));
+				for (auto it = first; it != changes.end(); ++it) {
+					const auto& block = *it;
 					const auto [a, b] = lineRange(before, block.leftBegin, block.leftEnd);
 					const auto [c, d] = lineRange(after, block.rightBegin, block.rightEnd);
-					if ((std::max)(b, d) < 0 || (std::min)(a, c) >= bottom - top) continue;
+					if ((std::min)(a, c) >= bottom - top) break;
+					if ((std::max)(b, d) < 0) continue;
 					const auto state = hunkState(block);
 					if (state == 1) {
 						partialChangeBand(dc, left, right, a + top, b + top, c + top, d + top);
@@ -1576,13 +1589,18 @@ namespace
 				RECT client{}; GetClientRect(editor, &client);
 				const auto paper = static_cast<COLORREF>(SendMessageW(editor, SCI_STYLEGETBACK, STYLE_DEFAULT, 0));
 				const BLENDFUNCTION blend{AC_SRC_OVER, 0, static_cast<BYTE>(NppDarkMode::isEnabled() ? 52 : 30), 0};
+				const auto firstLine = firstDiffLine(editor);
 				auto tint = [&](const std::vector<DiffBlock>& ranges, bool right) {
-					for (const auto& block : ranges) {
+					auto it = std::lower_bound(ranges.begin(), ranges.end(), firstLine,
+						[right](const DiffBlock& b, size_t line) { return (right ? b.rightEnd : b.leftEnd) < line; });
+					for (; it != ranges.end(); ++it) {
+						const auto& block = *it;
 						const auto lines = right ? lineRange(side, block.rightBegin, block.rightEnd) :
 							lineRange(side, block.leftBegin, block.leftEnd);
 						int top = lines.first, bottom = lines.second;
 						if (top == bottom) bottom += scale(2);
-						if (bottom <= update.top || top >= update.bottom) continue;
+						if (top >= update.bottom) break;
+						if (bottom <= update.top) continue;
 						top = (std::max)(static_cast<int>(update.top), top);
 						bottom = (std::min)(static_cast<int>(update.bottom), bottom);
 						const auto state = hunkState(block);
@@ -1615,10 +1633,8 @@ namespace
 				if (!threeWay() || side != 1) tint(blocks, side != 0);
 				if (threeWay() && side != 0) tint(localBlocks, side == 1);
 				if (words && side != 2) {
-					const auto firstVisible = editors[side].execute(SCI_GETFIRSTVISIBLELINE);
-					const auto firstLine = editors[side].execute(SCI_DOCLINEFROMVISIBLE, firstVisible);
 					const auto& spans = wordSpans[side];
-					auto begin = std::lower_bound(spans.begin(), spans.end(), static_cast<size_t>(firstLine),
+					auto begin = std::lower_bound(spans.begin(), spans.end(), firstLine,
 						[](const WordSpan& span, size_t line) { return span.line < line; });
 					SetPixelV(source, 0, 0, Appearance::changeColor(L'M'));
 					const BLENDFUNCTION highlight{AC_SRC_OVER, 0, 108, 0};
@@ -1651,35 +1667,24 @@ namespace
 				}
 				return DefSubclassProc(hwnd, message, wParam, lParam);
 			}
-			void synchronize(int side) {
-				if (singlePane() || !syncScroll || scrolling || !ready || changed || comparing) return;
-				if (threeWay()) {
-					const auto staged = stagingChanges(true), unstaged = stagingChanges(false);
-					if (!staged || !unstaged) return;
-					const auto first = static_cast<size_t>(SendMessageW(pane(side), SCI_GETFIRSTVISIBLELINE, 0, 0));
-					const auto middle = side == 2 ? first : correspondingLine(side == 0 ? blocks : localBlocks, first, side == 1);
-					const size_t visible[]{correspondingLine(blocks, middle, true), correspondingLine(localBlocks, middle, false), middle};
-					scrolling = true;
-					for (int i = 0; i < 3; ++i)
-						if (i != side) SendMessageW(pane(i), SCI_SETFIRSTVISIBLELINE, visible[i], 0);
-					scrolling = false;
-					return;
+			void synchronize(int side, LRESULT delta) {
+				if (!ready || singlePane() || !syncScroll || (side == 2 && !threeWay())) return;
+				if (changed || comparing) {
+					// No valid ranges yet. Move by the same number of display rows
+					// until the worker returns, then align from the last user input.
+					pendingScroll = side;
+					for (int i = 0; i < (threeWay() ? 3 : 2); ++i)
+						if (i != side) scroll[i].advance(delta);
+				} else {
+					const auto first = scroll[side].line();
+					if (threeWay()) {
+						const auto middle = side == 2 ? first : correspondingLine(side == 0 ? blocks : localBlocks, first, side == 1);
+						if (side != 2) scroll[2].align(middle);
+						if (side != 0) scroll[0].align(correspondingLine(blocks, middle, true));
+						if (side != 1) scroll[1].align(correspondingLine(localBlocks, middle, false));
+					} else scroll[1 - side].align(correspondingLine(blocks, first, side == 1));
 				}
-				scrolling = true;
-				auto first = editors[side].execute(SCI_GETFIRSTVISIBLELINE);
-				size_t line = static_cast<size_t>(editors[side].execute(SCI_DOCLINEFROMVISIBLE, first));
-				ptrdiff_t adjustment = 0; size_t target = line;
-				for (const auto& block : blocks) {
-					size_t begin = side ? block.rightBegin : block.leftBegin, end = side ? block.rightEnd : block.leftEnd;
-					size_t otherBegin = side ? block.leftBegin : block.rightBegin, otherEnd = side ? block.leftEnd : block.rightEnd;
-					if (line < begin) break;
-					if (line < end) { target = otherBegin + (std::min)(line - begin, otherEnd - otherBegin); adjustment = 0; break; }
-					adjustment = static_cast<ptrdiff_t>(otherEnd) - static_cast<ptrdiff_t>(end);
-				}
-				target = static_cast<size_t>((std::max)(ptrdiff_t{0}, static_cast<ptrdiff_t>(target) + adjustment));
-				auto& opposite = editors[1 - side];
-				opposite.execute(SCI_SETFIRSTVISIBLELINE, opposite.execute(SCI_VISIBLEFROMDOCLINE, target));
-				scrolling = false;
+				redrawConnectors();
 			}
 			void redrawConnectors() const {
 				if (singlePane()) return;
@@ -1710,9 +1715,10 @@ namespace
 					if (notification.nmhdr.code == SCN_UPDATEUI) {
 						if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL)) indexScroll.repaint();
 						if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_H_SCROLL)) indexHorizontal.repaint();
-						if (notification.updated & SC_UPDATE_V_SCROLL) synchronize(2);
+						if (notification.updated & SC_UPDATE_V_SCROLL) scroll[2].notify();
 						if (notification.updated & SC_UPDATE_SELECTION) updateNavigation();
-						if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL)) redrawConnectors();
+						if ((notification.updated & SC_UPDATE_CONTENT) || (!syncScroll && (notification.updated & SC_UPDATE_V_SCROLL)))
+							redrawConnectors();
 					}
 					return 0;
 				}
@@ -1746,10 +1752,10 @@ namespace
 					buffer->setModifiedStatus(true); updateMargins(side); invalidateDiff();
 				}
 				if (notification.nmhdr.code == SCN_UPDATEUI) {
-					if (notification.updated & SC_UPDATE_V_SCROLL) synchronize(side);
+					if (notification.updated & SC_UPDATE_V_SCROLL) scroll[side].notify();
 					if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL)) {
 						bars[side].vertical.repaint();
-						redrawConnectors();
+						if (!syncScroll || (notification.updated & SC_UPDATE_CONTENT)) redrawConnectors();
 					}
 					if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_H_SCROLL))
 						bars[side].horizontal.repaint();
@@ -1795,6 +1801,7 @@ namespace
 								[self] { self->applyBlocks(self->selectedBlocks(), true); }});
 						}
 						self->commitMenu(items);
+						self->pathActions(editor, items);
 						self->menu.open(editorMenuPoint(editor, lParam), editor, std::move(items), self->font);
 					}
 					return 0;
@@ -1856,7 +1863,7 @@ namespace
 				std::unique_ptr<ScintillaEditView> created;
 				if (slot == editors.local.end()) {
 					created = std::make_unique<ScintillaEditView>();
-					created->init(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)), hwnd);
+					created->init(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)), hwnd, false);
 					ShowWindow(created->getHSelf(), SW_HIDE);
 				}
 				auto local = created ? created.get() : slot->second.view.get();
@@ -1943,7 +1950,8 @@ namespace
 				hostEditor = editor;
 				WNDCLASSW wc{}; wc.lpfnWndProc = procedure; wc.hInstance = instance; wc.lpszClassName = L"NppGitDiffPage"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
 				RegisterClassW(&wc);
-				if (!CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+				// Present the panes and connectors together after the scroll positions agree.
+				if (!CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_COMPOSITED, wc.lpszClassName, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
 					0, 0, 0, 0, parent, nullptr, instance, this)) throw std::runtime_error("Cannot create the Diff window.");
 				previousHunk.create(hwnd, instance, 1, L"Previous Difference", Icon::ArrowUp);
 				nextHunk.create(hwnd, instance, 2, L"Next Difference", Icon::ArrowDown);
@@ -1954,7 +1962,7 @@ namespace
 				previousFile.action = [this] { focus(focusedEditor()); page.goToFile(false); };
 				nextFile.action = [this] { focus(focusedEditor()); page.goToFile(true); };
 				for (int side = 0; side < 2; ++side) {
-					editors[side].init(instance, hwnd); attached[side] = true;
+					editors[side].init(instance, hwnd, false); attached[side] = true;
 					const auto input = editors[side].getHSelf();
 					SetWindowLongPtrW(input, GWL_STYLE, GetWindowLongPtrW(input, GWL_STYLE) | WS_TABSTOP | WS_CLIPSIBLINGS);
 					editors[side].execute(SCI_USEPOPUP, SC_POPUP_NEVER);
@@ -1978,14 +1986,14 @@ namespace
 				selectWorking(page.request());
 				if (std::any_of(page._selection.files.begin(), page._selection.files.end(),
 					[](const DiffRequest& file) { return file.staging && file.staging->threeWay; })) {
-					indexEditor = createText(hwnd, instance, 14, L"Staged");
+					indexEditor = indexCode.create(hwnd, instance, 14, L"Staged");
 					SetWindowSubclass(indexEditor, editorProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
 					SendMessageW(indexEditor, SCI_SETREADONLY, TRUE, 0);
 					SendMessageW(indexEditor, SCI_SETUNDOCOLLECTION, FALSE, 0);
 					indexScroll.create(hwnd, instance, indexEditor);
 					indexHorizontal.create(hwnd, instance, indexEditor);
 				}
-				unifiedEditor = createText(hwnd, instance, 9, L"Unified Diff");
+				unifiedEditor = unifiedCode.create(hwnd, instance, 9, L"Unified Diff");
 				SendMessageW(unifiedEditor, SCI_SETREADONLY, TRUE, 0);
 				SendMessageW(unifiedEditor, SCI_SETUNDOCOLLECTION, FALSE, 0);
 				SetWindowSubclass(unifiedEditor, unifiedProcedure, 0, reinterpret_cast<DWORD_PTR>(this));
@@ -2079,12 +2087,17 @@ namespace
 				if ((value.staged && !value.staged->text) || (value.unstaged && !value.unstaged->text)) {
 					showBinary(value); return;
 				}
+				const auto& request = page.request();
+				const auto& rightPath = request.right.path.empty() ? request.left.path : request.right.path;
+				const auto& leftPath = request.left.path.empty() ? rightPath : request.left.path;
 				if (threeWay() && value.staged) {
 					SendMessageW(indexEditor, SCI_SETREADONLY, FALSE, 0);
 					SendMessageW(indexEditor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(value.staged->after.bytes.c_str()));
 					SendMessageW(indexEditor, SCI_SETREADONLY, TRUE, 0);
+					indexCode.language(rightPath);
 				}
-				const bool combined = page.request().combined;
+				const bool combined = request.combined;
+				unifiedCode.language(combined ? L"combined.diff" : rightPath);
 				for (auto* button : {&viewerMode, &whitespaceMode, &collapseButton}) EnableWindow(button->window(), !combined && !threeWay());
 				resize();
 				if (combined) {
@@ -2122,6 +2135,11 @@ namespace
 					// For an unmarked non-UTF8 file retain the host's code page.
 					setHistoryText(side, bytes.data(), bytes.size(), 0);
 				}
+				setCodeLanguage(editors[0], leftPath);
+				if (!working) setCodeLanguage(editors[1], rightPath);
+				pendingScroll = -1;
+				for (int i = 0; i < (threeWay() ? 3 : 2); ++i)
+					scroll[i].bind(pane(i), [this, i](LRESULT delta) { synchronize(i, delta); });
 				ready = true;
 				invalidateDiff();
 			}
@@ -2141,12 +2159,19 @@ namespace
 
 		std::wstring title() const override
 		{
-			const auto& first = _selection.preview ? _selection.files[_selection.index] : _selection.files.front();
-			const auto& path = first.right.path.empty() ? first.left.path : first.right.path;
+			const auto& file = _selection.files[_selection.index];
+			const auto& path = file.right.path.empty() ? file.left.path : file.right.path;
 			return L"Diff: " + path.substr(path.find_last_of(L"/\\") + 1);
 		}
 
 		std::wstring type() const override { return L"git-diff"; }
+		std::wstring containingDirectory(HWND) const override
+		{
+			const auto& file = _selection.files[_selection.index];
+			if (!file.workingFile.empty()) return std::filesystem::path(file.workingFile).parent_path().wstring();
+			const auto& path = file.right.path.empty() ? file.left.path : file.right.path;
+			return (std::filesystem::path(file.root) / path).parent_path().make_preferred().wstring();
+		}
 		std::wstring identity() const override
 		{
 			return L"chain:" + std::to_wstring(_selection.index) + L":" + packFiles(_selection, true);
@@ -2202,10 +2227,7 @@ namespace
 				auto next = selection;
 				for (auto& item : _views) item.second->prepareWorking(next.files[next.index]);
 				_selection = std::move(next);
-				for (auto& item : _views) {
-					item.second->selectWorking(request());
-				}
-				load();
+				showSelectedFile();
 			}
 			return true;
 		}
@@ -2316,6 +2338,13 @@ namespace
 			}
 		}
 
+		void showSelectedFile()
+		{
+			for (auto& item : _views) item.second->selectWorking(request());
+			load();
+			MainFileManager.updatePageTitle(*this);
+		}
+
 		void goToFile(bool forward)
 		{
 			if (forward ? _selection.index + 1 >= _selection.files.size() : _selection.index == 0) return;
@@ -2327,8 +2356,7 @@ namespace
 				return;
 			}
 			_selection.index = index;
-			for (auto& item : _views) item.second->selectWorking(request());
-			load();
+			showSelectedFile();
 			if (_fileSelected) _fileSelected(index);
 		}
 

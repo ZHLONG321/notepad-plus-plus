@@ -35,7 +35,7 @@ namespace GitWorkspace
 	};
 	std::vector<Worktree> readWorktrees(const std::wstring& root, const std::atomic_bool& stop);
 	std::set<std::wstring> myBranches(const Snapshot& snapshot, const std::atomic_bool& stop);
-	std::wstring resolveCommit(const std::wstring& root, const std::wstring& name, const std::atomic_bool& stop);
+	std::wstring resolveCommit(const std::wstring& root, const std::wstring& name, const std::atomic_bool& stop, bool allowMissing = false);
 	bool ancestorOf(const std::wstring& root, const std::wstring& from, const std::wstring& to, const std::atomic_bool& stop);
 	std::vector<CommitFile> compareToWorkingTree(const std::wstring& root, const std::wstring& hash, const std::atomic_bool& stop);
 	void restoreFromBranch(const std::wstring& root, const std::wstring& hash, const std::vector<std::wstring>& paths,

@@ -739,6 +739,7 @@ copy ..\src\contextMenu.xml ..\binarm64\contextMenu.xml
     <ClInclude Include="..\src\GitWorkspace\GitDiffPage.h" />
     <ClInclude Include="..\src\GitWorkspace\LineDiff.h" />
     <ClInclude Include="..\src\GitWorkspace\AsyncRead.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitAutoRefresh.h" />
     <ClInclude Include="..\src\GitWorkspace\GitWorkspacePage.h" />
     <ClInclude Include="..\src\MISC\Process\CapturedProcess.h" />
     <ClInclude Include="..\src\ScintillaComponent\columnEditor_rc.h" />

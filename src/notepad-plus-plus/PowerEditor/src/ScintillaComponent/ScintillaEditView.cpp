@@ -179,7 +179,13 @@ int getNbDigits(int aNum, int base)
 
 void ScintillaEditView::init(HINSTANCE hInst, HWND hPere)
 {
+	init(hInst, hPere, true);
+}
+
+void ScintillaEditView::init(HINSTANCE hInst, HWND hPere, bool useNativeMouseHandling, const TCHAR* name)
+{
 	StartupTraceScope trace(L"editor.init");
+	_useNativeMouseHandling = useNativeMouseHandling;
 	if (!_SciInit)
 	{
 		if (!Scintilla_RegisterClasses(hInst))
@@ -195,8 +201,8 @@ void ScintillaEditView::init(HINSTANCE hInst, HWND hPere)
 	_hSelf = ::CreateWindowEx(
 					0,\
 					TEXT("Scintilla"),\
-					TEXT("Notepad++"),\
-					WS_CHILD | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN | WS_EX_RTLREADING,\
+					name,\
+					WS_CHILD | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_EX_RTLREADING,\
 					0, 0, 100, 100,\
 					_hParent,\
 					NULL,\
@@ -346,6 +352,10 @@ LRESULT CALLBACK ScintillaEditView::scintillaStatic_Proc(HWND hwnd, UINT Message
 {
 	ScintillaEditView *pScint = (ScintillaEditView *)(::GetWindowLongPtr(hwnd, GWLP_USERDATA));
 
+	if (pScint && !pScint->_useNativeMouseHandling &&
+		(Message == WM_MOUSEWHEEL || Message == WM_MOUSEHWHEEL || Message == WM_RBUTTONDOWN))
+		return pScint->_callWindowProc(_scintillaDefaultProc, hwnd, Message, wParam, lParam);
+
 	if (Message == WM_MOUSEWHEEL || Message == WM_MOUSEHWHEEL)
 	{
 		POINT pt;
@@ -376,6 +386,15 @@ LRESULT ScintillaEditView::scintillaNew_Proc(HWND hwnd, UINT Message, WPARAM wPa
 {
 	switch (Message)
 	{
+		case WM_NCDESTROY:
+		{
+			const auto result = _callWindowProc(_scintillaDefaultProc, hwnd, Message, wParam, lParam);
+			_hSelf = nullptr;
+			_pScintillaFunc = nullptr;
+			_pScintillaPtr = nullptr;
+			return result;
+		}
+
 		case WM_IME_STARTCOMPOSITION:
 			// Candidate selection remains input activity even without queued keys.
 			_imeComposing = true;
@@ -1432,7 +1451,7 @@ void ScintillaEditView::setWordChars()
 		addCustomWordChars();
 }
 
-void ScintillaEditView::defineDocType(LangType typeDoc)
+void ScintillaEditView::defineDocType(LangType typeDoc, bool preserveGitStyles)
 {
 	StartupTraceScope trace(L"editor.defineDocType");
     StyleArray & stylers = NppParameters::getInstance().getMiscStylerArray();
@@ -1552,7 +1571,7 @@ void ScintillaEditView::defineDocType(LangType typeDoc)
 
     // Il faut surtout faire un test ici avant d'exécuter SCI_SETCODEPAGE
     // Sinon y'aura un soucis de performance!
-	if (isCJK())
+	if (isCJK() && !getCurrentBuffer()->isPageInput())
 	{
 		if (getCurrentBuffer()->getUnicodeMode() == uni8Bit)
 		{
@@ -1564,7 +1583,7 @@ void ScintillaEditView::defineDocType(LangType typeDoc)
 	}
 
 	ScintillaViewParams & svp = (ScintillaViewParams &)NppParameters::getInstance().getSVP();
-	if (svp._folderStyle != FOLDER_STYLE_NONE)
+	if (!preserveGitStyles && svp._folderStyle != FOLDER_STYLE_NONE)
 		showMargin(_SC_MARGE_FOLDER, isNeededFolderMarge(typeDoc));
 
 	switch (typeDoc)
@@ -1840,7 +1859,7 @@ void ScintillaEditView::defineDocType(LangType typeDoc)
 			if (typeDoc >= L_EXTERNAL && typeDoc < NppParameters::getInstance().L_END)
 				setExternalLexer(typeDoc);
 			else
-				execute(SCI_SETLEXER, (_codepage == CP_CHINESE_TRADITIONAL)?SCLEX_MAKEFILE:SCLEX_NULL);
+				execute(SCI_SETLEXER, (_codepage == CP_CHINESE_TRADITIONAL && !_currentBuffer->isPageInput()) ? SCLEX_MAKEFILE : SCLEX_NULL);
 			break;
 
 	}
@@ -2027,6 +2046,40 @@ void ScintillaEditView::styleChange()
 	restyleBuffer();
 }
 
+void Buffer::syncGitMargin(ScintillaEditView& view) const
+{
+	if (_gitMarginWidth) {
+		view.execute(SCI_SETMARGINTYPEN, gitMargin, SC_MARGIN_TEXT);
+		view.execute(SCI_SETMARGINMASKN, gitMargin, 0);
+	}
+	view.execute(SCI_SETMARGINSENSITIVEN, gitMargin, _gitMarginWidth != 0);
+	view.execute(SCI_SETMARGINWIDTHN, gitMargin, _gitMarginWidth);
+}
+
+void Buffer::setGitAnnotations(std::vector<std::pair<std::string, std::string>> lines)
+{
+	_gitRevisions.clear();
+	_gitMarginWidth = 0;
+	bool applied = false;
+	for (auto* view : _referees) {
+		if (!view || view->getCurrentBuffer() != this) continue;
+		if (!applied) {
+			applied = true;
+			view->execute(SCI_MARGINTEXTCLEARALL);
+			for (auto& line : lines) {
+				const auto index = _gitRevisions.size();
+				const auto text = reinterpret_cast<LPARAM>(line.second.c_str());
+				view->execute(SCI_MARGINSETTEXT, index, text);
+				view->execute(SCI_MARGINSETSTYLE, index, STYLE_LINENUMBER);
+				const int width = static_cast<int>(view->execute(SCI_TEXTWIDTH, STYLE_LINENUMBER, text));
+				_gitMarginWidth = (std::max)(_gitMarginWidth, width + 8);
+				_gitRevisions.push_back(std::move(line.first));
+			}
+		}
+		syncGitMargin(*view);
+	}
+}
+
 void ScintillaEditView::activateBuffer(BufferID buffer)
 {
 	StartupTraceScope trace(L"editor.activateBuffer");
@@ -2050,6 +2103,7 @@ void ScintillaEditView::activateBuffer(BufferID buffer)
 	_currentBuffer->setHeaderLineState(lineStateVector, this);
 	startupTrace("end", L"editor.saveState");
 
+	const bool hadAnnotations = _currentBuffer && _currentBuffer->gitRevision(0);
 	_currentBufferID = buffer;	//the magical switch happens here
 	_currentBuffer = newBuf;
 	// change the doc, this operation will decrease
@@ -2057,6 +2111,7 @@ void ScintillaEditView::activateBuffer(BufferID buffer)
 	// Note that the actual reference in the Buffer itself is NOT decreased, Notepad_plus does that if neccessary
 	startupTrace("begin", L"editor.documentPointer");
 	execute(SCI_SETDOCPOINTER, 0, _currentBuffer->getDocument());
+	if (hadAnnotations || _currentBuffer->gitRevision(0)) _currentBuffer->syncGitMargin(*this);
 	startupTrace("end", L"editor.documentPointer");
 
 	// Due to execute(SCI_CLEARDOCUMENTSTYLE); in defineDocType() function
@@ -2709,7 +2764,43 @@ void ScintillaEditView::expand(size_t& line, bool doExpand, bool force, int visL
 }
 
 
-void ScintillaEditView::performGlobalStyles()
+void ScintillaEditView::applyTextAppearance(HWND editor)
+{
+	if (!editor) return;
+	auto& nppParams = NppParameters::getInstance();
+	auto& stylers = nppParams.getMiscStylerArray();
+
+	COLORREF selectColorBack = grey;
+	COLORREF selectColorFore = black;
+	int i = stylers.getStylerIndexByName(TEXT("Selected text colour"));
+	if (i != -1)
+	{
+		Style & style = stylers.getStyler(i);
+		selectColorBack = style._bgColor;
+		selectColorFore = style._fgColor;
+	}
+	::SendMessage(editor, SCI_SETSELBACK, TRUE, selectColorBack);
+
+	if (nppParams.isSelectFgColorEnabled())
+		::SendMessage(editor, SCI_SETSELFORE, TRUE, selectColorFore);
+
+	COLORREF caretColor = black;
+	i = stylers.getStylerIndexByID(SCI_SETCARETFORE);
+	if (i != -1)
+	{
+		Style & style = stylers.getStyler(i);
+		caretColor = style._fgColor;
+	}
+	::SendMessage(editor, SCI_SETCARETFORE, caretColor, 0);
+
+	const auto& gui = nppParams.getNppGUI();
+	const bool lineCaret = gui._caretWidth < 4;
+	::SendMessage(editor, SCI_SETCARETSTYLE, lineCaret ? CARETSTYLE_LINE : CARETSTYLE_BLOCK, 0);
+	::SendMessage(editor, SCI_SETCARETWIDTH, lineCaret ? gui._caretWidth : 1, 0);
+	::SendMessage(editor, SCI_SETCARETPERIOD, gui._caretBlinkRate, 0);
+}
+
+void ScintillaEditView::performGlobalStyles(bool preserveGitStyles)
 {
 	StartupTraceScope trace(L"editor.globalStyles");
 	NppParameters& nppParams = NppParameters::getInstance();
@@ -2722,28 +2813,7 @@ void ScintillaEditView::performGlobalStyles()
 		execute(SCI_SETCARETLINEBACK, style._bgColor);
 	}
 
-	COLORREF selectColorBack = grey;
-	COLORREF selectColorFore = black;
-	i = stylers.getStylerIndexByName(TEXT("Selected text colour"));
-	if (i != -1)
-	{
-		Style & style = stylers.getStyler(i);
-		selectColorBack = style._bgColor;
-		selectColorFore = style._fgColor;
-	}
-	execute(SCI_SETSELBACK, 1, selectColorBack);
-
-	if (nppParams.isSelectFgColorEnabled())
-		execute(SCI_SETSELFORE, 1, selectColorFore);
-
-	COLORREF caretColor = black;
-	i = stylers.getStylerIndexByID(SCI_SETCARETFORE);
-	if (i != -1)
-	{
-		Style & style = stylers.getStyler(i);
-		caretColor = style._fgColor;
-	}
-	execute(SCI_SETCARETFORE, caretColor);
+	applyTextAppearance(_hSelf);
 
 	COLORREF edgeColor = liteGrey;
 	i = stylers.getStylerIndexByName(TEXT("Edge colour"));
@@ -2753,7 +2823,8 @@ void ScintillaEditView::performGlobalStyles()
 		edgeColor = style._fgColor;
 	}
 	execute(SCI_SETEDGECOLOUR, edgeColor);
-	::SendMessage(_hParent, NPPM_INTERNAL_EDGEMULTISETSIZE, 0, 0);
+	if (!preserveGitStyles)
+		::SendMessage(_hParent, NPPM_INTERNAL_EDGEMULTISETSIZE, 0, 0);
 
 	COLORREF foldMarginColor = grey;
 	COLORREF foldMarginHiColor = white;
@@ -2767,34 +2838,37 @@ void ScintillaEditView::performGlobalStyles()
 	execute(SCI_SETFOLDMARGINCOLOUR, true, foldMarginColor);
 	execute(SCI_SETFOLDMARGINHICOLOUR, true, foldMarginHiColor);
 
-	COLORREF bookmarkMarginColor = veryLiteGrey;
-	i = stylers.getStylerIndexByName(TEXT("Bookmark margin"));
-	if (i == -1)
+	if (!preserveGitStyles)
 	{
-		int j = stylers.getStylerIndexByName(TEXT("Line number margin"));
-		if (j != -1)
+		COLORREF bookmarkMarginColor = veryLiteGrey;
+		i = stylers.getStylerIndexByName(TEXT("Bookmark margin"));
+		if (i == -1)
 		{
-			Style & style = stylers.getStyler(j);
+			int j = stylers.getStylerIndexByName(TEXT("Line number margin"));
+			if (j != -1)
+			{
+				Style & style = stylers.getStyler(j);
+				bookmarkMarginColor = style._bgColor;
+			}
+		}
+		else
+		{
+			Style & style = stylers.getStyler(i);
 			bookmarkMarginColor = style._bgColor;
 		}
-	}
-	else
-	{
-		Style & style = stylers.getStyler(i);
-		bookmarkMarginColor = style._bgColor;
-	}
-	execute(SCI_SETMARGINTYPEN, _SC_MARGE_SYBOLE, SC_MARGIN_COLOUR);
-	execute(SCI_SETMARGINBACKN, _SC_MARGE_SYBOLE, bookmarkMarginColor);
+		execute(SCI_SETMARGINTYPEN, _SC_MARGE_SYBOLE, SC_MARGIN_COLOUR);
+		execute(SCI_SETMARGINBACKN, _SC_MARGE_SYBOLE, bookmarkMarginColor);
 
-	COLORREF urlHoveredFG = grey;
-	i = stylers.getStylerIndexByName(TEXT("URL hovered"));
-	if (i != -1)
-	{
-		Style & style = stylers.getStyler(i);
-		urlHoveredFG = style._fgColor;
-	}
-	execute(SCI_INDICSETHOVERFORE, URL_INDIC, urlHoveredFG);
+		COLORREF urlHoveredFG = grey;
+		i = stylers.getStylerIndexByName(TEXT("URL hovered"));
+		if (i != -1)
+		{
+			Style & style = stylers.getStyler(i);
+			urlHoveredFG = style._fgColor;
+		}
+		execute(SCI_INDICSETHOVERFORE, URL_INDIC, urlHoveredFG);
 
+	}
 	COLORREF foldfgColor = white, foldbgColor = grey, activeFoldFgColor = red;
 	getFoldColor(foldfgColor, foldbgColor, activeFoldFgColor);
 
@@ -3740,7 +3814,10 @@ void ScintillaEditView::setTabSettings(Lang *lang)
     else
     {
         const NppGUI & nppgui = NppParameters::getInstance().getNppGUI();
-        execute(SCI_SETTABWIDTH, nppgui._tabSize  > 0 ? nppgui._tabSize : lang->_tabSize);
+        if (nppgui._tabSize > 0)
+            execute(SCI_SETTABWIDTH, nppgui._tabSize);
+        else if (lang)
+            execute(SCI_SETTABWIDTH, lang->_tabSize);
 		execute(SCI_SETUSETABS, !nppgui._tabReplacedBySpace);
     }
 }

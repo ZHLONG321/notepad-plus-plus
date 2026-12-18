@@ -1,5 +1,6 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "GitChanges.h"
+#include "GitCodeEditor.h"
 #include "GitTree.h"
 
 
@@ -47,11 +48,13 @@ namespace GitWorkspace
 		const LineSelection* membership = nullptr;
 		std::wstring emptyText;
 		struct Pane {
+			GitCodeEditor code;
 			HWND editor = nullptr;
 			EditorScroll vertical{true}, horizontal{false};
 		};
 		Pane panes[3];
 		DiffFolds folds;
+		DiffScroll scroll[2];
 		Button previous, following, viewer, whitespace, collapseButton, settings;
 		Hint hint;
 		RECT captions[2]{}, includeAll{}, summary{}, divider{};
@@ -193,6 +196,7 @@ namespace GitWorkspace
 			if (current && unified) buildUnified();
 			for (size_t i = 0; i < view.blocks.size(); ++i) updateBlock(i);
 			highlight();
+			for (auto& side : scroll) side.remember();
 			scrolling = false;
 			EnableWindow(previous.window(), !view.blocks.empty());
 			EnableWindow(following.window(), !view.blocks.empty());
@@ -254,6 +258,7 @@ namespace GitWorkspace
 				const auto start = send(pane, SCI_VISIBLEFROMDOCLINE, line);
 				send(pane, SCI_SETFIRSTVISIBLELINE, start > 3 ? start - 3 : 0);
 			}
+			for (auto& side : scroll) side.remember();
 			scrolling = false;
 		}
 
@@ -310,14 +315,25 @@ namespace GitWorkspace
 
 		LinePicker(Modal& owner, const Keymap& keys, ChangeSide side = ChangeSide::Working, bool commit = false)
 			: dialog(owner), keymap(keys), mode(side), forCommit(commit) {}
-		~LinePicker() { cancel(comparing); }
+		~LinePicker() { destroy(); }
+
+		void destroy() {
+			current = nullptr;
+			membership = nullptr;
+			cancel(comparing);
+			for (auto& pane : panes) pane.editor = nullptr;
+			folds.reset();
+			for (auto& pane : panes) pane.code.destroy();
+		}
 
 		void create() {
 			for (int i = 0; i < 3; ++i) {
 				auto& pane = panes[i];
-				pane.editor = createText(dialog.window, dialog.instance, i == 2 ? 20 : 10 + i,
+				pane.editor = pane.code.create(dialog.window, dialog.instance, i == 2 ? 20 : 10 + i,
 					i == 2 ? L"Unified Diff" : i ? L"Your version" : L"Base version");
-				textStyle(pane.editor, dialog.font, true);
+				const auto technology = send(i, SCI_GETTECHNOLOGY);
+				if (technology == SC_TECHNOLOGY_DIRECTWRITE || technology == SC_TECHNOLOGY_DIRECTWRITERETAIN)
+					send(i, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC);
 				send(i, SCI_SETMARGINWIDTHN, 0, pixels(i == 2 ? 78 : 43));
 				send(i, SCI_SETMARGINTYPEN, 0, i == 2 ? SC_MARGIN_RTEXT : SC_MARGIN_NUMBER);
 				send(i, SCI_SETMARGINWIDTHN, 1, 0);
@@ -344,6 +360,11 @@ namespace GitWorkspace
 				send(i, SCI_SETUNDOCOLLECTION, FALSE);
 				dialog.bindInput(pane.editor);
 				pane.vertical.create(dialog.window, dialog.instance, pane.editor);
+				if (i < 2) scroll[i].bind(pane.editor, [this, i](LRESULT) {
+					if (!current || !syncScroll || unified || scrolling) return;
+					scroll[1 - i].align(correspondingLine(view.blocks, scroll[i].line(), i == 1));
+					InvalidateRect(dialog.window, &divider, FALSE);
+				});
 				pane.horizontal.create(dialog.window, dialog.instance, pane.editor);
 			}
 			hint.create(dialog.window, dialog.instance);
@@ -395,7 +416,7 @@ namespace GitWorkspace
 			show(true);
 		}
 
-		void display(LineSelection* data, const LineSelection* limit = nullptr, const std::wstring& message = {}) {
+		void display(const Change* change, LineSelection* data, const LineSelection* limit = nullptr, const std::wstring& message = {}) {
 			if (limit && (!data || !limit->matches(data->file)))
 				throw std::runtime_error("The file changed. Refresh its changelist before selecting lines.");
 			current = nullptr;
@@ -408,6 +429,13 @@ namespace GitWorkspace
 			setText(0, data ? data->file.before.bytes.c_str() : "");
 			setText(1, data ? data->file.after.bytes.c_str() : "");
 			setText(2, "");
+			const std::wstring plain;
+			const auto& afterPath = change ? change->path : plain;
+			const auto& beforePath = change && mode != ChangeSide::Unstaged && !change->originalPath.empty() ?
+				change->originalPath : afterPath;
+			panes[0].code.language(beforePath);
+			panes[1].code.language(afterPath);
+			panes[2].code.language(afterPath);
 			send(2, SCI_MARGINTEXTCLEARALL);
 			current = data;
 			membership = limit;
@@ -455,12 +483,14 @@ namespace GitWorkspace
 			diffCheckMark(dc, includeAll.left, (includeAll.top + includeAll.bottom) / 2, allState());
 			const int saved = SaveDC(dc);
 			IntersectClipRect(dc, divider.left, divider.top, divider.right, divider.bottom);
-			if (!unified) for (const auto& block : view.blocks) {
-				const auto state = lineState(block);
+			if (!unified) for (auto it = firstConnector(view.blocks, panes[0].editor, panes[1].editor); it != view.blocks.end(); ++it) {
+				const auto& block = *it;
 				const auto y = [&](int side, size_t line) { return divider.top + editorLineY(panes[side].editor, line); };
 				const auto a = y(0, block.leftBegin), b = y(0, block.leftEnd);
 				const auto c = y(1, block.rightBegin), d = y(1, block.rightEnd);
-				if ((std::max)(b, d) < divider.top || (std::min)(a, c) >= divider.bottom) continue;
+				if ((std::min)(a, c) >= divider.bottom) break;
+				if ((std::max)(b, d) < divider.top) continue;
+				const auto state = lineState(block);
 				if (state == 1) {
 					partialChangeBand(dc, divider.left, divider.right, a, b, c, d);
 					continue;
@@ -543,13 +573,7 @@ namespace GitWorkspace
 			if (notice.nmhdr.code == SCN_UPDATEUI && notice.updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) {
 				if (!unified) InvalidateRect(dialog.window, &divider, FALSE);
 				panes[pane].vertical.repaint(); panes[pane].horizontal.repaint();
-				if (syncScroll && !unified && pane < 2 && !scrolling && (notice.updated & SC_UPDATE_V_SCROLL)) {
-					const auto first = send(pane, SCI_DOCLINEFROMVISIBLE, send(pane, SCI_GETFIRSTVISIBLELINE));
-					scrolling = true;
-					const auto other = correspondingLine(view.blocks, static_cast<size_t>(first), pane == 1);
-					send(1 - pane, SCI_SETFIRSTVISIBLELINE, send(1 - pane, SCI_VISIBLEFROMDOCLINE, other));
-					scrolling = false;
-				}
+				if (pane < 2 && (notice.updated & SC_UPDATE_V_SCROLL)) scroll[pane].notify();
 			}
 			if (notice.nmhdr.code == SCN_MARGINCLICK && notice.margin == 2) {
 				const auto row = static_cast<size_t>(send(pane, SCI_LINEFROMPOSITION, notice.position));
@@ -597,7 +621,7 @@ namespace GitWorkspace
 		dialog.accept = [&] { dialog.finish(true); };
 		dialog.init = [&] {
 			picker.create();
-			picker.display(&next, membership);
+			picker.display(&change, &next, membership);
 			dialog.button(apply, IDOK, action, dialog.accept);
 			dialog.button(cancel, IDCANCEL, L"Cancel", [&] { dialog.finish(false); });
 			apply.primary = cancel.framed = true;
@@ -609,7 +633,10 @@ namespace GitWorkspace
 			place(cancel.window(), rect.right - pixels(91), rect.bottom - pixels(30), pixels(83), pixels(24));
 		};
 		dialog.paint = [&](HDC dc) { picker.paint(dc); };
-		dialog.event = [&](UINT m, WPARAM w, LPARAM l) { return picker.event(m, w, l); };
+		dialog.event = [&](UINT m, WPARAM w, LPARAM l) {
+			if (m == WM_DESTROY) { picker.destroy(); return false; }
+			return picker.event(m, w, l);
+		};
 		if (!dialog.run(owner, change.path, 1090, 680)) return false;
 		selection = std::move(next);
 		return true;
@@ -773,7 +800,7 @@ namespace GitWorkspace
 			auto& item = options[current];
 			const auto* limit = item.membership ? &*item.membership : nullptr;
 			if ((item.selection && !item.selection->matches(displayed.file)) || (limit && !limit->matches(displayed.file))) {
-				picker.display(nullptr, nullptr, L"The file changed. Refresh before selecting lines.");
+				picker.display(nullptr, nullptr, nullptr, L"The file changed. Refresh before selecting lines.");
 				return;
 			}
 			if (item.selection) {
@@ -787,14 +814,14 @@ namespace GitWorkspace
 					displayed.added = limit->added;
 				}
 			}
-			picker.display(&displayed, limit);
+			picker.display(&item.change, &displayed, limit);
 		};
 		auto load = [&](int row) {
 			cancel(pending);
 			KillTimer(dialog.window, 1);
 			current = row < 0 ? -1 : visible[row];
 			update();
-			picker.display(nullptr, nullptr, row < 0 ? L"" : L"Loading changes...");
+			picker.display(nullptr, nullptr, nullptr, row < 0 ? L"" : L"Loading changes...");
 			displayed = LineSelection();
 			if (row < 0) return;
 			pending = start<FileContents>([root = source.root, head = source.head, file = options[current].change](const std::atomic_bool& stop) {
@@ -869,7 +896,7 @@ namespace GitWorkspace
 				cancel(pending);
 				KillTimer(dialog.window, 1);
 				displayed = std::move(draft);
-				picker.display(&displayed, limit);
+				picker.display(&option.change, &displayed, limit);
 				picker.changed();
 			} catch (const std::exception& error) { showDetails(dialog.window, L"Show Diff", {}, fromUtf8(error.what())); }
 		};
@@ -994,16 +1021,20 @@ namespace GitWorkspace
 			if (showDiff) picker.paint(dc);
 		};
 		dialog.event = [&](UINT msg, WPARAM w, LPARAM l) {
-			if (msg == WM_DESTROY) { cancel(pending); return false; }
+			if (msg == WM_DESTROY) {
+				cancel(pending);
+				picker.destroy();
+				return false;
+			}
 			if (msg == WM_TIMER && w == 1 && pending) {
 				auto task = pending;
 				std::unique_lock<std::mutex> lock(task->mutex, std::try_to_lock);
 				if (!lock.owns_lock() || !task->done) return true;
 				KillTimer(dialog.window, 1);
 				pending.reset();
-				if (!task->error.empty()) picker.display(nullptr, nullptr, task->error);
-				else if (!task->value.text) picker.display(nullptr, nullptr, L"Binary file");
-				else if (task->value.blocks.empty()) picker.display(nullptr, nullptr, L"No text changes");
+				if (!task->error.empty()) picker.display(nullptr, nullptr, nullptr, task->error);
+				else if (!task->value.text) picker.display(nullptr, nullptr, nullptr, L"Binary file");
+				else if (task->value.blocks.empty()) picker.display(nullptr, nullptr, nullptr, L"No text changes");
 				else {
 					displayed.file = std::move(task->value);
 					display();

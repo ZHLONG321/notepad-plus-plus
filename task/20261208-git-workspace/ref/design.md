@@ -37,6 +37,12 @@ Amend 读取所选仓库上一次提交的说明和作者。退出时分别判�
 
 选中文件执行 Commit Files 时，使用现有侧栏更新勾选和焦点，保留已有提交草稿。单独创建列表不会默认移动选中文件。显式移动时可以选择已有列表或填写新列表、说明和是否设为活动列表。[选择提交范围](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-impl/src/com/intellij/openapi/vcs/actions/commit/CheckinActionUtil.kt#L130-L166) 和 [列表管理](https://www.jetbrains.com/help/idea/managing-changelists.html) 说明了这些条件。
 
+### 文件右键菜单
+
+交互以 IntelliJ 的 [Changes 菜单](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-impl/resources/META-INF/VcsActions.xml#L188-L223)及 [Git 文件操作](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/resources/intellij.vcs.git.backend.xml#L160-L176)为准。独立 Diff 使用编辑器标签，和跟随列表选择的预览分开。普通文件历史针对单个文件，按路径和修订版复用符合条件的日志标签。日志文件的 History Up to Here 从所选修订版向前查看。
+
+[停止跟踪](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/actions/GitRemoveFromVcsAction.kt)按仓库处理，保留工作文件，汇总失败的仓库。删除调用 Windows 文件操作，用户确认后才执行。[忽略菜单](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-impl/src/com/intellij/openapi/vcs/changes/ignore/actions/IgnoreFileActionGroup.kt)列出选中文件共用的忽略文件，创建根目录忽略文件前确认。[本地排除](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/ignore/actions/GitExcludeActions.kt)按仓库定位文件，写入后打开对应文件。
+
 ## Shelf、补丁和 Stash
 
 Shelf 的原动作包括 Shelve、Shelve Silently、保留工作文件的 Save to Shelf、查看补丁、选择整个 Shelf 或部分文件、导入补丁、重命名、删除及恢复。Unshelve 带对话框时可选目标 changelist 和是否移出成功项。Unshelve Silently 使用当前活动列表和保留设置。保留成功项时可以再次恢复。选择移出时，未选中、跳过及失败的补丁留在原 Shelf。按 IntelliJ 的规则，在已恢复或已删除视图中查看和恢复相应条目。Git stash 有自己的创建、查看、Apply、Pop、保留暂存区和冲突流程，仍按 Git stash 处理。[Shelf 与 Stash 官方说明](https://www.jetbrains.com/help/idea/shelving-and-unshelving-changes.html) · [Shelf 恢复源码](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-impl/src/com/intellij/openapi/vcs/changes/shelf/ShelveChangesManager.kt#L816)。
@@ -69,6 +75,12 @@ Log 可按提交日期或拓扑顺序排列，也可沿第一父提交浏览和�
 
 [仓库开关](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-log/impl/src/com/intellij/vcs/log/ui/filter/StructureFilterPopupComponent.java#L312-L374) · [路径历史](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-log/impl/src/com/intellij/vcs/log/ui/filter/StructureFilterPopupComponent.java#L460-L470) · [菜单和方向键](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/platform-impl/src/com/intellij/ui/popup/PopupFactoryImpl.java#L375-L439) · [拉取选项](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/merge/dialog/GitOptionsPopupBuilder.kt#L41-L65)
 
+Update Project 读取项目中各仓库当前分支的上游，范围不受日志筛选和当前选中行影响。确认窗口列出每个仓库的更新目标，分离 HEAD、无提交或无上游的仓库会标明原因。多仓库更新仅提供合并和变基。更新前检查工作区并取得各上游的提交，再逐仓库应用。获取远端失败时，已经取得的远程跟踪引用可能变化，本地分支尚未移动。应用阶段若中止，已完成的仓库保留结果，提示中列出完成和停止的位置。分支菜单里的 Update、Checkout and Update 和推送被拒后的更新仍限定在选定仓库。
+
+Git Branches 输入搜索词时，结果按仓库分组。悬停只显示命令，收藏直接保存在结果所属的仓库。跳转先查当前可见的仓库，再查被筛选隐藏的仓库。目标存在但被过滤时，页内通知可以清除筛选重新定位，或在同一 Git 页里开一个无筛选的日志标签。日志标签各自记住筛选和定位的提交，共用项目、工作区和提交草稿。切回标签时重新读取对应的日志。找不到引用时收起输入框，在日志内提示，保留现有筛选和选择。
+
+[更新预检及抓取](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/update/GitUpdateProcess.java#L143-L164) · [无上游和分离 HEAD](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/update/GitUpdateProcess.java#L377-L435) · [重置限于单仓库](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/plugins/git4idea/backend/src/update/GitUpdateOptionsDialog.kt#L24-L30) · [交互对照及复测](intellij-interaction-audit.md)
+
 构建 `d61e630a` 的 5 组隔离窗口检查覆盖了作者候选和多选、日期预设及自选日历、组合条件单独清除、含空格的路径和多行路径、勾选目录、分支范围补全、多分支筛选、候选和短提交号跳转、无效输入取消及浮层打开时的原生 Ctrl+W。检查依据包括实际焦点、Git 查询参数和选中提交的详情。样例工作文件、HEAD 和暂存区保持不变。
 
 在 Log 搜索框输入文字时只更新提示。回车或离开搜索框时提交变化。Git 按所选顺序筛选一次，后续各页用 [`--no-walk=unsorted`](https://git-scm.com/docs/git-log) 按匹配顺序取提交详情。没有结果时省去父子关系和分支标记查询。[进程输出](../../../src/notepad-plus-plus/PowerEditor/src/MISC/Process/CapturedProcess.cpp)的标准输出和错误流分别连续读取，取消检查间隔不再影响每批数据的传输。
@@ -99,7 +111,13 @@ Pull 允许选择远端和选项。更新项目针对跟踪分支，提供合并
 
 Rebased `261.26222.SNAPSHOT` 的双栏窗口中，悬停在左侧回退箭头、行号和正文时，勾选框保持不变。移到同一片段第二行的左右图标栏时，仅当前侧出现单行框。该版本的 `LocalTrackerDiffUtil.hasIconHighlighters` 检查当前编辑器这一行已有的图标。[上游实现](https://github.com/JetBrains/intellij-community/blob/679d365c02e93867ed07eab503353a4ef41b642a/platform/vcs-impl/src/com/intellij/openapi/vcs/changes/actions/diff/lst/LocalTrackerDiffUtil.kt#L429-L449)只检查勾选框，图标冲突按本机 Rebased 的行为处理。
 
+历史、暂存、统一 Diff、逐行选择和三栏合并用 Notepad++ 的 ScintillaEditView。历史文本只用对应版本的文件名识别语言，不以这个路径注册可保存的文件。工作副本保留原文档的语言和编辑状态。颜色、光标、选区和常用显示设置取自宿主，Git 保留差异标记、边栏、折叠和滚动条。搜索、提交说明等输入框共用宿主的光标与选区设置，按键仍交给相应的 Git 操作。
+
 Diff 文本沿用 Scintilla 绘制。比较视图用 `WM_PRINTCLIENT` 将文字和选区画入宿主 `BufferedPaint`，在同一块缓冲区叠加行底色、词级高亮、勾选框和折叠线。普通文件标签共享文档时不带这些高亮。悬停只更新图标单元格，单独改变选区不会刷新两栏间的连接带。连接带的曲边用 GDI+ 抗锯齿，水平边按整像素填充。
+
+开启同步滚动时，滚轮、滚动条、键盘和拖选产生的滚动在绘制前更新对应栏。比较页用 WS_EX_COMPOSITED 一起呈现各栏与中间连线。差异还在计算时，先按显示行数一起移动。计算结束后，按最后滚动的一栏定位对应的文档行。收到绘制通知时检查首行是否已经处理过，避免另一栏反向拉动。两侧底色和中间连线按有序改动块查找可见范围，保留跨过画面的长连线。
+
+Git 工作区的命令菜单依赖打开时的仓库和选中行。右键选择新分支会触发日志查询，命令菜单显示时暂存查询结果，关闭后再更新列表。允许连续勾选的设置菜单保持即时刷新。
 
 构建 `60ce405c` 的隔离样例在双栏和统一视图中验证了整块切换、取消一行、恢复整块及箭头所在旧行的空白位置。取消一行后，三行替换显示六个增删行勾选框，只有点击的旧行未选。默认绘制与 DirectWrite 下，拖选再滚回原位的可见选区图像一致，样例仓库的 HEAD 与暂存内容未变。与 `aa80996d` 的同一浅色样例相比，正文悬停引起的勾选单元格重画从 10 次降至 0 次，拖选时连接带重画从 4 次降至 0 次。新增块曲线的同一区域从 2 种颜色变为 31 种。记录来自程序绘制调用和窗口截图，未采集显示器逐帧输出。
 
@@ -152,6 +170,22 @@ Git 页用 C++ 接入宿主主题、Scintilla 和 Git for Windows。Win32 提供
 从宿主接口、Git 读写命令和文本编辑控件看，以上流程可以用原生标签实现。难点集中在修改数据的流程与普通文件兼容。
 
 ## DESKTOP 仓库标签与多文件比较
+
+### Git 工作区的自动刷新
+
+仅在宿主处于前台、没有最小化且当前选中 Git 标签时工作。切换普通标签或失焦时撤销自动查询并释放监听，重新激活时先挂接目录通知再在后台核对仓库状态和引用。手动刷新和 Git 操作完成后的刷新不等待 3 秒检查间隔。
+
+每 3 秒检查各仓库的 Windows 目录变化信号。没有信号、保存通知或待处理的变更时不启动 Git。工作树只需知道有变化，不逐条收集文件名。Git 目录与共享引用另行监听，兼顾 worktree。普通工作树变化只查询对应仓库的文件状态。提交、分支、引用或合并状态发生变化时再重读工作区和历史。目录监听异常在状态栏显示，仍可手动刷新。
+
+菜单和弹窗打开、鼠标拖动时推迟应用结果。按仓库路径识别查询来源，后台读取时若勾选或分组发生变化，则丢弃旧结果并重新核对。Changes 按分组、仓库和文件树路径恢复选中项、折叠目录和滚动位置。文件状态及部分提交选区没有改变时保留原树。未写盘的编辑仍由 Notepad++ 文档管理，自动查询不主动保存。
+
+[目录通知和树状态恢复](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitAutoRefresh.h) · [工作区](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitWorkspacePage.cpp) · [Git 状态查询](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitRepository.cpp)
+
+### 标签菜单与项目映射
+
+Git、分支比较和 Diff 标签复用 Notepad++ 的标签右键菜单。Git 用当前视图正在操作的仓库根目录，Diff 用当前工作文件或所比较文件的父目录。在弹出菜单和执行命令时分别取目录，目录不存在时不启动外部程序。重命名、删除、另存为、重新加载、打印、只读切换和移到新实例等文件命令不能作用于这些页面。工作文件仍由原文档负责保存。
+
+分支选择器收到标题的第二次按下时就关闭，松开按键不再触发打开。点击窗口标题栏、其他视图或页面空白处也关闭。菜单本身和子菜单仍处理各自的输入。
 
 仓库页沿用 Notepad++ 的原生标签。打开目录时由 Git 解析实际工作树根目录。同一工作树从子目录打开时复用已有标签，多工作树各自维护历史和选择。 [仓库查询](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitRepository.cpp) · [宿主入口](../../../src/notepad-plus-plus/PowerEditor/src/NppDocumentPage.cpp)。
 

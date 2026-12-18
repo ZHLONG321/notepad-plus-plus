@@ -12,7 +12,15 @@
 
 namespace GitWorkspace
 {
-	struct Change { std::wstring path, originalPath; char index = '.', worktree = '.'; bool conflict = false; };
+	struct Change {
+		std::wstring path, originalPath;
+		char index = '.', worktree = '.';
+		bool conflict = false;
+		bool operator==(const Change& other) const {
+			return path == other.path && originalPath == other.originalPath && index == other.index &&
+				worktree == other.worktree && conflict == other.conflict;
+		}
+	};
 	struct ProjectRoots {
 		std::wstring folder, settings;
 		std::vector<std::wstring> detected, paths, unavailable;
@@ -53,6 +61,7 @@ namespace GitWorkspace
 		std::vector<std::wstring> remotes;
 		std::unordered_map<std::wstring, std::string> resolved;
 		Operation operation = Operation::None;
+		std::wstring commonDirectory;
 	};
 	enum class LogOrder { Date, Topological, FirstParent };
 	struct LogFilter
@@ -143,6 +152,8 @@ namespace GitWorkspace
 	std::wstring fromUtf8(const std::string& value);
 	std::wstring worktreeRoot(const std::wstring& folder, const std::atomic_bool& cancelled);
 	Snapshot readRepository(const std::wstring& folder, const std::atomic_bool& cancelled);
+	Snapshot readWorkingState(const std::wstring& root, const std::wstring& gitDirectory, const std::atomic_bool& cancel);
+	bool repositoryRefsChanged(const std::wstring& root, const std::vector<Ref>& previous, const std::atomic_bool& cancel);
 	std::vector<std::wstring> logAuthors(const std::wstring& root, const std::atomic_bool& stop);
 	std::vector<std::wstring> trackedPaths(const std::wstring& root, const std::atomic_bool& stop);
 	History readHistory(const std::wstring& root, const std::vector<std::wstring>& tips,

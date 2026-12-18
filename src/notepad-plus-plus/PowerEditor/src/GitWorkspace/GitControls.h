@@ -6,9 +6,11 @@
 #include "Parameters.h"
 #include "StartupNoActivate.h"
 #include "Scintilla.h"
+#include "ScintillaEditView.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <initializer_list>
 #include <stdexcept>
 #include <utility>
@@ -545,6 +547,7 @@ namespace GitWorkspace
 			const int row = hit(point);
 			if (message == WM_RBUTTONDOWN) {
 				if (valid(row) && !selected(row)) select(row);
+				else if (!valid(row) && onMenu && _multiple) { restoreSelection({}, -1, -1, _first); if (onSelection) onSelection(-1); }
 				return;
 			}
 			if (!second && _scroll.press(point, scrollRect(_surface.bounds()), size(), page(), _first)) return;
@@ -796,7 +799,11 @@ namespace GitWorkspace
 					KillTimer(window(), 1);
 					if (_hot && hover) hover(true);
 					return LRESULT{0};
+				case WM_LBUTTONDBLCLK:
 				case WM_LBUTTONDOWN:
+					// Let the owner dismiss its popup before the button takes focus.
+					if (dismissPopup && dismissPopup()) return LRESULT{0};
+					if (msg == WM_LBUTTONDBLCLK) return DefWindowProcW(window(), msg, wParam, lParam);
 					KillTimer(window(), 1);
 					if (hover) hover(false);
 					focus(window());
@@ -838,6 +845,7 @@ namespace GitWorkspace
 		void setContent(Caption value) { _content = std::move(value); repaint(); }
 		bool checked = false, checkbox = false, primary = false, framed = false, link = false, combo = false;
 		std::function<void()> action, clearAction;
+		std::function<bool()> dismissPopup;
 		std::function<void(bool)> hover;
 
 	private:
@@ -917,6 +925,13 @@ namespace GitWorkspace
 			std::function<void()> action;
 			GitCommand id = GitCommand::None;
 			bool divider = false, toggle = false;
+			std::vector<Item> children;
+
+			static Item group(const wchar_t* name, std::vector<Item> entries) {
+				Item item(Caption(name, Icon::Right), !entries.empty(), {});
+				item.children = std::move(entries);
+				return item;
+			}
 			Icon leading = Icon::None, trailing = Icon::None;
 
 			Item() = default;
@@ -964,7 +979,11 @@ namespace GitWorkspace
 				if ((_items[row].leading == Icon::Check) != (key == VK_RIGHT)) invoke(row);
 				return true;
 			};
-			_rows.onBlur = [this](HWND) { close(); };
+			_rows.onBlur = [this](HWND next) {
+				if (!_owner) return;
+				auto& top = root();
+				if (!top.contains(next)) top.close();
+			};
 			SetWindowSubclass(_rows.window(), menuProcedure, 0, reinterpret_cast<DWORD_PTR>(this));
 		}
 
@@ -980,7 +999,7 @@ namespace GitWorkspace
 		{
 			if (items.empty()) return;
 			close();
-			_owner = owner;
+			_owner = owner ? owner : GetParent(window());
 			_options = std::move(options);
 			_font = font;
 			_at = screenPoint;
@@ -993,6 +1012,9 @@ namespace GitWorkspace
 
 		// Relayout after changing a setting does not dismiss its own popup.
 		void closeCommands() { if (!_options) close(); }
+		bool contains(HWND input) const {
+			return input && (input == window() || (_child && _child->contains(input)));
+		}
 		bool showingOptions() const { return visible() && static_cast<bool>(_options); }
 		bool onToggle() const { return canToggle(_rows.cursor()); }
 
@@ -1003,14 +1025,46 @@ namespace GitWorkspace
 		{
 			_pressed = -1;
 			_options = {};
-			if (!visible()) return;
+			cancelHover();
+			if (!_owner) return;
 			const auto owner = std::exchange(_owner, nullptr);
-			const bool restoreFocus = GetFocus() == _rows.window();
+			const bool restoreFocus = contains(GetFocus());
+			hideSubmenu();
 			ShowWindow(_rows.window(), SW_HIDE);
-			if (restoreFocus) focus(owner);
+			if (restoreFocus && IsWindow(owner)) focus(owner);
 		}
 
 	private:
+		Menu& root() { return _parent ? _parent->root() : *this; }
+		void cancelHover() {
+			if (std::exchange(_hoverTarget, -1) >= 0) KillTimer(window(), hoverTimer);
+		}
+		void hideSubmenu() {
+			_openRow = -1;
+			if (_child) _child->close();
+		}
+		void submenu(int row, bool activate) {
+			cancelHover();
+			if (_openRow != row) hideSubmenu();
+			if (!_rows.valid(row) || !_items[row].enabled || _items[row].children.empty()) return;
+			if (!_child) {
+				_child = std::make_unique<Menu>();
+				_child->_parent = this;
+				_child->create(GetParent(window()), reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window(), GWLP_HINSTANCE)));
+			}
+			if (_openRow != row) {
+				_openRow = row;
+				_rows.select(row);
+				_child->keymap = keymap;
+				_child->_owner = window();
+				_child->_font = _font;
+				_child->_rows.font(_font);
+				_child->setItems(_items[row].children, false);
+				_child->_rows.select(0);
+			}
+			if (activate) focus(_child->window());
+		}
+
 		void setItems(std::vector<Item> items, bool keep)
 		{
 			_items = std::move(items);
@@ -1021,6 +1075,7 @@ namespace GitWorkspace
 			LONG textWidth = 0;
 			_shortcuts.clear();
 			_shortcutWidth = 0;
+			_hasGroups = std::any_of(_items.begin(), _items.end(), [](const Item& item) { return !item.children.empty(); });
 			_hasIcons = false;
 			for (const auto& item : _items) {
 				SIZE size{};
@@ -1040,6 +1095,12 @@ namespace GitWorkspace
 			const int width = (std::min)(static_cast<int>(client.right), static_cast<int>(textWidth) + pixels(32));
 			const int height = (std::min)(static_cast<int>(client.bottom), static_cast<int>(_items.size()) * Rows::rowHeight() + 2);
 			_rows.setCount(static_cast<int>(_items.size()), keep);
+			if (_parent) {
+				RECT edge{}; GetWindowRect(_parent->window(), &edge);
+				MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&edge), 2);
+				_at.x = edge.right + width <= client.right || edge.left < width ? edge.right : edge.left - width;
+				_at.y = edge.top + (_parent->_openRow - _parent->_rows.first()) * Rows::rowHeight();
+			}
 			SetWindowPos(_rows.window(), HWND_TOP,
 				bounded(_at.x, client.right - width),
 				bounded(_at.y, client.bottom - height),
@@ -1052,10 +1113,12 @@ namespace GitWorkspace
 
 		void invoke(int row)
 		{
-			if (!_rows.valid(row) || !_items[row].enabled || !_items[row].action) return;
+			if (!_rows.valid(row) || !_items[row].enabled) return;
+			if (!_items[row].children.empty()) { submenu(row, true); return; }
+			if (!_items[row].action) return;
 			auto action = _items[row].action;
 			if (!canToggle(row)) {
-				close();
+				root().close();
 				action();
 				return;
 			}
@@ -1079,6 +1142,34 @@ namespace GitWorkspace
 		static LRESULT CALLBACK menuProcedure(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data)
 		{
 			auto& menu = *reinterpret_cast<Menu*>(data);
+			if (msg == WM_MOUSEMOVE && menu._hasGroups && GetCapture() != hwnd) {
+				const int row = menu._rows.hit({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+				if (row != menu._hoverTarget) {
+					menu.cancelHover();
+					if (row >= 0 && row != menu._openRow && (menu._openRow >= 0 || !menu._items[row].children.empty())) {
+						menu._hoverTarget = row;
+						SetTimer(hwnd, hoverTimer, 180, nullptr);
+					}
+				}
+			}
+			if (msg == WM_TIMER && wParam == hoverTimer) {
+				const int row = menu._hoverTarget;
+				menu.cancelHover();
+				if (row >= 0 && menu.visible()) menu.submenu(row, false);
+				return 0;
+			}
+			if (msg == WM_MOUSELEAVE || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL || msg == WM_LBUTTONDOWN)
+				menu.cancelHover();
+			if (msg == WM_MOUSEWHEEL || (msg == WM_KEYDOWN && (wParam == VK_DOWN || wParam == VK_UP ||
+				wParam == VK_NEXT || wParam == VK_PRIOR || wParam == VK_HOME || wParam == VK_END)))
+				menu.hideSubmenu();
+			if (msg == WM_KEYDOWN && menu._parent && (wParam == VK_LEFT || wParam == VK_ESCAPE)) {
+				menu._parent->hideSubmenu(); return 0;
+			}
+			if (msg == WM_KEYDOWN && wParam == VK_RIGHT && menu._rows.valid(menu._rows.cursor()) &&
+				!menu._items[menu._rows.cursor()].children.empty()) {
+				menu.submenu(menu._rows.cursor(), true); return 0;
+			}
 			if (msg == WM_GETDLGCODE && wParam == VK_ESCAPE) return DLGC_WANTMESSAGE;
 			if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) { menu.close(); return 0; }
 			if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && menu.keymap) {
@@ -1121,7 +1212,11 @@ namespace GitWorkspace
 		std::vector<Item> _items;
 		std::vector<std::wstring> _shortcuts;
 		LONG _shortcutWidth = 0;
-		bool _hasIcons = false;
+		bool _hasIcons = false, _hasGroups = false;
+		static constexpr UINT_PTR hoverTimer = 41;
+		int _openRow = -1, _hoverTarget = -1;
+		Menu* _parent = nullptr;
+		std::unique_ptr<Menu> _child;
 	};
 
 	inline POINT editorMenuPoint(HWND editor, LPARAM position)
@@ -1213,9 +1308,7 @@ namespace GitWorkspace
 			SendMessageW(window, SCI_SETSCROLLWIDTH, 1, 0);
 			SendMessageW(window, SCI_SETSCROLLWIDTHTRACKING, TRUE, 0);
 		}
-		SendMessageW(window, SCI_SETCARETFORE, Appearance::text(), 0);
-		SendMessageW(window, SCI_SETSELFORE, TRUE, Appearance::selectionText());
-		SendMessageW(window, SCI_SETSELBACK, TRUE, Appearance::selection());
+		ScintillaEditView::applyTextAppearance(window);
 		SendMessageW(window, SCI_SETMARGINLEFT, 0, pixels(4));
 		SendMessageW(window, SCI_SETMARGINRIGHT, 0, pixels(4));
 	}

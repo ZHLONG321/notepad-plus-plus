@@ -58,21 +58,41 @@ void Notepad_plus::macroPlayback(Macro macro)
 
 void Notepad_plus::command(int id)
 {
-	if (_pEditView->getCurrentBuffer()->page())
+	if (auto* page = _pEditView->getCurrentBuffer()->page())
 	{
+		if (id == IDM_FILE_OPEN_FOLDER || id == IDM_FILE_OPEN_CMD)
+		{
+			const auto folder = page->containingDirectory(_pEditView->getHSelf());
+			if (folder.empty() || !::PathIsDirectoryW(folder.c_str())) return;
+			const HWND owner = _pPublicInterface->getHSelf();
+			if (id == IDM_FILE_OPEN_CMD)
+			{
+				Command cmd(NppParameters::getInstance().getNppGUI()._commandLineInterpreter.c_str());
+				cmd.run(owner, folder.c_str());
+			}
+			else
+			{
+				const auto result = ::ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+				const auto error = reinterpret_cast<INT_PTR>(result);
+				if (error <= 32)
+					::MessageBoxW(owner, GetLastErrorAsString(static_cast<int>(error)).c_str(), folder.c_str(), MB_ICONERROR);
+			}
+			return;
+		}
 		// These commands require a file or a Scintilla document. A hosted page
 		// must never forward them to the hidden compatibility document.
 		switch (id)
 		{
 		case IDM_FILE_SAVEAS: case IDM_FILE_SAVECOPYAS:
 		case IDM_FILE_RELOAD: case IDM_FILE_DELETE: case IDM_FILE_RENAME:
-		case IDM_FILE_PRINT: case IDM_FILE_PRINTNOW: case IDM_FILE_OPEN_FOLDER:
-		case IDM_FILE_OPEN_CMD: case IDM_FILE_OPEN_DEFAULT_VIEWER:
+		case IDM_FILE_PRINT: case IDM_FILE_PRINTNOW: case IDM_FILE_OPEN_DEFAULT_VIEWER:
+		case IDM_VIEW_GOTO_NEW_INSTANCE: case IDM_VIEW_LOAD_IN_NEW_INSTANCE:
 		case IDM_FILE_CONTAININGFOLDERASWORKSPACE: return;
 		case IDM_VIEW_MONITORING: return;
 		}
-		if ((id >= IDM_EDIT && id < IDM_SEARCH) || (id >= IDM_SEARCH && id < IDM_VIEW) ||
-			(id >= IDM_FORMAT && id < IDM_LANG) || (id >= IDM_LANG && id < IDM_ABOUT)) return;
+		// The global Style Configurator shares the document language command range.
+		if ((id >= IDM_EDIT && id < IDM_VIEW) ||
+			(id >= IDM_FORMAT && id < IDM_ABOUT && id != IDM_LANGSTYLE_CONFIG_DLG)) return;
 	}
 	switch (id)
 	{

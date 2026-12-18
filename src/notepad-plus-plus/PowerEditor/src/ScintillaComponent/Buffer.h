@@ -79,6 +79,7 @@ public:
 	Buffer * getBufferByID(BufferID id) {return static_cast<Buffer*>(id);}
 
 	void beNotifiedOfBufferChange(Buffer * theBuf, int mask);
+	void updatePageTitle(const DocumentPage& page);
 
 	void closeBuffer(BufferID, ScintillaEditView * identifer);		//called by Notepad++
 
@@ -173,6 +174,13 @@ public:
 	const TCHAR * getFileName() const { return _fileName; }
 
 	BufferID getID() const { return _id; }
+	static constexpr int gitMargin = 3;
+	void setGitAnnotations(std::vector<std::pair<std::string, std::string>> lines);
+	void syncGitMargin(ScintillaEditView& view) const;
+	const std::string* gitRevision(size_t line) const {
+		return line < _gitRevisions.size() ? &_gitRevisions[line] : nullptr;
+	}
+
 	DocumentPage* page() const { return _page.get(); }
 	std::weak_ptr<DocumentPage> pageHandle() const { return _page; }
 	void setPage(std::shared_ptr<DocumentPage> page);
@@ -182,6 +190,7 @@ public:
 	int referenceCount() const { return _references; }
 	void setPageInput() { _isPageInput = true; }
 	bool isPageInput() const { return _isPageInput; }
+	bool setPageInputLanguage(const generic_string& path);
 
 	void increaseRecentTag() {
 		_recentTag = ++_recentTagCtr;
@@ -403,6 +412,8 @@ private:
 	BufferID _id = nullptr;
 
 	//document properties
+	std::vector<std::string> _gitRevisions;
+	int _gitMarginWidth = 0;
 	std::shared_ptr<DocumentPage> _page;
 	Document _doc;	//invariable
 	LangType _lang;

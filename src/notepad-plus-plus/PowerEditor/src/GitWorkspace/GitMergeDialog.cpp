@@ -1,5 +1,6 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "GitMergeDialog.h"
+#include "GitCodeEditor.h"
 #include "GitHistoryDialog.h"
 #include "GitDiffPage.h"
 #include "GitTree.h"
@@ -232,6 +233,7 @@ namespace GitWorkspace
 		const std::wstring centerTitle = file.text ? L"Result" : L"Base";
 		MergeHistory history{blocks};
 		Modal dialog;
+		GitCodeEditor code[3];
 		HWND panes[3]{};
 		EditorScroll vertical[3]{EditorScroll{true}, EditorScroll{true}, EditorScroll{true}};
 		EditorScroll horizontal[3]{EditorScroll{false}, EditorScroll{false}, EditorScroll{false}};
@@ -534,6 +536,7 @@ namespace GitWorkspace
 			menu.open(below(compare.window()), compare.window(), std::move(items), dialog.font);
 		};
 		dialog.shortcut = [&](HWND target, UINT, WPARAM key, LPARAM param) {
+			if (!panes[1]) return false;
 			if (key == VK_CONTROL || key == VK_MENU || key == VK_SHIFT) return false;
 			bool handled = false;
 			const auto action = keymap.action(KeyStroke::current(key), {GitCommand::NextDifference, GitCommand::PreviousDifference,
@@ -565,6 +568,7 @@ namespace GitWorkspace
 		dialog.init = [&] {
 			const std::wstring titles[]{leftTitle, centerTitle, rightTitle};
 			const std::string* inputs[]{&left, &initial, &right};
+			const auto path = file.text ? file.path : std::wstring{};
 			std::string summaries[3];
 			if (!file.text) for (int side = 0; side < 3; ++side) {
 				const auto& bytes = file.bytes(side);
@@ -576,10 +580,13 @@ namespace GitWorkspace
 				inputs[side] = &summaries[side];
 			}
 			for (int i = 0; i < 3; ++i) {
-				panes[i] = createText(dialog.window, dialog.instance, 20 + i, titles[i].c_str());
-				textStyle(panes[i], dialog.font, true);
+				panes[i] = code[i].create(dialog.window, dialog.instance, 20 + i, titles[i].c_str());
+				const auto technology = send(i, SCI_GETTECHNOLOGY);
+				if (technology == SC_TECHNOLOGY_DIRECTWRITE || technology == SC_TECHNOLOGY_DIRECTWRITERETAIN)
+					send(i, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC);
 				dialog.bindInput(panes[i], false);
 				send(i, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(inputs[i]->c_str()));
+				code[i].language(path);
 				const auto eol = inputs[i]->find_first_of("\r\n");
 				if (eol != std::string::npos) send(i, SCI_SETEOLMODE, (*inputs[i])[eol] == '\n' ?
 					SC_EOL_LF : inputs[i]->compare(eol, 2, "\r\n") == 0 ? SC_EOL_CRLF : SC_EOL_CR);
@@ -659,6 +666,7 @@ namespace GitWorkspace
 		};
 		bool initialLayout = true;
 		dialog.layout = [&] {
+			if (!panes[1]) return;
 			RECT rect{}; GetClientRect(dialog.window, &rect);
 			const int gap = pixels(18), column = (rect.right - pixels(10) - gap * 2) / 3, height = rect.bottom - pixels(105);
 			for (int side = 0; side < 3; ++side) {
@@ -699,6 +707,7 @@ namespace GitWorkspace
 			place(cancel.window(), rect.right - pixels(file.text ? 141 : 7) - cancelWidth, rect.bottom - pixels(35), cancelWidth, pixels(26));
 		};
 		dialog.paint = [&](HDC dc) {
+			if (!panes[1]) return;
 			diffTitle(dc, captions[0], leftTitle, true);
 			diffTitle(dc, captions[1], file.text ? centerTitle + L"    " + file.path : centerTitle, !file.text);
 			diffTitle(dc, captions[2], rightTitle, true);
@@ -733,10 +742,17 @@ namespace GitWorkspace
 			}
 		};
 		dialog.event = [&](UINT msg, WPARAM wParam, LPARAM lParam) {
+			if (msg == WM_DESTROY) {
+				std::fill(std::begin(panes), std::end(panes), nullptr);
+				folds.reset();
+				for (auto& editor : code) editor.destroy();
+				return false;
+			}
 			if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) { close(); return true; }
 			if (msg == WM_NOTIFY) {
 				const auto& notice = *reinterpret_cast<SCNotification*>(lParam);
 				const auto sender = notice.nmhdr.hwndFrom;
+				if (!sender || std::find(std::begin(panes), std::end(panes), sender) == std::end(panes)) return false;
 				if (sender == panes[1] && notice.nmhdr.code == SCN_MODIFIED) {
 					history.modified(notice);
 					if (collapse.checked && (notice.modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) foldPending = true;
@@ -766,7 +782,7 @@ namespace GitWorkspace
 			}
 			if (msg == WM_CONTEXTMENU) {
 				const auto control = reinterpret_cast<HWND>(wParam);
-				if (std::find(std::begin(panes), std::end(panes), control) == std::end(panes)) return false;
+				if (!control || std::find(std::begin(panes), std::end(panes), control) == std::end(panes)) return false;
 				const auto point = editorMenuPoint(control, lParam);
 				auto items = editorMenuItems(control);
 				if (control == panes[1]) {

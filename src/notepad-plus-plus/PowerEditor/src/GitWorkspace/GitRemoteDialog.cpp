@@ -636,9 +636,12 @@ namespace GitWorkspace
 		dialog.run(owner, L"Git Remotes", 620, 345);
 	}
 
-	UpdateMethod updateDialog(HWND owner, const RemoteTarget& target, bool rejected, bool canForce)
+	UpdateMethod updateDialog(HWND owner, const RemoteTarget& target, bool rejected, bool canForce,
+		const std::vector<std::wstring>& project)
 	{
 		Modal dialog;
+		Rows destinations;
+		const int listHeight = project.empty() ? 0 : (std::min)(static_cast<int>(project.size()), 7) * Rows::rowHeight() + pixels(8);
 		Button merge, rebase, reset, submit, dismiss;
 		UpdateMethod choice = UpdateMethod::Cancel;
 		const auto name = target.remote + L"/" + target.branch;
@@ -659,7 +662,17 @@ namespace GitWorkspace
 				[&] { select(UpdateMethod::Merge); });
 			dialog.button(rebase, 12, rejected ? L"Rebase" : L"Rebase the current branch on top of incoming changes",
 				[&] { select(UpdateMethod::Rebase); });
-			if (!rejected || canForce) {
+			if (!project.empty()) {
+				destinations.create(dialog.window, dialog.instance, 14, L"Project branches");
+				destinations.font(dialog.font);
+				destinations.frame = true;
+				destinations.drawRow = [&](HDC dc, int row, RECT box, COLORREF fg, COLORREF) {
+					box.left += pixels(6);
+					Appearance::label(dc, box, project[row], fg);
+				};
+				destinations.setCount(static_cast<int>(project.size()));
+			}
+			if (project.empty() && (!rejected || canForce)) {
 				dialog.button(reset, 13, rejected ? L"Force Push" : L"Reset to Remote Branch...", [&] {
 					if (!rejected && !confirm(dialog.window, L"Reset to Remote Branch",
 						L"Reset " + target.current + L" to " + name + L"? Local commits will be removed from this branch.", L"Reset")) return;
@@ -688,9 +701,10 @@ namespace GitWorkspace
 				place(rebase.window(), r.right - pixels(194), y, pixels(87), pixels(27));
 				if (canForce) place(reset.window(), pixels(12), y, pixels(112), pixels(27));
 			} else {
-				place(merge.window(), pixels(13), pixels(45), r.right - pixels(26), pixels(29));
-				place(rebase.window(), pixels(13), pixels(77), r.right - pixels(26), pixels(29));
-				place(reset.window(), pixels(12), y, pixels(215), pixels(27));
+				if (!project.empty()) place(destinations.window(), pixels(14), pixels(39), r.right - pixels(28), listHeight - pixels(6));
+				place(merge.window(), pixels(13), pixels(45) + listHeight, r.right - pixels(26), pixels(29));
+				place(rebase.window(), pixels(13), pixels(77) + listHeight, r.right - pixels(26), pixels(29));
+				if (project.empty()) place(reset.window(), pixels(12), y, pixels(215), pixels(27));
 				place(submit.window(), r.right - pixels(194), y, pixels(87), pixels(27));
 			}
 		};
@@ -703,9 +717,9 @@ namespace GitWorkspace
 				SetBkMode(dc, TRANSPARENT);
 				DrawTextW(dc, text.c_str(), -1, &area, DT_WORDBREAK | DT_NOPREFIX);
 			} else Appearance::label(dc, {pixels(17), pixels(10), r.right - pixels(17), pixels(38)},
-				L"Update " + target.current + L" from " + name, Appearance::text());
+				project.empty() ? L"Update " + target.current + L" from " + name : L"Update tracked branches in this project", Appearance::text());
 		};
-		dialog.run(owner, title, 530, rejected ? 168 : 219);
+		dialog.run(owner, title, project.empty() ? 530 : 640, rejected ? 168 : 219 + MulDiv(listHeight, 96, pixels(96)));
 		return choice;
 	}
 }

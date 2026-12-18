@@ -87,6 +87,8 @@ namespace GitWorkspace
 	// Git executes all writes through its own worktree or index plumbing.
 	std::string gitCommand(const std::wstring& root, std::vector<std::wstring> arguments,
 		const std::atomic_bool& stop, const std::string& input = {});
+	std::wstring excludePath(const std::wstring& root, const std::atomic_bool& stop);
+	void ignoreFiles(const std::wstring& destination, const std::vector<std::wstring>& files);
 	std::wstring currentHead(const std::wstring& root, const std::atomic_bool& stop);
 	struct AmendDetails { std::wstring head, author, message; };
 	AmendDetails readAmendDetails(const Snapshot& snapshot, const std::atomic_bool& stop);

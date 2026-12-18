@@ -210,12 +210,14 @@ public:
 
 	virtual void destroy()
 	{
-		::DestroyWindow(_hSelf);
-		_hSelf = NULL;
-		_pScintillaFunc = NULL;
+		if (_hSelf) ::DestroyWindow(_hSelf);
+		_hSelf = nullptr;
+		_pScintillaFunc = nullptr;
+		_pScintillaPtr = nullptr;
 	};
 
 	virtual void init(HINSTANCE hInst, HWND hPere);
+	void init(HINSTANCE hInst, HWND hPere, bool useNativeMouseHandling, const TCHAR* name = TEXT("Notepad++"));
 	bool isImeComposing() const { return _imeComposing; }
 
 	LRESULT execute(UINT Msg, WPARAM wParam=0, LPARAM lParam=0) const {
@@ -498,7 +500,8 @@ public:
 		return (execute(SCI_GETCARETLINEVISIBLE) != 0);
 	};
 
-	void performGlobalStyles();
+	void performGlobalStyles(bool preserveGitStyles = false);
+	static void applyTextAppearance(HWND editor);
 
 	void expand(size_t& line, bool doExpand, bool force = false, int visLevels = 0, int level = -1);
 
@@ -600,7 +603,7 @@ public:
 			typeDoc == L_PHP || typeDoc == L_JS || typeDoc == L_JAVASCRIPT || typeDoc == L_MAKEFILE || typeDoc == L_ASN1);
 	};
 
-	void defineDocType(LangType typeDoc);	//setup stylers for active document
+	void defineDocType(LangType typeDoc, bool preserveGitStyles = false);	//setup stylers for active document
 
 	void addCustomWordChars();
 	void restoreDefaultWordChars();
@@ -646,6 +649,7 @@ protected:
 	static WNDPROC _scintillaDefaultProc;
 	CallWindowProcFunc _callWindowProc = nullptr;
 	bool _initialPaintPending = true;
+	bool _useNativeMouseHandling = true;
 	bool _imeComposing = false;
 	BufferID attachDefaultDoc();
 

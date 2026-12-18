@@ -4,12 +4,17 @@
 #include "GitBranches.h"
 #include "GitDialog.h"
 #include "GitTree.h"
+#include "GitRepositoriesDialog.h"
 #include <cwctype>
 
 namespace GitWorkspace
 {
-	// The popup borrows one workspace snapshot until it closes. Opening a
-	// repository operation dismisses it before invoking the shared command.
+	// Borrowed only while the popup is open. The owner closes it before replacing any snapshot.
+	struct BranchPopupSource {
+		const Snapshot* snapshot;
+		const BranchDisplay* display;
+		std::wstring label;
+	};
 	class BranchPopup
 	{
 		using Item = Menu::Item;
@@ -22,7 +27,8 @@ namespace GitWorkspace
 		Menu _menu;
 		Hint _hint;
 		Tree _tree;
-		const Snapshot* _source = nullptr;
+		std::vector<BranchPopupSource> _sources;
+		size_t _active = 0;
 		const BranchDisplay* _settings = nullptr;
 		const std::vector<std::wstring>* _recent = nullptr;
 		std::vector<Item> _commands;
@@ -32,13 +38,14 @@ namespace GitWorkspace
 		POINT _origin{}, _grab{};
 		int _hover = -1, _pressed = -1;
 		bool _resizing = false;
-		std::function<bool(BranchDisplay)> _save;
-		std::function<std::vector<Item>(const Ref&)> _referenceActions;
+		std::function<bool(size_t, BranchDisplay)> _save;
+		std::function<std::vector<Item>(size_t, const Ref&)> _referenceActions;
+		std::function<void(Ref)> _compare;
 
 		const Tree::Node& node(int row) const { return _tree.nodes[_tree.rows[row].node]; }
-		const Ref& reference(const Tree::Node& item) const { return _source->refs[item.index]; }
-		bool favorite(const Ref& ref) const { return _settings->favorites.count(ref.name) != 0; }
-		bool current(const Ref& ref) const { return ref.local() && ref.shortName() == _source->branch; }
+		const Ref& reference(const Tree::Node& item) const { return _sources[item.repository].snapshot->refs[item.index]; }
+		bool favorite(size_t index, const Ref& ref) const { return _sources[index].display->favorites.count(ref.name) != 0; }
+		bool current(size_t index, const Ref& ref) const { return ref.local() && ref.shortName() == _sources[index].snapshot->branch; }
 		bool valid(int row) const { return row >= 0 && row < _rows.size(); }
 
 		// Prefer exact names and prefixes, then a contiguous match, then
@@ -56,10 +63,11 @@ namespace GitWorkspace
 			return 0;
 		}
 
-		void rebuild(const std::wstring& keep = {})
+		void rebuild(const std::wstring& keep = {}, size_t keepRoot = SIZE_MAX)
 		{
 			KillTimer(_frame.window(), 1);
 			_hover = _pressed = -1;
+			_menu.closeCommands();
 			_tree = {};
 			int preferred = -1, best = -1;
 			const bool filter = !_pattern.empty();
@@ -71,45 +79,58 @@ namespace GitWorkspace
 				if (command.enabled && score > best) { preferred = id; best = score; }
 			}
 
-			std::vector<int> locals, remotes, tags, recent;
-			std::vector<int> score(_source->refs.size());
-			for (size_t i = 0; i < _source->refs.size(); ++i) {
-				const auto& ref = _source->refs[i];
-				if (ref.tag() && !_settings->tags) continue;
-				score[i] = match(ref.shortName());
-				if (filter && !score[i]) continue;
-				(ref.local() ? locals : ref.remote() ? remotes : tags).push_back(static_cast<int>(i));
-			}
-			if (_settings->recent) for (const auto& name : *_recent) {
-				auto it = std::find_if(locals.begin(), locals.end(), [&](int i) { return _source->refs[i].name == name; });
-				if (it != locals.end()) recent.push_back(*it);
-			}
-			std::map<std::pair<int, std::wstring>, int> folders;
-			auto group = [&](const wchar_t* label, std::vector<int>& refs, bool isRecent) {
-				if (refs.empty()) return;
-				if (!isRecent) {
-					const auto split = std::stable_partition(refs.begin(), refs.end(), [&](int i) { return current(_source->refs[i]); });
-					std::stable_partition(split, refs.end(), [&](int i) { return favorite(_source->refs[i]); });
+			const bool byRepository = filter && _sources.size() > 1;
+			auto addRepository = [&](size_t index) {
+				const auto& source = _sources[index];
+				const auto& refsInRoot = source.snapshot->refs;
+				std::vector<int> locals, remotes, tags, recent;
+				std::vector<int> score(refsInRoot.size());
+				for (size_t i = 0; i < refsInRoot.size(); ++i) {
+					const auto& ref = refsInRoot[i];
+					if (ref.tag() && !_settings->tags) continue;
+					if (_compare && current(index, ref)) continue;
+					score[i] = match(ref.shortName());
+					if (filter && !score[i]) continue;
+					(ref.local() ? locals : ref.remote() ? remotes : tags).push_back(static_cast<int>(i));
 				}
-				const int parent = _tree.add(0, label, Tree::Kind::Folder, -1, filter || isRecent);
-				for (int i : refs) {
-					const auto& ref = _source->refs[i];
-					const auto name = ref.shortName();
-					const int id = _settings->group ? addPath(_tree, folders, parent, name, Tree::Kind::Reference, i) :
-						_tree.add(parent, name, Tree::Kind::Reference, i);
-					const int priority = keep == ref.name ? 10 : filter ? score[i] : current(ref) ? 3 : isRecent ? 2 : 1;
-					if (priority > best) { preferred = id; best = priority; }
+				if (!byRepository && _settings->recent) for (const auto& name : *_recent) {
+					auto it = std::find_if(locals.begin(), locals.end(), [&](int i) { return refsInRoot[i].name == name; });
+					if (it != locals.end()) recent.push_back(*it);
 				}
+				if (locals.empty() && remotes.empty() && tags.empty()) return;
+				const int root = byRepository ? _tree.add(0, source.label, Tree::Kind::Repository) : 0;
+				if (root) _tree.nodes[root].repository = index;
+				std::map<std::pair<int, std::wstring>, int> folders;
+				auto group = [&](const wchar_t* label, std::vector<int>& refs, bool isRecent) {
+					if (refs.empty()) return;
+					if (!isRecent) {
+						const auto split = std::stable_partition(refs.begin(), refs.end(), [&](int i) { return current(index, refsInRoot[i]); });
+						std::stable_partition(split, refs.end(), [&](int i) { return favorite(index, refsInRoot[i]); });
+					}
+					const int parent = _tree.add(root, label, Tree::Kind::Folder, -1, filter || isRecent);
+					for (int i : refs) {
+						const auto& ref = refsInRoot[i];
+						const auto name = ref.shortName();
+						const int id = _settings->group ? addPath(_tree, folders, parent, name, Tree::Kind::Reference, i) :
+							_tree.add(parent, name, Tree::Kind::Reference, i);
+						_tree.nodes[id].repository = index;
+						const int priority = keepRoot == index && keep == ref.name ? 10 : filter ? score[i] : current(index, ref) ? 3 : isRecent ? 2 : 1;
+						if (priority > best) { preferred = id; best = priority; }
+					}
+				};
+				group(L"Recent", recent, true);
+				group(L"Local", locals, false);
+				group(L"Remote", remotes, false);
+				group(L"Tags", tags, false);
 			};
-			group(L"Recent", recent, true);
-			group(L"Local", locals, false);
-			group(L"Remote", remotes, false);
-			group(L"Tags", tags, false);
+			addRepository(_active);
+			if (byRepository) for (size_t i = 0; i < _sources.size(); ++i)
+				if (i != _active) addRepository(i);
 			if (preferred >= 0) for (int id = _tree.nodes[preferred].parent; id; id = _tree.nodes[id].parent)
 				_tree.nodes[id].expanded = true;
 			auto rows = _tree.rebuild(_rows);
 			if (preferred >= 0) _rows.select(rows[preferred]);
-			const auto cue = _settings->actions ? "Search for branches and actions" : "Search for branches";
+			const auto cue = !_compare && _settings->actions ? "Search for branches and actions" : "Search for branches";
 			SendMessageW(_search, SCI_EOLANNOTATIONSETTEXT, 0, reinterpret_cast<LPARAM>(filter ? nullptr : cue));
 			ShowWindow(_rows.window(), rows.size() > 1 ? SW_SHOWNA : SW_HIDE);
 			_frame.repaint();
@@ -125,12 +146,16 @@ namespace GitWorkspace
 				Appearance::fill(dc, {box.left, box.top, box.right, box.top + 1}, Appearance::border());
 
 			const int center = (box.bottom + box.top) / 2;
-			if (item.kind == Tree::Kind::Folder) {
+			if (item.kind == Tree::Kind::Folder || item.kind == Tree::Kind::Repository) {
 				if (depth) drawTree(_tree, {}, dc, row, box, fg, bg);
 				else {
 					const TreeLayout layout(depth, false, box.left);
 					chevron(dc, layout.arrow, center, item.expanded);
 					box.left = layout.content;
+					if (item.kind == Tree::Kind::Repository) {
+						repositoryMark(dc, box, item.repository);
+						box.left += pixels(19);
+					}
 					Appearance::label(dc, box, item.name, fg);
 				}
 				return;
@@ -151,9 +176,9 @@ namespace GitWorkspace
 				const auto& ref = reference(item);
 				const int icon = TreeLayout(depth, false, box.left).arrow;
 				RECT mark{icon - pixels(10), box.top, icon + pixels(10), box.bottom};
-				const bool star = favorite(ref);
+				const bool star = favorite(item.repository, ref);
 				const auto symbol = !star && chosen ? Icon::FavoriteOutline :
-					current(ref) ? (star ? Icon::CurrentFavorite : Icon::CurrentBranch) :
+					current(item.repository, ref) ? (star ? Icon::CurrentFavorite : Icon::CurrentBranch) :
 					star ? Icon::Favorite : ref.tag() ? Icon::Tag : Icon::Branch;
 				drawIcon(dc, mark, symbol);
 				box.left = icon + pixels(15);
@@ -219,22 +244,23 @@ namespace GitWorkspace
 			}
 		}
 
-		void change(BranchDisplay updated, const std::wstring& keep = {})
+		void change(BranchDisplay updated)
 		{
 			const bool resize = updated.width != _settings->width || updated.height != _settings->height;
-			if (!_save(std::move(updated)) || !visible()) return;
+			if (!_save(_active, std::move(updated)) || !visible()) return;
 			if (resize) defaultLayout();
-			rebuild(keep);
+			rebuild();
 			if (!_menu.showingOptions()) focus(_rows.size() ? _rows.window() : _search);
 		}
 
 		void toggle(int row)
 		{
 			if (!valid(row) || node(row).kind != Tree::Kind::Reference) return;
+			const auto index = node(row).repository;
 			const auto name = reference(node(row)).name;
-			auto next = *_settings;
+			auto next = *_sources[index].display;
 			if (!next.favorites.erase(name)) next.favorites.insert(name);
-			change(std::move(next), name);
+			if (_save(index, std::move(next)) && visible()) rebuild(name, index);
 		}
 
 		std::vector<Item> settingsMenu()
@@ -266,26 +292,26 @@ namespace GitWorkspace
 			command.action();
 		}
 
-		const Ref* tracked(const Ref& ref) const
+		const Ref* tracked(size_t index, const Ref& ref) const
 		{
 			if (!ref.local() || ref.upstream.empty()) return nullptr;
-			for (const auto& remote : _source->refs) if (remote.remote() && remote.name == ref.upstream) return &remote;
+			for (const auto& remote : _sources[index].snapshot->refs) if (remote.remote() && remote.name == ref.upstream) return &remote;
 			return nullptr;
 		}
 
-		void showActions(const Ref& ref, int row)
+		void showActions(size_t index, const Ref& ref, int row)
 		{
-			auto actions = _referenceActions(ref);
+			auto actions = _referenceActions(index, ref);
 			for (auto& command : actions) {
 				auto invoke = std::move(command.action);
 				command.action = [this, invoke] { close(true); invoke(); };
 			}
-			if (const auto upstream = tracked(ref)) {
+			if (const auto upstream = tracked(index, ref)) {
 				auto position = std::find_if(actions.begin(), actions.end(), [](const Item& action) {
 					return action.id == GitCommand::RenameBranch || action.id == GitCommand::DeleteRef;
 				});
 				actions.insert(position, {Caption(L"Tracked Branch '" + upstream->shortName() + L"'", Icon::Right), true,
-					[this, upstream, row] { showActions(*upstream, row); }, GitCommand::ShowTrackedBranch});
+					[this, index, upstream = *upstream, row] { showActions(index, upstream, row); }, GitCommand::ShowTrackedBranch});
 			}
 			if (actions.empty()) return;
 			RECT popup{};
@@ -301,9 +327,15 @@ namespace GitWorkspace
 			if (!valid(row)) return;
 			KillTimer(_frame.window(), 1);
 			const auto& item = node(row);
-			if (item.kind == Tree::Kind::Folder) _tree.toggle(_rows, row);
+			if (item.kind == Tree::Kind::Folder || item.kind == Tree::Kind::Repository) _tree.toggle(_rows, row);
 			else if (item.kind == Tree::Kind::Action) run(_commands[item.index]);
-			else showActions(reference(item), row);
+			else if (_compare) {
+				auto ref = reference(item);
+				auto compare = _compare;
+				close(true);
+				compare(std::move(ref));
+			}
+			else showActions(item.repository, reference(item), row);
 		}
 
 		void searchChanged(const SCNotification& event)
@@ -321,7 +353,7 @@ namespace GitWorkspace
 
 		bool contains(HWND widget) const
 		{
-			return widget && (widget == _frame.window() || IsChild(_frame.window(), widget) || widget == _menu.window());
+			return widget && (widget == _frame.window() || IsChild(_frame.window(), widget) || _menu.contains(widget));
 		}
 
 		bool grip(POINT point) const
@@ -400,7 +432,7 @@ namespace GitWorkspace
 					if (popup.valid(row)) {
 						popup._menu.close();
 						popup._rows.select(row);
-						if (popup.node(row).kind == Tree::Kind::Reference) SetTimer(popup._frame.window(), 1, 420, nullptr);
+						if (!popup._compare && popup.node(row).kind == Tree::Kind::Reference) SetTimer(popup._frame.window(), 1, 420, nullptr);
 					}
 					popup._rows.repaint();
 				} else if (msg == WM_MOUSELEAVE) {
@@ -440,7 +472,7 @@ namespace GitWorkspace
 			_rows.drawRow = [this](HDC dc, int row, RECT box, COLORREF fg, COLORREF bg) { drawRow(dc, row, box, fg, bg); };
 			_rows.onDisclosure = [this](int row, int key, bool keyboard) {
 				if (!keyboard) return false;
-				if (key == VK_RIGHT && node(row).kind == Tree::Kind::Reference) choose(row);
+				if (!_compare && key == VK_RIGHT && node(row).kind == Tree::Kind::Reference) choose(row);
 				else _tree.disclosure(_rows, row, key, true);
 				return true;
 			};
@@ -474,18 +506,24 @@ namespace GitWorkspace
 			if (restore) focus(_owner);
 		}
 
-		void open(HWND owner, HFONT font, const Keymap& keymap, const Snapshot& source, const BranchDisplay& settings,
+		void open(HWND owner, HFONT font, const Keymap& keymap, std::vector<BranchPopupSource> sources, size_t active,
 			const std::vector<std::wstring>& recent, std::vector<Item> commands, Item fetch,
-			std::function<std::vector<Item>(const Ref&)> referenceActions, std::function<bool(BranchDisplay)> save)
+			std::function<std::vector<Item>(size_t, const Ref&)> referenceActions, std::function<bool(size_t, BranchDisplay)> save,
+			std::function<void(Ref)> compare = {})
 		{
 			const auto parent = GetParent(owner);
 			if (!_frame.window()) create(parent);
-			_source = &source; _settings = &settings; _recent = &recent;
+			_sources = std::move(sources);
+			_active = active;
+			_settings = _sources[active].display;
+			_recent = &recent;
 			_owner = owner; _font = font;
 			_menu.keymap = &keymap;
 			_commands = std::move(commands);
 			_fetchAction = std::move(fetch);
 			_referenceActions = std::move(referenceActions);
+			_compare = std::move(compare);
+			ShowWindow(_fetch.window(), _compare ? SW_HIDE : SW_SHOWNA);
 			_save = std::move(save);
 			_frame.font(font); _rows.font(font); _fetch.font(font); _options.font(font);
 			textStyle(_search, font);
@@ -495,6 +533,7 @@ namespace GitWorkspace
 			_pattern.clear();
 			EnableWindow(_fetch.window(), _fetchAction.enabled);
 			_origin = below(owner);
+			if (_compare) GetCursorPos(&_origin);
 			ScreenToClient(parent, &_origin);
 			defaultLayout();
 			rebuild();
@@ -502,15 +541,9 @@ namespace GitWorkspace
 			focus(_rows.size() ? _rows.window() : _search);
 		}
 
-		void outsideClick(POINT point)
+		void outsideClick(HWND target)
 		{
-			if (!visible()) return;
-			ClientToScreen(GetParent(_owner), &point);
-			for (const auto window : {_frame.window(), _menu.window(), _owner}) {
-				RECT bounds{};
-				if (IsWindowVisible(window) && GetWindowRect(window, &bounds) && PtInRect(&bounds, point)) return;
-			}
-			close(false);
+			if (visible() && !contains(target)) close(false);
 		}
 
 		bool translate(MSG& message)
@@ -564,7 +597,7 @@ namespace GitWorkspace
 				const auto id = _menu.keymap->action(stroke, ids, (message.lParam & (1LL << 30)) != 0, consumed);
 				if (id == GitCommand::Find) { focus(_search); SendMessageW(_search, SCI_SELECTALL, 0, 0); }
 				else if (id == GitCommand::BranchOptions) _options.action();
-				else if (id == _fetchAction.id) run(_fetchAction);
+				else if (_fetchAction.enabled && id == _fetchAction.id) run(_fetchAction);
 				else if (id != GitCommand::None) {
 					for (const auto& command : _commands) if (command.enabled && id == command.id) { run(command); return true; }
 					for (const auto& option : options) if (option.enabled && id == option.id) { option.action(); return true; }

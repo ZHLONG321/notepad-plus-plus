@@ -40,6 +40,12 @@ using namespace std;
 #define WM_DPICHANGED 0x02E0
 
 
+static void updateDocumentPageStyles()
+{
+	for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i)
+		if (auto page = MainFileManager.getBufferByIndex(i)->page()) page->themeChanged();
+}
+
 struct SortTaskListPred final
 {
 	DocTabView *_views[2];
@@ -304,8 +310,7 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		case NPPM_INTERNAL_REFRESHDARKMODE:
 		{
 			refreshDarkMode(static_cast<bool>(wParam));
-			for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i)
-				if (auto page = MainFileManager.getBufferByIndex(i)->page()) page->themeChanged();
+			updateDocumentPageStyles();
 			return TRUE;
 		}
 
@@ -1967,6 +1972,8 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 			if (_pDocMap)
 				_pDocMap->setSyntaxHiliting();
+
+			updateDocumentPageStyles();
 
 			// Notify plugins of update to styles xml
 			SCNotification scnN;

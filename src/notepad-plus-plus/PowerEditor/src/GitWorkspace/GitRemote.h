@@ -42,6 +42,7 @@ namespace GitWorkspace
 	std::vector<std::pair<std::wstring, std::wstring>> readRemotes(const std::wstring& root, const std::atomic_bool& stop);
 	void configureRemotes(HWND owner, const std::wstring& root);
 	enum class UpdateMethod { Cancel, Merge, Rebase, Reset, Force, PullOptions };
-	UpdateMethod updateDialog(HWND owner, const RemoteTarget& target, bool rejected, bool canForce);
+	UpdateMethod updateDialog(HWND owner, const RemoteTarget& target, bool rejected, bool canForce,
+		const std::vector<std::wstring>& project = {});
 }
 

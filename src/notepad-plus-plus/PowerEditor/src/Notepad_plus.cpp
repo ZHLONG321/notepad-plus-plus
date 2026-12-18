@@ -2239,7 +2239,8 @@ void Notepad_plus::checkDocState()
 
 	bool isCurrentDirty = curBuf->isDirty();
 	bool isSeveralDirty = isCurrentDirty;
-	bool isFileExisting = PathFileExists(curBuf->getFullPathName()) != FALSE;
+	const bool hosted = curBuf->page() != nullptr;
+	const bool isFileExisting = !hosted && PathFileExists(curBuf->getFullPathName()) != FALSE;
 	if (!isCurrentDirty)
 	{
 		for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i)
@@ -2255,25 +2256,27 @@ void Notepad_plus::checkDocState()
 	bool isCurrentUntitled = curBuf->isUntitled();
 	enableCommand(IDM_FILE_SAVE, isCurrentDirty, MENU | TOOLBAR);
 	enableCommand(IDM_FILE_SAVEALL, isSeveralDirty, MENU | TOOLBAR);
-	enableCommand(IDM_VIEW_GOTO_NEW_INSTANCE, !(isCurrentDirty || isCurrentUntitled), MENU);
-	enableCommand(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !(isCurrentDirty || isCurrentUntitled), MENU);
+	enableCommand(IDM_VIEW_GOTO_NEW_INSTANCE, !hosted && !(isCurrentDirty || isCurrentUntitled), MENU);
+	enableCommand(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !hosted && !(isCurrentDirty || isCurrentUntitled), MENU);
 
 	bool isSysReadOnly = curBuf->getFileReadOnly();
-	enableCommand(IDM_EDIT_CLEARREADONLY, isSysReadOnly, MENU);
+	enableCommand(IDM_EDIT_CLEARREADONLY, !hosted && isSysReadOnly, MENU);
 
-	bool doEnable = !(curBuf->isMonitoringOn() || isSysReadOnly);
+	bool doEnable = !hosted && !(curBuf->isMonitoringOn() || isSysReadOnly);
 	enableCommand(IDM_EDIT_SETREADONLY, doEnable, MENU);
 
 	bool isUserReadOnly = curBuf->getUserReadOnly();
 	::CheckMenuItem(_mainMenuHandle, IDM_EDIT_SETREADONLY, MF_BYCOMMAND | (isUserReadOnly ? MF_CHECKED : MF_UNCHECKED));
 
 	enableCommand(IDM_FILE_DELETE, isFileExisting, MENU);
-	//enableCommand(IDM_FILE_RENAME, isFileExisting, MENU);
-	enableCommand(IDM_FILE_OPEN_CMD, isFileExisting, MENU);
-	enableCommand(IDM_FILE_OPEN_FOLDER, isFileExisting, MENU);
+	for (const auto commandId : {IDM_FILE_RENAME, IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
+		enableCommand(commandId, !hosted, MENU);
+	enableCommand(IDM_FILE_PRINT, !hosted, MENU | TOOLBAR);
+	enableCommand(IDM_FILE_OPEN_CMD, hosted || isFileExisting, MENU);
+	enableCommand(IDM_FILE_OPEN_FOLDER, hosted || isFileExisting, MENU);
 	enableCommand(IDM_FILE_RELOAD, isFileExisting, MENU);
 
-	enableCommand(IDM_FILE_OPEN_DEFAULT_VIEWER, isAssoCommandExisting(curBuf->getFullPathName()), MENU);
+	enableCommand(IDM_FILE_OPEN_DEFAULT_VIEWER, !hosted && isAssoCommandExisting(curBuf->getFullPathName()), MENU);
 
 	enableCommand(IDM_VIEW_IN_FIREFOX, isFileExisting, MENU);
 	enableCommand(IDM_VIEW_IN_CHROME, isFileExisting, MENU);
@@ -2287,7 +2290,7 @@ void Notepad_plus::checkDocState()
 	if (_pAnsiCharPanel)
 		_pAnsiCharPanel->switchEncoding();
 
-	enableCommand(IDM_VIEW_MONITORING, !curBuf->isUntitled(), MENU | TOOLBAR);
+	enableCommand(IDM_VIEW_MONITORING, !hosted && !curBuf->isUntitled(), MENU | TOOLBAR);
 	checkMenuItem(IDM_VIEW_MONITORING, curBuf->isMonitoringOn());
 	_toolBar.setCheck(IDM_VIEW_MONITORING, curBuf->isMonitoringOn());
 }

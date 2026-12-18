@@ -81,6 +81,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			static bool prevWasEdit = false;
 			if (notification->modificationType & (SC_MOD_DELETETEXT | SC_MOD_INSERTTEXT))
 			{
+				auto* annotated = notifyView->getCurrentBuffer();
+				if (annotated && annotated->gitRevision(0)) annotated->setGitAnnotations({});
 				_pEditView->updateBeginEndSelectPosition(notification->modificationType & SC_MOD_INSERTTEXT, notification->position, notification->length);
 				prevWasEdit = true;
 				_linkTriggered = true;
@@ -577,25 +579,31 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			_tabPopupMenu.enableItem(IDM_FILE_SAVE, isEnable);
 
 			Buffer * buf = _pEditView->getCurrentBuffer();
-			bool isUserReadOnly = buf->getUserReadOnly();
+			const auto page = buf->page();
+			const auto directory = page ? page->containingDirectory(_pEditView->getHSelf()) : std::wstring{};
+			bool isUserReadOnly = !page && buf->getUserReadOnly();
 			_tabPopupMenu.checkItem(IDM_EDIT_SETREADONLY, isUserReadOnly);
 
 			bool isSysReadOnly = buf->getFileReadOnly();
-			_tabPopupMenu.enableItem(IDM_EDIT_SETREADONLY, !isSysReadOnly && !buf->isMonitoringOn());
-			_tabPopupMenu.enableItem(IDM_EDIT_CLEARREADONLY, isSysReadOnly);
+			_tabPopupMenu.enableItem(IDM_EDIT_SETREADONLY, !page && !isSysReadOnly && !buf->isMonitoringOn());
+			_tabPopupMenu.enableItem(IDM_EDIT_CLEARREADONLY, !page && isSysReadOnly);
 
-			bool isFileExisting = PathFileExists(buf->getFullPathName()) != FALSE;
+			const bool isFileExisting = !page && PathFileExists(buf->getFullPathName()) != FALSE;
+			const bool hasDirectory = page ? !directory.empty() && ::PathIsDirectoryW(directory.c_str()) : isFileExisting;
+			// The menu is reused. Restore normal tab actions on the next invocation.
+			for (const auto commandId : {IDM_FILE_RENAME, IDM_FILE_SAVEAS, IDM_FILE_RELOAD, IDM_FILE_PRINT,
+				IDM_FILE_CONTAININGFOLDERASWORKSPACE, IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
+				_tabPopupMenu.enableItem(commandId, !page);
 			_tabPopupMenu.enableItem(IDM_FILE_DELETE, isFileExisting);
-			//_tabPopupMenu.enableItem(IDM_FILE_RENAME, isFileExisting);
-			_tabPopupMenu.enableItem(IDM_FILE_OPEN_FOLDER, isFileExisting);
-			_tabPopupMenu.enableItem(IDM_FILE_OPEN_CMD, isFileExisting);
+			_tabPopupMenu.enableItem(IDM_FILE_OPEN_FOLDER, hasDirectory);
+			_tabPopupMenu.enableItem(IDM_FILE_OPEN_CMD, hasDirectory);
 
-			_tabPopupMenu.enableItem(IDM_FILE_OPEN_DEFAULT_VIEWER, isAssoCommandExisting(buf->getFullPathName()));
+			_tabPopupMenu.enableItem(IDM_FILE_OPEN_DEFAULT_VIEWER, !page && isAssoCommandExisting(buf->getFullPathName()));
 
 			bool isDirty = buf->isDirty();
 			bool isUntitled = buf->isUntitled();
-			_tabPopupMenu.enableItem(IDM_VIEW_GOTO_NEW_INSTANCE, !(isDirty||isUntitled));
-			_tabPopupMenu.enableItem(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !(isDirty||isUntitled));
+			_tabPopupMenu.enableItem(IDM_VIEW_GOTO_NEW_INSTANCE, !page && !(isDirty||isUntitled));
+			_tabPopupMenu.enableItem(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !page && !(isDirty||isUntitled));
 
 			_tabPopupMenu.display(p);
 			return TRUE;
@@ -631,6 +639,24 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case SCN_MARGINRIGHTCLICK:
 		{
+			if (notifyView && notification->margin == Buffer::gitMargin) {
+				auto* buffer = notifyView->getCurrentBuffer();
+				const auto line = notifyView->execute(SCI_LINEFROMPOSITION, notification->position);
+				const auto* entry = buffer ? buffer->gitRevision(line) : nullptr;
+				if (entry) {
+					const auto hash = *entry;
+					POINT point{};
+					GetCursorPos(&point);
+					auto popup = CreatePopupMenu();
+					AppendMenuW(popup, hash.empty() ? MF_GRAYED : MF_STRING, 1, L"Copy Revision Number");
+					AppendMenuW(popup, MF_STRING, 2, L"Close Annotations");
+					const auto choice = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, _pPublicInterface->getHSelf(), nullptr);
+					DestroyMenu(popup);
+					if (choice == 1) notifyView->execute(SCI_COPYTEXT, hash.size(), reinterpret_cast<LPARAM>(hash.c_str()));
+					if (choice == 2 && buffer == notifyView->getCurrentBuffer()) buffer->setGitAnnotations({});
+					return TRUE;
+				}
+			}
 			if (notification->nmhdr.hwndFrom == _mainEditView.getHSelf())
 				switchEditViewTo(MAIN_VIEW);
 			else if (notification->nmhdr.hwndFrom == _subEditView.getHSelf())

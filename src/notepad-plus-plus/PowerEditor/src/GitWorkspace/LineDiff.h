@@ -33,18 +33,18 @@ namespace GitWorkspace
 
 	inline size_t correspondingLine(const std::vector<DiffBlock>& changes, size_t line, bool fromRight)
 	{
-		size_t source = 0, target = 0;
-		for (const auto& change : changes) {
-			const auto begin = fromRight ? change.rightBegin : change.leftBegin;
-			const auto end = fromRight ? change.rightEnd : change.leftEnd;
-			const auto otherBegin = fromRight ? change.leftBegin : change.rightBegin;
-			const auto otherEnd = fromRight ? change.leftEnd : change.rightEnd;
-			if (line < begin) break;
-			if (line < end) return otherBegin + (std::min)(line - begin, otherEnd - otherBegin);
-			source = end;
-			target = otherEnd;
-		}
-		return target + line - source;
+		// Both sets of ranges are ordered. Only the last change starting
+		// at or before this line can affect its position in the other pane.
+		const auto next = std::upper_bound(changes.begin(), changes.end(), line,
+			[fromRight](size_t n, const DiffBlock& b) { return n < (fromRight ? b.rightBegin : b.leftBegin); });
+		if (next == changes.begin()) return line;
+		const auto& change = *(next - 1);
+		const auto begin = fromRight ? change.rightBegin : change.leftBegin;
+		const auto end = fromRight ? change.rightEnd : change.leftEnd;
+		const auto otherBegin = fromRight ? change.leftBegin : change.rightBegin;
+		const auto otherEnd = fromRight ? change.leftEnd : change.rightEnd;
+		if (line < end) return otherBegin + (std::min)(line - begin, otherEnd - otherBegin);
+		return otherEnd + (line - end);
 	}
 
 	// Myers' bidirectional shortest-edit-path search. Work is split on the
