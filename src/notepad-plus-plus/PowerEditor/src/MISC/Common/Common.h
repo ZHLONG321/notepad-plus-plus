@@ -106,6 +106,7 @@ public:
     }
 
 protected:
+	friend class FileManager;
 	WcharMbcsConvertor() = default;
 	~WcharMbcsConvertor() = default;
 
@@ -128,10 +129,12 @@ protected:
 		{
 			if (_allocLen < size)
 			{
+				const size_t allocLen = max(size, initSize);
+				T* str = new T[allocLen];
 				if (_allocLen)
 					delete[] _str;
-				_allocLen = max(size, initSize);
-				_str = new T[_allocLen];
+				_str = str;
+				_allocLen = allocLen;
 			}
 		}
 

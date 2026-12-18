@@ -3,10 +3,8 @@
 
 #include "GitDrawing.h"
 #include "GitKeymap.h"
-#include "Parameters.h"
-#include "StartupNoActivate.h"
+#include "PluginHost.h"
 #include "Scintilla.h"
-#include "ScintillaEditView.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <functional>
@@ -18,7 +16,7 @@
 
 namespace GitWorkspace
 {
-	inline int pixels(int value) { return NppParameters::getInstance()._dpiManager.scaleX(value); }
+	inline int pixels(int value) { return pageHost->scaleX(value); }
 	inline int bounded(int value, int maximum) { return (std::max)(0, (std::min)(value, maximum)); }
 
 	inline void place(HWND window, int left, int top, int width, int height)
@@ -1294,7 +1292,7 @@ namespace GitWorkspace
 		GetObjectW(font ? font : GetStockObject(DEFAULT_GUI_FONT), sizeof(metrics), &metrics);
 		char family[LF_FACESIZE * 4]{};
 		WideCharToMultiByte(CP_UTF8, 0, metrics.lfFaceName, -1, family, sizeof(family), nullptr, nullptr);
-		const int dpi = NppParameters::getInstance()._dpiManager.getDPIY();
+		const int dpi = pageHost->dpiY();
 		SendMessageW(window, SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>(family));
 		SendMessageW(window, SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, MulDiv(abs(metrics.lfHeight), 7200, dpi));
 		SendMessageW(window, SCI_STYLESETBACK, STYLE_DEFAULT, Appearance::background());
@@ -1308,7 +1306,7 @@ namespace GitWorkspace
 			SendMessageW(window, SCI_SETSCROLLWIDTH, 1, 0);
 			SendMessageW(window, SCI_SETSCROLLWIDTHTRACKING, TRUE, 0);
 		}
-		ScintillaEditView::applyTextAppearance(window);
+		pageHost->editors->applyTextAppearance(window);
 		SendMessageW(window, SCI_SETMARGINLEFT, 0, pixels(4));
 		SendMessageW(window, SCI_SETMARGINRIGHT, 0, pixels(4));
 	}

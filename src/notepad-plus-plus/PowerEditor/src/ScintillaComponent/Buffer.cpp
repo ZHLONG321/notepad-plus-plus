@@ -16,6 +16,8 @@
 
 #include <deque>
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <time.h>
 #include <sys/stat.h>
 #include "Buffer.h"
@@ -33,6 +35,8 @@ static const int CR = 0x0D;
 static const int LF = 0x0A;
 
 long Buffer::_recentTagCtr = 0;
+
+static LangType detectLanguageFromTextBegining(const unsigned char* data, size_t dataLen);
 
 namespace // anonymous
 {
@@ -85,6 +89,11 @@ Buffer::Buffer(FileManager * pManager, BufferID id, Document doc, DocFileStatus 
 	_needLexer = false; // new buffers do not need lexing, Scintilla takes care of that
 }
 
+
+Buffer::~Buffer()
+{
+	if (_pageMarginCallback) _pageMarginCallback(_pageMarginContext, PageMarginReleased, nullptr, 0);
+}
 
 void Buffer::doNotify(int mask)
 {
@@ -516,8 +525,35 @@ void Buffer::setDeferredReload() // triggers a reload on the next Document acces
 
 //filemanager
 
+struct FileManager::SessionRead
+{
+	~SessionRead()
+	{
+		_cancelled.store(true, std::memory_order_relaxed);
+		if (_worker.valid())
+			_worker.wait();
+		if (_loader)
+			_loader->Release();
+	}
+
+	generic_string _fullpath;
+	generic_string _backupFileName;
+	bool _hasBackup = false;
+	FILETIME _fileNameTimestamp = {};
+	LoadedFileFormat _format;
+	ILoader* _loader = nullptr;
+	std::atomic<bool> _cancelled{false};
+	std::future<void> _worker;
+	unsigned __int64 _fileSize = 0;
+	bool _success = false;
+	bool _tooBig = false;
+};
+
+FileManager::FileManager() = default;
+
 FileManager::~FileManager()
 {
+	discardSessionRead();
 	// Page editors release their own managed documents. Dispose the pages
 	// before walking the remaining buffers during process shutdown.
 	std::vector<std::shared_ptr<DocumentPage>> pages;
@@ -644,6 +680,31 @@ void FileManager::closeBuffer(BufferID id, ScintillaEditView * identifier)
 }
 
 
+static void getLoadedFilePath(const TCHAR* filename, const TCHAR* backupFileName, TCHAR (&fullpath)[MAX_PATH])
+{
+	::GetFullPathName(filename, MAX_PATH, fullpath, NULL);
+	if (_tcschr(fullpath, '~'))
+		::GetLongPathName(fullpath, fullpath, MAX_PATH);
+
+	const bool isSnapshotMode = backupFileName && PathFileExists(backupFileName);
+	if (isSnapshotMode && !PathFileExists(fullpath))
+		wcscpy_s(fullpath, MAX_PATH, filename); // Keep untitled snapshot names.
+}
+
+static unsigned __int64 fileAllocationSize(unsigned __int64 fileSize)
+{
+	// Keep the normal Scintilla editing headroom, capped at 1 MiB during loading.
+	return fileSize + min(1 << 20, fileSize / 6);
+}
+
+static void showFileTooBigToOpen()
+{
+	NativeLangSpeaker* nativeSpeaker = NppParameters::getInstance().getNativeLangSpeaker();
+	nativeSpeaker->messageBox("FileTooBigToOpen", NULL,
+		TEXT("File is too big to be opened by Notepad++"), TEXT("File size problem"),
+		MB_OK | MB_APPLMODAL);
+}
+
 // backupFileName is sentinel of backup mode: if it's not NULL, then we use it (load it). Otherwise we use filename
 BufferID FileManager::loadFile(const TCHAR * filename, Document doc, int encoding, const TCHAR *backupFileName, FILETIME fileNameTimestamp)
 {
@@ -657,69 +718,161 @@ BufferID FileManager::loadFile(const TCHAR * filename, Document doc, int encodin
 		doc = (Document)_pscratchTilla->execute(SCI_CREATEDOCUMENT);
 	}
 
-	TCHAR fullpath[MAX_PATH];
-	::GetFullPathName(filename, MAX_PATH, fullpath, NULL);
-	if (_tcschr(fullpath, '~'))
-	{
-		::GetLongPathName(fullpath, fullpath, MAX_PATH);
-	}
-
-	bool isSnapshotMode = backupFileName != NULL && PathFileExists(backupFileName);
-	if (isSnapshotMode && !PathFileExists(fullpath)) // if backup mode and fullpath doesn't exist, we guess is UNTITLED
-	{
-		wcscpy_s(fullpath, MAX_PATH, filename); // we restore fullpath with filename, in our case is "new  #"
-	}
-
-	Utf8_16_Read UnicodeConvertor;	//declare here so we can get information after loading is done
-
-	char data[blockSize + 8]; // +8 for incomplete multibyte char
+	TCHAR fullpath[MAX_PATH] = {};
+	getLoadedFilePath(filename, backupFileName, fullpath);
 
 	LoadedFileFormat loadedFileFormat;
 	loadedFileFormat._encoding = encoding;
-	loadedFileFormat._eolFormat = EolType::unknown;
-	loadedFileFormat._language = L_TEXT;
-
-	bool res = loadFileData(doc, backupFileName ? backupFileName : fullpath, data, &UnicodeConvertor, loadedFileFormat, detached);
-	if (res)
+	if (loadFileData(doc, backupFileName ? backupFileName : fullpath, loadedFileFormat, detached))
 	{
-		Buffer* newBuf = new Buffer(this, _nextBufferID, doc, DOC_REGULAR, fullpath);
-		BufferID id = static_cast<BufferID>(newBuf);
-		newBuf->_id = id;
-
-		if (backupFileName != NULL)
-		{
-			newBuf->_backupFileName = backupFileName;
-			if (!PathFileExists(fullpath))
-				newBuf->_currentStatus = DOC_UNNAMED;
-		}
-
-		const FILETIME zeroTime = {};
-		if (CompareFileTime(&fileNameTimestamp, &zeroTime) != 0)
-			newBuf->_timeStamp = fileNameTimestamp;
-
-		_buffers.push_back(newBuf);
-		++_nbBufs;
-		Buffer* buf = _buffers.at(_nbBufs - 1);
-
-		// restore the encoding (ANSI based) while opening the existing file
-		buf->setEncoding(-1);
-
-		// if no file extension, and the language has been detected,  we use the detected value
-		if ((buf->getLangType() == L_TEXT) && (loadedFileFormat._language != L_TEXT))
-			buf->setLangType(loadedFileFormat._language);
-
-		setLoadedBufferEncodingAndEol(buf, UnicodeConvertor, loadedFileFormat._encoding, loadedFileFormat._eolFormat);
-
-		//determine buffer properties
-		++_nextBufferID;
+		const auto id = registerLoadedFile(doc, fullpath, backupFileName, fileNameTimestamp);
+		applyNewBufferFormat(id, loadedFileFormat);
 		return id;
 	}
-	else //failed loading, release document
+
+	if (ownDoc && doc)
+		_pscratchTilla->execute(SCI_RELEASEDOCUMENT, 0, doc);
+	return BUFFER_INVALID;
+}
+
+
+bool FileManager::beginSessionRead(const wchar_t* filename, int encoding, const wchar_t* backupFileName, FILETIME fileNameTimestamp)
+{
+	if (_sessionRead)
+		return false;
+
+	try
 	{
-		if (ownDoc && doc)
-			_pscratchTilla->execute(SCI_RELEASEDOCUMENT, 0, doc);	//Failure, so release document
+		auto read = std::make_unique<SessionRead>();
+		TCHAR fullpath[MAX_PATH] = {};
+		getLoadedFilePath(filename, backupFileName, fullpath);
+		read->_fullpath = fullpath;
+		if (backupFileName)
+		{
+			read->_backupFileName = backupFileName;
+			read->_hasBackup = true;
+		}
+		read->_fileNameTimestamp = fileNameTimestamp;
+		read->_format._encoding = encoding;
+
+		// The worker finds the file size and fills this unattached document.
+		read->_loader = reinterpret_cast<ILoader*>(_pscratchTilla->execute(SCI_CREATELOADER, 0));
+		if (!read->_loader)
+			return false;
+		startupTrace("file.detachedLoader.created");
+
+		const bool detectEncoding = NppParameters::getInstance().getNppGUI()._detectEncoding;
+		read->_worker = std::async(std::launch::async, [state = read.get(), detectEncoding]() {
+			StartupTraceScope trace(L"file.read.decode");
+			if (state->_cancelled.load(std::memory_order_relaxed))
+				return;
+
+			const auto& path = state->_hasBackup ? state->_backupFileName : state->_fullpath;
+			startupTrace("begin", L"file.open");
+			std::unique_ptr<FILE, decltype(&fclose)> fp(generic_fopen(path.c_str(), TEXT("rb")), fclose);
+			startupTrace("end", L"file.open");
+			if (!fp || _fseeki64(fp.get(), 0, SEEK_END) != 0)
+				return;
+
+			const auto fileSize = _ftelli64(fp.get());
+			if (fileSize < 0)
+				return;
+			state->_fileSize = static_cast<unsigned __int64>(fileSize);
+			state->_tooBig = fileAllocationSize(state->_fileSize) > INT_MAX;
+			if (state->_tooBig || _fseeki64(fp.get(), 0, SEEK_SET) != 0)
+				return;
+
+			WcharMbcsConvertor mbcsConvertor;
+			state->_success = readFileBlocks(fp.get(), state->_format, mbcsConvertor, detectEncoding,
+				nullptr, state->_loader, &state->_cancelled);
+		});
+		_sessionRead = std::move(read);
+		return true;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+
+bool FileManager::sessionReadReady() const
+{
+	return _sessionRead && _sessionRead->_worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+
+BufferID FileManager::takeSessionRead()
+{
+	if (!_sessionRead)
+		return BUFFER_INVALID;
+
+	auto read = std::move(_sessionRead);
+	try
+	{
+		read->_worker.get();
+	}
+	catch (...)
+	{
+		showFileTooBigToOpen();
 		return BUFFER_INVALID;
 	}
+
+	if (read->_tooBig)
+		showFileTooBigToOpen();
+	if (!read->_success)
+		return BUFFER_INVALID;
+
+	applyDefaultFileFormat(read->_format, read->_fileSize);
+	const Document doc = reinterpret_cast<Document>(read->_loader->ConvertToDocument());
+	finishLoadedDocument(doc, read->_format._encoding, true, false);
+	const auto id = registerLoadedFile(doc, read->_fullpath.c_str(),
+		read->_hasBackup ? read->_backupFileName.c_str() : nullptr, read->_fileNameTimestamp);
+	read->_loader = nullptr; // Transfer the reference before buffer change notifications.
+	applyNewBufferFormat(id, read->_format);
+	return id;
+}
+
+
+void FileManager::discardSessionRead()
+{
+	_sessionRead.reset();
+}
+
+
+BufferID FileManager::registerLoadedFile(Document doc, const TCHAR* fullpath, const TCHAR* backupFileName,
+	FILETIME fileNameTimestamp)
+{
+	auto newBuf = std::make_unique<Buffer>(this, _nextBufferID, doc, DOC_REGULAR, fullpath);
+	BufferID id = newBuf.get();
+	newBuf->_id = id;
+
+	if (backupFileName)
+	{
+		newBuf->_backupFileName = backupFileName;
+		if (!PathFileExists(fullpath))
+			newBuf->_currentStatus = DOC_UNNAMED;
+	}
+
+	const FILETIME zeroTime = {};
+	if (CompareFileTime(&fileNameTimestamp, &zeroTime) != 0)
+		newBuf->_timeStamp = fileNameTimestamp;
+
+	_buffers.push_back(id);
+	newBuf.release();
+	++_nbBufs;
+	return id;
+}
+
+
+void FileManager::applyNewBufferFormat(Buffer* buffer, const LoadedFileFormat& fileFormat)
+{
+	// Restore the ANSI code page and any language detected from the file contents.
+	buffer->setEncoding(-1);
+	if (buffer->getLangType() == L_TEXT && fileFormat._language != L_TEXT)
+		buffer->setLangType(fileFormat._language);
+	setLoadedBufferEncodingAndEol(buffer, fileFormat);
+	++_nextBufferID;
 }
 
 
@@ -728,37 +881,35 @@ bool FileManager::reloadBuffer(BufferID id)
 	Buffer* buf = getBufferByID(id);
 	if (buf->page()) return false;
 	Document doc = buf->getDocument();
-	Utf8_16_Read UnicodeConvertor;
 	buf->_canNotify = false;	//disable notify during file load, we dont want dirty to be triggered
-	char data[blockSize + 8]; // +8 for incomplete multibyte char
 
 	LoadedFileFormat loadedFileFormat;
 	loadedFileFormat._encoding = buf->getEncoding();
-	loadedFileFormat._eolFormat = EolType::unknown;
 	loadedFileFormat._language = buf->getLangType();
 
 	buf->setLoadedDirty(false);	// Since the buffer will be reloaded from the disk, and it will be clean (not dirty), we can set _isLoadedDirty false safetly.
 								// Set _isLoadedDirty false before calling "_pscratchTilla->execute(SCI_CLEARALL);" in loadFileData() to avoid setDirty in SCN_SAVEPOINTREACHED / SCN_SAVEPOINTLEFT
 
-	bool res = loadFileData(doc, buf->getFullPathName(), data, &UnicodeConvertor, loadedFileFormat);
+	bool res = loadFileData(doc, buf->getFullPathName(), loadedFileFormat);
 	buf->_canNotify = true;
 
 	if (res)
 	{
-		setLoadedBufferEncodingAndEol(buf, UnicodeConvertor, loadedFileFormat._encoding, loadedFileFormat._eolFormat);
+		setLoadedBufferEncodingAndEol(buf, loadedFileFormat);
 	}
 	return res;
 }
 
 
-void FileManager::setLoadedBufferEncodingAndEol(Buffer* buf, const Utf8_16_Read& UnicodeConvertor, int encoding, EolType bkformat)
+void FileManager::setLoadedBufferEncodingAndEol(Buffer* buf, const LoadedFileFormat& fileFormat)
 {
+	const int encoding = fileFormat._encoding;
 	if (encoding == -1)
 	{
 		NppParameters& nppParamInst = NppParameters::getInstance();
 		const NewDocDefaultSettings & ndds = (nppParamInst.getNppGUI()).getNewDocDefaultSettings();
 
-		UniMode um = UnicodeConvertor.getEncoding();
+		UniMode um = fileFormat._unicodeMode;
 		if (um == uni7Bit)
 			um = (ndds._openAnsiAsUtf8) ? uniCookie : uni8Bit;
 
@@ -772,8 +923,8 @@ void FileManager::setLoadedBufferEncodingAndEol(Buffer* buf, const Utf8_16_Read&
 	}
 
 	// Since the buffer will be reloaded from the disk, EOL might have been changed
-	if (bkformat != EolType::unknown)
-		buf->setEolFormat(bkformat);
+	if (fileFormat._eolFormat != EolType::unknown)
+		buf->setEolFormat(fileFormat._eolFormat);
 }
 
 
@@ -1159,7 +1310,7 @@ size_t FileManager::nextUntitledNewNumber() const
 	for (size_t i = 0; i < _buffers.size(); i++)
 	{
 		Buffer *buf = _buffers.at(i);
-		if (buf->isUntitled() && !buf->isPageInput())
+		if (buf->isUntitled() && !buf->isPageInput() && !buf->page())
 		{
 			// if untitled document is invisible, then don't put its number into array (so its number is available to be used)
 			if (!buf->_referees.empty() && (buf->_referees[0])->isVisible())
@@ -1237,7 +1388,7 @@ BufferID FileManager::bufferFromDocument(Document doc, bool dontIncrease, bool d
 	return id;
 }
 
-int FileManager::detectCodepage(char* buf, size_t len)
+static int detectCodepage(char* buf, size_t len)
 {
 	uchardet_t ud = uchardet_new();
 	uchardet_handle_data(ud, buf, len);
@@ -1248,7 +1399,7 @@ int FileManager::detectCodepage(char* buf, size_t len)
 	return codepage;
 }
 
-LangType FileManager::detectLanguageFromTextBegining(const unsigned char *data, size_t dataLen)
+static LangType detectLanguageFromTextBegining(const unsigned char *data, size_t dataLen)
 {
 	struct FirstLineLanguages
 	{
@@ -1276,7 +1427,7 @@ LangType FileManager::detectLanguageFromTextBegining(const unsigned char *data, 
 
 	// Create the buffer to need to test
 	const size_t longestLength = 40; // shebangs can be large
-	std::string buf2Test = std::string((const char *)data + i, longestLength);
+	std::string buf2Test(reinterpret_cast<const char*>(data) + i, min(longestLength, dataLen - i));
 
 	// Is there a \r or \n in the buffer? If so, truncate it
 	auto cr = buf2Test.find("\r");
@@ -1350,11 +1501,123 @@ static void appendLoadedText(ScintillaEditView* view, ILoader* loader, const cha
 		view->execute(SCI_APPENDTEXT, length, reinterpret_cast<LPARAM>(text));
 }
 
-bool FileManager::loadFileData(Document& doc, const TCHAR * filename, char* data, Utf8_16_Read * unicodeConvertor, LoadedFileFormat& fileFormat, bool detached)
+bool FileManager::readFileBlocks(FILE* fp, LoadedFileFormat& fileFormat, WcharMbcsConvertor& mbcsConvertor,
+	bool detectEncoding, ScintillaEditView* view, ILoader* loader, const std::atomic<bool>* cancelled)
+{
+	char data[blockSize + 8];
+	Utf8_16_Read unicodeConvertor;
+	bool firstBlock = true;
+	int incompleteMultibyteChar = 0;
+	size_t decodedSize = 0;
+
+	for (;;)
+	{
+		if (cancelled && cancelled->load(std::memory_order_relaxed))
+			return false;
+
+		startupTrace("begin", L"file.readBlock");
+		const size_t lenFile = fread(data + incompleteMultibyteChar, 1, blockSize - incompleteMultibyteChar, fp) + incompleteMultibyteChar;
+		startupTrace("end", L"file.readBlock");
+		if (ferror(fp))
+			return false;
+		if (!lenFile)
+			break;
+
+		if (firstBlock)
+		{
+			startupTrace("begin", L"file.detectEncoding");
+			// A BOM takes precedence over the specified or detected code page.
+			if (Utf8_16_Read::determineEncoding(reinterpret_cast<unsigned char*>(data), lenFile) != uni8Bit)
+				fileFormat._encoding = -1;
+			else if (fileFormat._encoding == -1 && detectEncoding)
+				fileFormat._encoding = detectCodepage(data, lenFile);
+			startupTrace("end", L"file.detectEncoding");
+
+			if (fileFormat._language == L_TEXT)
+				fileFormat._language = detectLanguageFromTextBegining(reinterpret_cast<unsigned char*>(data), lenFile);
+			firstBlock = false;
+		}
+
+		startupTrace("begin", L"file.convertAppend");
+		const char* text = data;
+		size_t length = lenFile;
+		if (fileFormat._encoding == -1)
+		{
+			length = unicodeConvertor.convert(data, lenFile);
+			text = unicodeConvertor.getNewBuf();
+		}
+		else if (fileFormat._encoding != SC_CP_UTF8)
+		{
+			int newDataLen = 0;
+			text = mbcsConvertor.encode(fileFormat._encoding, SC_CP_UTF8, data, static_cast<int32_t>(lenFile),
+				&newDataLen, &incompleteMultibyteChar);
+			length = static_cast<size_t>(newDataLen);
+		}
+
+		if (loader && length > static_cast<size_t>(INT_MAX) - decodedSize)
+			throw std::bad_alloc();
+		decodedSize += length;
+		appendLoadedText(view, loader, text, length);
+		if (fileFormat._eolFormat == EolType::unknown)
+		{
+			fileFormat._eolFormat = fileFormat._encoding == -1 ?
+				getEOLFormatForm(text, length, EolType::unknown) : getEOLFormatForm(data, lenFile, EolType::unknown);
+		}
+
+		startupTrace("end", L"file.convertAppend");
+		if (view && view->execute(SCI_GETSTATUS) != SC_STATUS_OK)
+			throw std::bad_alloc();
+
+		if (incompleteMultibyteChar)
+		{
+			// Keep any split character at the beginning of the next block.
+			memcpy(data, data + lenFile - incompleteMultibyteChar, incompleteMultibyteChar);
+		}
+	}
+	fileFormat._unicodeMode = unicodeConvertor.getEncoding();
+	return true;
+}
+
+
+void FileManager::applyDefaultFileFormat(LoadedFileFormat& fileFormat, unsigned __int64 fileSize)
+{
+	if (fileFormat._eolFormat != EolType::unknown)
+		return;
+
+	const auto& defaults = NppParameters::getInstance().getNppGUI().getNewDocDefaultSettings();
+	fileFormat._eolFormat = defaults._format;
+	if (fileSize == 0 && defaults._unicodeMode == uniCookie && defaults._openAnsiAsUtf8)
+		fileFormat._encoding = SC_CP_UTF8;
+}
+
+
+void FileManager::finishLoadedDocument(Document doc, int encoding, bool detached, bool readOnly)
+{
+	startupTrace("begin", L"file.finishDocument");
+	if (detached)
+	{
+		// ILoader disables undo while filling the document.
+		_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, doc);
+		_pscratchTilla->execute(SCI_SETUNDOCOLLECTION, true);
+		if (encoding != -1)
+			_pscratchTilla->execute(SCI_SETCODEPAGE, SC_CP_UTF8);
+	}
+	_pscratchTilla->execute(SCI_EMPTYUNDOBUFFER);
+	_pscratchTilla->execute(SCI_SETSAVEPOINT);
+
+	if (readOnly)
+		_pscratchTilla->execute(SCI_SETREADONLY, true);
+
+	_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, _scratchDocDefault);
+	startupTrace("end", L"file.finishDocument");
+}
+
+
+bool FileManager::loadFileData(Document& doc, const TCHAR* filename, LoadedFileFormat& fileFormat, bool detached)
 {
 	startupTrace("begin", L"file.read.decode");
 	startupTrace("begin", L"file.open");
-	FILE *fp = generic_fopen(filename, TEXT("rb"));
+	FILE* fp = generic_fopen(filename, TEXT("rb"));
 	startupTrace("end", L"file.open");
 	if (!fp)
 	{
@@ -1362,66 +1625,50 @@ bool FileManager::loadFileData(Document& doc, const TCHAR * filename, char* data
 		return false;
 	}
 
-	//Get file size
-	_fseeki64 (fp , 0 , SEEK_END);
-	unsigned __int64 fileSize =_ftelli64(fp);
+	_fseeki64(fp, 0, SEEK_END);
+	const unsigned __int64 fileSize = _ftelli64(fp);
 	rewind(fp);
-	// size/6 is the normal room Scintilla keeps for editing, but here we limit it to 1MiB when loading (maybe we want to load big files without editing them too much)
-	unsigned __int64 bufferSizeRequested = fileSize + min(1<<20,fileSize/6);
-	// As a 32bit application, we cannot allocate 2 buffer of more than INT_MAX size (it takes the whole address space)
+	const unsigned __int64 bufferSizeRequested = fileAllocationSize(fileSize);
 	if (bufferSizeRequested > INT_MAX)
 	{
-		NativeLangSpeaker *pNativeSpeaker = (NppParameters::getInstance()).getNativeLangSpeaker();
-		pNativeSpeaker->messageBox("FileTooBigToOpen",
-										NULL,
-										TEXT("File is too big to be opened by Notepad++"),
-										TEXT("File size problem"),
-										MB_OK|MB_APPLMODAL);
-
+		showFileTooBigToOpen();
 		fclose(fp);
 		startupTrace("end", L"file.read.decode");
 		return false;
 	}
 
-	//Setup scratchtilla for new filedata
 	startupTrace("begin", L"file.prepareDocument");
-	bool ro = false;
+	bool readOnly = false;
 	if (!detached)
 	{
-	_pscratchTilla->execute(SCI_SETSTATUS, SC_STATUS_OK); // reset error status
-	_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, doc);
-	ro = _pscratchTilla->execute(SCI_GETREADONLY) != 0;
-	if (ro)
-	{
-		_pscratchTilla->execute(SCI_SETREADONLY, false);
-	}
-	_pscratchTilla->execute(SCI_CLEARALL);
+		_pscratchTilla->execute(SCI_SETSTATUS, SC_STATUS_OK);
+		_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, doc);
+		readOnly = _pscratchTilla->execute(SCI_GETREADONLY) != 0;
+		if (readOnly)
+			_pscratchTilla->execute(SCI_SETREADONLY, false);
+		_pscratchTilla->execute(SCI_CLEARALL);
 
+		if (fileFormat._language < L_EXTERNAL)
+		{
+			_pscratchTilla->execute(SCI_SETLEXER, ScintillaEditView::langNames[fileFormat._language].lexerID);
+		}
+		else
+		{
+			int id = fileFormat._language - L_EXTERNAL;
+			TCHAR* name = NppParameters::getInstance().getELCFromIndex(id)._name;
+			const char* lexerName = WcharMbcsConvertor::getInstance().wchar2char(name, CP_ACP);
+			_pscratchTilla->execute(SCI_SETLEXERLANGUAGE, 0, reinterpret_cast<LPARAM>(lexerName));
+		}
 
-	if (fileFormat._language < L_EXTERNAL)
-	{
-		_pscratchTilla->execute(SCI_SETLEXER, ScintillaEditView::langNames[fileFormat._language].lexerID);
-	}
-	else
-	{
-		int id = fileFormat._language - L_EXTERNAL;
-		TCHAR * name = NppParameters::getInstance().getELCFromIndex(id)._name;
-		WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
-		const char *pName = wmc.wchar2char(name, CP_ACP);
-		_pscratchTilla->execute(SCI_SETLEXERLANGUAGE, 0, reinterpret_cast<LPARAM>(pName));
-	}
-
-	if (fileFormat._encoding != -1)
-		_pscratchTilla->execute(SCI_SETCODEPAGE, SC_CP_UTF8);
+		if (fileFormat._encoding != -1)
+			_pscratchTilla->execute(SCI_SETCODEPAGE, SC_CP_UTF8);
 	}
 	startupTrace("end", L"file.prepareDocument");
 
-	bool success = true;
+	bool success = false;
 	ILoader* loader = nullptr;
-	EolType format = EolType::unknown;
 	__try
 	{
-		// First allocate enough memory for the whole file (this will reduce memory copy during loading)
 		if (detached)
 		{
 			loader = reinterpret_cast<ILoader*>(_pscratchTilla->execute(SCI_CREATELOADER, WPARAM(bufferSizeRequested)));
@@ -1433,152 +1680,31 @@ bool FileManager::loadFileData(Document& doc, const TCHAR * filename, char* data
 		{
 			_pscratchTilla->execute(SCI_ALLOCATE, WPARAM(bufferSizeRequested));
 			if (_pscratchTilla->execute(SCI_GETSTATUS) != SC_STATUS_OK)
-				throw;
+				throw std::bad_alloc();
 		}
 
-		size_t lenFile = 0;
-		size_t lenConvert = 0;	//just in case conversion results in 0, but file not empty
-		bool isFirstTime = true;
-		int incompleteMultibyteChar = 0;
-
-		do
-		{
-			startupTrace("begin", L"file.readBlock");
-			lenFile = fread(data+incompleteMultibyteChar, 1, blockSize-incompleteMultibyteChar, fp) + incompleteMultibyteChar;
-			startupTrace("end", L"file.readBlock");
-			if (ferror(fp) != 0)
-			{
-				success = false;
-				break;
-			}
-			if (lenFile == 0) break;
-
-            if (isFirstTime)
-            {
-				startupTrace("begin", L"file.detectEncoding");
-				// check if file contain any BOM
-                if (Utf8_16_Read::determineEncoding((unsigned char *)data, lenFile) != uni8Bit)
-                {
-                    // if file contains any BOM, then encoding will be erased,
-                    // and the document will be interpreted as UTF
-					fileFormat._encoding = -1;
-				}
-				else if (fileFormat._encoding == -1)
-				{
-					if (NppParameters::getInstance().getNppGUI()._detectEncoding)
-						fileFormat._encoding = detectCodepage(data, lenFile);
-                }
-
-				startupTrace("end", L"file.detectEncoding");
-				if (fileFormat._language == L_TEXT)
-				{
-					// check the language du fichier
-					fileFormat._language = detectLanguageFromTextBegining((unsigned char *)data, lenFile);
-				}
-
-                isFirstTime = false;
-            }
-
-			startupTrace("begin", L"file.convertAppend");
-			if (fileFormat._encoding != -1)
-			{
-				if (fileFormat._encoding == SC_CP_UTF8)
-				{
-					// Pass through UTF-8 (this does not check validity of characters, thus inserting a multi-byte character in two halfs is working)
-					appendLoadedText(_pscratchTilla, loader, data, lenFile);
-				}
-				else
-				{
-					WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
-					int newDataLen = 0;
-					const char *newData = wmc.encode(fileFormat._encoding, SC_CP_UTF8, data, static_cast<int32_t>(lenFile), &newDataLen, &incompleteMultibyteChar);
-					appendLoadedText(_pscratchTilla, loader, newData, newDataLen);
-				}
-
-				if (format == EolType::unknown)
-					format = getEOLFormatForm(data, lenFile, EolType::unknown);
-			}
-			else
-			{
-				lenConvert = unicodeConvertor->convert(data, lenFile);
-				appendLoadedText(_pscratchTilla, loader, unicodeConvertor->getNewBuf(), lenConvert);
-				if (format == EolType::unknown)
-					format = getEOLFormatForm(unicodeConvertor->getNewBuf(), unicodeConvertor->getNewSize(), EolType::unknown);
-			}
-
-			startupTrace("end", L"file.convertAppend");
-			if (!detached && _pscratchTilla->execute(SCI_GETSTATUS) != SC_STATUS_OK)
-				throw;
-
-			if (incompleteMultibyteChar != 0)
-			{
-				// copy bytes to next buffer
-				memcpy(data, data + blockSize - incompleteMultibyteChar, incompleteMultibyteChar);
-			}
-
-		}
-		while (lenFile > 0);
+		success = readFileBlocks(fp, fileFormat, WcharMbcsConvertor::getInstance(),
+			NppParameters::getInstance().getNppGUI()._detectEncoding, detached ? nullptr : _pscratchTilla, loader);
 	}
-	__except(EXCEPTION_EXECUTE_HANDLER) //TODO: should filter correctly for other exceptions; the old filter(GetExceptionCode(), GetExceptionInformation()) was only catching access violations
+	__except(EXCEPTION_EXECUTE_HANDLER)
 	{
-		NativeLangSpeaker *pNativeSpeaker = (NppParameters::getInstance()).getNativeLangSpeaker();
-		pNativeSpeaker->messageBox("FileTooBigToOpen",
-			NULL,
-			TEXT("File is too big to be opened by Notepad++"),
-			TEXT("File size problem"),
-			MB_OK | MB_APPLMODAL);
-		success = false;
+		showFileTooBigToOpen();
 	}
-
 	fclose(fp);
 
-	// broadcast the format
-	if (format == EolType::unknown)
-	{
-		NppParameters& nppParamInst = NppParameters::getInstance();
-		const NewDocDefaultSettings & ndds = (nppParamInst.getNppGUI()).getNewDocDefaultSettings(); // for ndds._format
-		fileFormat._eolFormat = ndds._format;
-
-		//for empty files, if the default for new files is UTF8, and "Apply to opened ANSI files" is set, apply it
-		if (fileSize == 0)
-		{
-			if (ndds._unicodeMode == uniCookie && ndds._openAnsiAsUtf8)
-				fileFormat._encoding = SC_CP_UTF8;
-		}
-	}
-	else
-	{
-		fileFormat._eolFormat = format;
-	}
-
-	startupTrace("begin", L"file.finishDocument");
+	applyDefaultFileFormat(fileFormat, fileSize);
 	if (detached)
 	{
 		if (!success)
 		{
 			if (loader)
 				loader->Release();
-			startupTrace("end", L"file.finishDocument");
 			startupTrace("end", L"file.read.decode");
 			return false;
 		}
 		doc = reinterpret_cast<Document>(loader->ConvertToDocument());
-		// ILoader disables undo while filling the document. Finalize once,
-		// before Buffer ownership and the normal file-open notifications.
-		_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, doc);
-		_pscratchTilla->execute(SCI_SETUNDOCOLLECTION, true);
-		if (fileFormat._encoding != -1)
-			_pscratchTilla->execute(SCI_SETCODEPAGE, SC_CP_UTF8);
 	}
-	_pscratchTilla->execute(SCI_EMPTYUNDOBUFFER);
-	_pscratchTilla->execute(SCI_SETSAVEPOINT);
-
-	if (ro)
-		_pscratchTilla->execute(SCI_SETREADONLY, true);
-
-	_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, _scratchDocDefault);
-	startupTrace("end", L"file.finishDocument");
-
+	finishLoadedDocument(doc, fileFormat._encoding, detached, readOnly);
 	startupTrace("end", L"file.read.decode");
 	return success;
 }

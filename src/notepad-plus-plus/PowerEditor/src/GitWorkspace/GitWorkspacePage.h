@@ -20,3 +20,4 @@ using OpenGitWorkspace = std::function<HWND(HWND, const std::wstring&, const std
 std::shared_ptr<DocumentPage> makeGitWorkspacePage(const std::wstring& folder, OpenWorkspaceDiff openDiff,
 	OpenGitWorkspace openWorkspace, const std::wstring& base, const std::wstring& target);
 std::wstring branchPageIdentity(const std::wstring& folder, const std::wstring& base, const std::wstring& target);
+std::wstring gitWorkspacePageTitle(const std::wstring& folder, const std::wstring& base = {}, const std::wstring& target = {});

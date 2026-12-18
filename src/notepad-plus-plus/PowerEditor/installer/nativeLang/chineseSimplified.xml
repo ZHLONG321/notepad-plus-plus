@@ -1303,6 +1303,7 @@ Notepad++会在所有安装结束后重新启动。
             </Menus>
         </ProjectManager>
         <MiscStrings>
+            <session-loading value="正在加载..."/>
             <!-- $INT_REPLACE$  and $STR_REPLACE$ are a place holders, don't translate these place holders -->
             <word-chars-list-tip value="这允许您在双击选择或选中“全词匹配”选项的情况下,在当前单词字符列表中附加字符。"/> <!-- HowToReproduce: In "Delimiter" section of Preferences dialog, hover your mouse on the "?" button. -->
 

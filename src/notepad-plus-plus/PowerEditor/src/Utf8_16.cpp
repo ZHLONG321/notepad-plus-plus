@@ -34,6 +34,7 @@ Utf8_16_Read::Utf8_16_Read() {
 	m_nNewBufSize   = 0;
 	m_pNewBuf		= NULL;
 	m_bFirstRead	= true;
+	m_nSkip			= 0;
 }
 
 Utf8_16_Read::~Utf8_16_Read()
@@ -123,9 +124,6 @@ u78 Utf8_16_Read::utf8_7bits_8bits()
 
 size_t Utf8_16_Read::convert(char* buf, size_t len)
 {
-	// bugfix by Jens Lorenz
-	static	size_t nSkip = 0;
-
 	m_pBuf = (ubyte*)buf;
 	m_nLen = len;
 	m_nNewBufSize = 0;
@@ -133,7 +131,6 @@ size_t Utf8_16_Read::convert(char* buf, size_t len)
 	if (m_bFirstRead == true)
     {
 		determineEncoding();
-		nSkip = m_nSkip;
 		m_bFirstRead = false;
 	}
 
@@ -151,8 +148,8 @@ size_t Utf8_16_Read::convert(char* buf, size_t len)
         case uniUTF8: {
             // Pass through after BOM
 			m_nAllocatedBufSize = 0;
-            m_pNewBuf = m_pBuf + nSkip;
-			m_nNewBufSize = len - nSkip;
+            m_pNewBuf = m_pBuf + m_nSkip;
+			m_nNewBufSize = len - m_nSkip;
             break;
         }    
         case uni16BE_NoBOM:
@@ -172,7 +169,7 @@ size_t Utf8_16_Read::convert(char* buf, size_t len)
             
             ubyte* pCur = m_pNewBuf;
             
-            m_Iter16.set(m_pBuf + nSkip, len - nSkip, m_eEncoding);
+            m_Iter16.set(m_pBuf + m_nSkip, len - m_nSkip, m_eEncoding);
 
 			while (m_Iter16)
 			{
@@ -189,8 +186,8 @@ size_t Utf8_16_Read::convert(char* buf, size_t len)
             break;
     }
 
-	// necessary for second calls and more
-	nSkip = 0;
+	// Skip the BOM only in the first block of this stream.
+	m_nSkip = 0;
 
 	return m_nNewBufSize;
 }

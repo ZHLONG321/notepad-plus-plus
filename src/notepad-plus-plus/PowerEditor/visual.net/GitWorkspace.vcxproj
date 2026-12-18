@@ -1,0 +1,170 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{F370978B-C472-4B6C-B0AC-9C38435FA180}</ProjectGuid>
+    <RootNamespace>GitWorkspace</RootNamespace>
+    <Keyword>Win32Proj</Keyword>
+    <WindowsTargetPlatformVersion>10.0.17763.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v141</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">$(MSBuildThisFileDirectory)$(Platform)\$(Configuration)\plugins\GitWorkspace\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">$(MSBuildThisFileDirectory)$(Configuration)\plugins\GitWorkspace\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">$(MSBuildThisFileDirectory)$(Platform)\$(Configuration)\plugins\GitWorkspace\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">$(MSBuildThisFileDirectory)..\binarm64\plugins\GitWorkspace\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">$(MSBuildThisFileDirectory)..\bin\plugins\GitWorkspace\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Release|x64'">$(MSBuildThisFileDirectory)..\bin64\portable\plugins\GitWorkspace\</OutDir>
+    <IntDir>$(Platform)\$(Configuration)\GitWorkspace\</IntDir>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>..\src;..\src\MISC\Common;..\src\MISC\PluginsManager;..\..\scintilla\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;_WIN32_WINNT=0x0600;_WINDOWS;_USE_64BIT_TIME_T;TIXML_USE_STL;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_CRT_NON_CONFORMING_SWPRINTFS=1;_CRT_NON_CONFORMING_WCSTOK;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ExceptionHandling>Async</ExceptionHandling>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <DisableSpecificWarnings>4091;4456;4457;4459;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/Zc:strictStrings %(AdditionalOptions)</AdditionalOptions>
+      <ConformanceMode>true</ConformanceMode>
+    </ClCompile>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>..\src\GitWorkspace;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+    <Link>
+      <AdditionalDependencies>comctl32.lib;gdiplus.lib;imm32.lib;msimg32.lib;ole32.lib;shell32.lib;shlwapi.lib;uuid.lib;uxtheme.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <SubSystem>Windows</SubSystem>
+      <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
+      <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization>Full</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <OptimizeReferences>true</OptimizeReferences>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\GitWorkspace\GitRepository.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitWorkspacePage.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="..\src\GitWorkspace\GitDrawing.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitChanges.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitMergeDialog.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitStashDialog.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitHistoryDialog.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitRemoteDialog.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitBranchDialog.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitDiffPage.cpp" />
+    <ClCompile Include="..\src\GitWorkspace\GitPlugin.cpp" />
+    <ClCompile Include="..\src\MISC\Process\CapturedProcess.cpp" />
+    <ClCompile Include="..\src\TinyXml\tinystr.cpp" />
+    <ClCompile Include="..\src\TinyXml\tinyxml.cpp" />
+    <ClCompile Include="..\src\TinyXml\tinyxmlerror.cpp" />
+    <ClCompile Include="..\src\TinyXml\tinyxmlparser.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\src\GitWorkspace\AsyncRead.h" />
+    <ClInclude Include="..\src\GitWorkspace\DocumentPage.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitAppearance.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitAutoRefresh.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitBranchPopup.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitBranches.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitChanges.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitCodeEditor.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitControls.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDiffPage.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitDrawing.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitFileMenu.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitGraph.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitGraphCell.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitHistoryDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitKeymap.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitLog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitLogFilterPopup.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitLogPathPicker.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitLogPeriod.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitMergeDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitProjectLog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitRemote.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitRepositoriesDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitRepository.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitStashDialog.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitTabIdentity.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitTree.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitWorkspacePage.h" />
+    <ClInclude Include="..\src\GitWorkspace\GitWorktree.h" />
+    <ClInclude Include="..\src\GitWorkspace\LineDiff.h" />
+    <ClInclude Include="..\src\GitWorkspace\PluginEditor.h" />
+    <ClInclude Include="..\src\GitWorkspace\PluginHost.h" />
+    <ClInclude Include="..\src\MISC\PluginsManager\DocumentPageApi.h" />
+    <ClInclude Include="..\src\MISC\PluginsManager\PageEditorApi.h" />
+    <ClInclude Include="..\src\MISC\PluginsManager\PageShortcutApi.h" />
+    <ClInclude Include="..\src\MISC\PluginsManager\PluginInterface.h" />
+    <ClInclude Include="..\src\MISC\PluginsManager\Notepad_plus_msgs.h" />
+    <ClInclude Include="..\src\menuCmdID.h" />
+    <ClInclude Include="..\src\MISC\Process\CapturedProcess.h" />
+    <ClInclude Include="..\src\TinyXml\tinyxml.h" />
+    <ClInclude Include="..\src\TinyXml\tinystr.h" />
+    <ClInclude Include="..\..\scintilla\include\Scintilla.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="..\src\GitWorkspace\GitWorkspace.rc" />
+    <None Include="..\src\GitWorkspace\GitIconData.inc" />
+    <None Include="..\src\GitWorkspace\IntelliJIcons.LICENSE.txt" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

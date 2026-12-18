@@ -261,4 +261,7 @@ void DocTabView::positionPage(DocumentPage& page, bool show) const
 	// without activating the host, and leave sibling order alone on resize.
 	const UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_NOZORDER);
 	::SetWindowPos(window, HWND_TOP, _pageRect.left, _pageRect.top, _pageRect.right, _pageRect.bottom, flags);
+	if (HWND cover = page.loadingCover(_pView->getHSelf(), _hParent))
+		::SetWindowPos(cover, HWND_TOP, _pageRect.left, _pageRect.top, _pageRect.right, _pageRect.bottom,
+			SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }

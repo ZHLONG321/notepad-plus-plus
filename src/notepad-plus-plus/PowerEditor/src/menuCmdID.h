@@ -547,8 +547,6 @@
     #define    IDM_DEBUGINFO        (IDM_ABOUT  + 12)
 
 
-#define    IDM_GIT_OPEN_FOLDER 48500
-
 #define    IDM_SETTING    (IDM + 8000)
 //    #define    IDM_SETTING_TAB_SIZE                 (IDM_SETTING + 1)
 //    #define    IDM_SETTING_TAB_REPLCESPACE          (IDM_SETTING + 2)

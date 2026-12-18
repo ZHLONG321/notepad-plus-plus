@@ -883,6 +883,7 @@ NppParameters::NppParameters()
 
 NppParameters::~NppParameters()
 {
+	releaseSession();
 	for (int i = 0 ; i < _nbLang ; ++i)
 		delete _langList[i];
 	for (int i = 0 ; i < _nbRecentFile ; ++i)
@@ -997,7 +998,55 @@ generic_string NppParameters::getSettingsFolder()
 }
 
 
-bool NppParameters::load()
+// The process-wide nppInstance marker is also held by secondary windows.
+// Only the window that restores a session may write it back. Identify the
+// session directory before appending session.xml (which may not exist yet).
+bool NppParameters::claimSession()
+{
+	HANDLE directory = ::CreateFileW(_sessionPath.c_str(), 0,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (directory == INVALID_HANDLE_VALUE)
+		return false;
+
+	BY_HANDLE_FILE_INFORMATION info{};
+	const BOOL identified = ::GetFileInformationByHandle(directory, &info);
+	::CloseHandle(directory);
+	if (!identified)
+		return false;
+
+	wchar_t name[96];
+	swprintf_s(name, L"Local\\Notepad++.Session.%08lX.%08lX%08lX",
+		info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+	HANDLE mutex = ::CreateMutexW(nullptr, FALSE, name);
+	if (!mutex)
+		return false;
+
+	// Test ownership, not object existence. Another process may still have
+	// a handle while the previous owner is finishing teardown.
+	const DWORD state = ::WaitForSingleObject(mutex, 0);
+	if (state != WAIT_OBJECT_0 && state != WAIT_ABANDONED)
+	{
+		::CloseHandle(mutex);
+		return false;
+	}
+	_sessionOwner = mutex;
+	return true;
+}
+
+void NppParameters::releaseSession()
+{
+	if (!_sessionOwner)
+		return;
+
+	// Ignore queued snapshot requests once the final write has returned.
+	_nppGUI._isCmdlineNosessionActivated = true;
+	::ReleaseMutex(_sessionOwner);
+	::CloseHandle(_sessionOwner);
+	_sessionOwner = nullptr;
+}
+
+bool NppParameters::load(CmdLineParams& startup)
 {
 	L_END = L_EXTERNAL;
 	bool isAllLaoded = true;
@@ -1423,11 +1472,13 @@ bool NppParameters::load()
 	// session.xml : for per user //
 	//----------------------------//
 
-	PathAppend(_sessionPath, TEXT("session.xml"));
+	// Decide before parsing the file so a newly elected owner reads the
+	// previous window's final selection, never a stale startup snapshot.
+	if (_nppGUI._multiInstSetting == multiInst && !startup._isNoSession)
+		startup._isNoSession = !claimSession();
 
-	// Don't load session.xml if not required in order to speed up!!
-	const NppGUI & nppGUI = (NppParameters::getInstance()).getNppGUI();
-	if (nppGUI._rememberLastSession)
+	PathAppend(_sessionPath, TEXT("session.xml"));
+	if (_nppGUI._rememberLastSession && !startup._isNoSession)
 	{
 		TiXmlDocument* pXmlSessionDoc = new TiXmlDocument(_sessionPath);
 
@@ -2627,7 +2678,7 @@ void NppParameters::feedPluginCustomizedCmds(TiXmlNode *node)
 		for (size_t i = 0; i < len; ++i)
 		{
 			PluginCmdShortcut & pscOrig = _pluginCommands[i];
-			if (!generic_strnicmp(pscOrig.getModuleName(), moduleName, lstrlen(moduleName)) && pscOrig.getInternalID() == internalID)
+			if (!generic_stricmp(pscOrig.getModuleName(), moduleName) && pscOrig.getInternalID() == internalID)
 			{
 				//Found matching command
 				getShortcuts(childNode, _pluginCommands[i]);
@@ -3431,13 +3482,23 @@ void NppParameters::writeShortcuts()
 	}
 
 	TiXmlNode *pluginCmdRoot = root->FirstChild(TEXT("PluginCommands"));
-	if (pluginCmdRoot)
-		root->RemoveChild(pluginCmdRoot);
+	if (!pluginCmdRoot)
+		pluginCmdRoot = root->InsertEndChild(TiXmlElement(TEXT("PluginCommands")));
 
-	pluginCmdRoot = root->InsertEndChild(TiXmlElement(TEXT("PluginCommands")));
-	for (size_t i = 0, len = _pluginCustomizedCmds.size(); i < len ; ++i)
+	for (const auto index : _pluginCustomizedCmds)
 	{
-		insertPluginCmd(pluginCmdRoot, _pluginCommands[_pluginCustomizedCmds[i]]);
+		const auto& shortcut = _pluginCommands[index];
+		for (auto* node = pluginCmdRoot->FirstChildElement(TEXT("PluginCommand")); node; )
+		{
+			auto* next = node->NextSiblingElement(TEXT("PluginCommand"));
+			const auto* moduleName = node->Attribute(TEXT("moduleName"));
+			int internalID = -1;
+			if (moduleName && node->Attribute(TEXT("internalID"), &internalID) &&
+				generic_stricmp(shortcut.getModuleName(), moduleName) == 0 && shortcut.getInternalID() == internalID)
+				pluginCmdRoot->RemoveChild(node);
+			node = next;
+		}
+		insertPluginCmd(pluginCmdRoot, shortcut);
 	}
 
 	TiXmlNode *scitillaKeyRoot = root->FirstChild(TEXT("ScintillaKeys"));

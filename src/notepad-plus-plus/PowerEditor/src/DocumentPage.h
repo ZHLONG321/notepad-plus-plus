@@ -8,6 +8,7 @@
 
 class Buffer;
 class DocumentPage;
+struct sessionFileInfo;
 class ScintillaEditView;
 
 struct PageFocusTarget
@@ -29,6 +30,8 @@ class DocumentPage
 {
 public:
 	virtual ~DocumentPage() = default;
+	virtual const sessionFileInfo* pendingSession() const { return nullptr; }
+	virtual HWND loadingCover(HWND, HWND) { return nullptr; }
 	virtual std::wstring title() const = 0;
 	virtual std::wstring type() const = 0;
 	virtual std::wstring identity() const = 0;

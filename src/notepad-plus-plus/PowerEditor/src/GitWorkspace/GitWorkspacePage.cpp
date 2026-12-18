@@ -24,13 +24,9 @@
 #include "GitBranchPopup.h"
 #include "GitTabIdentity.h"
 #include <filesystem>
-#include "ScintillaEditView.h"
 #include "menuCmdID.h"
 #include "GitDiffPage.h"
 #include "AsyncRead.h"
-#include "NppDarkMode.h"
-#include "resource.h"
-#include "Parameters.h"
 #include "MISC/PluginsManager/Notepad_plus_msgs.h"
 #include <imm.h>
 #include <shlwapi.h>
@@ -47,6 +43,42 @@
 namespace
 {
 	constexpr UINT showRelatedArea = WM_APP + 22;
+	struct Annotations {
+		PageDocumentHandle document;
+		std::vector<std::string> revisions;
+	};
+
+	BOOL CALLBACK annotationMargin(void* context, PageMarginEvent event, HWND editor, size_t line)
+	{
+		auto& annotations = *static_cast<Annotations*>(context);
+		if (event == PageMarginReleased) {
+			delete &annotations;
+			return TRUE;
+		}
+		if (line >= annotations.revisions.size()) return FALSE;
+		try {
+			const auto document = annotations.document;
+			const auto hash = annotations.revisions[line];
+			const auto& editors = GitWorkspace::editorApi();
+			const std::wstring path = editors.documentInfo(document).path;
+			POINT point{};
+			GetCursorPos(&point);
+			const auto popup = CreatePopupMenu();
+			if (!popup) return FALSE;
+			AppendMenuW(popup, hash.empty() ? MF_GRAYED : MF_STRING, 1, L"Copy Revision Number");
+			AppendMenuW(popup, MF_STRING, 2, L"Close Annotations");
+			const auto choice = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0,
+				GetAncestor(editor, GA_ROOT), nullptr);
+			DestroyMenu(popup);
+			if (choice == 1 && IsWindow(editor))
+				SendMessageW(editor, SCI_COPYTEXT, hash.size(), reinterpret_cast<LPARAM>(hash.c_str()));
+			if (choice == 2 && document == editors.findDocument(path.c_str(), TRUE))
+				editors.clearMargin(document, annotationMargin);
+			return TRUE;
+		} catch (...) {
+			return FALSE;
+		}
+	}
 	using GitWorkspace::Pending;
 	using GitWorkspace::GitCommand;
 	using GitWorkspace::start;
@@ -253,6 +285,7 @@ namespace
 			std::vector<WorkspaceRead> roots;
 			size_t generation = 0;
 		};
+		bool initialContentPending = true;
 		std::shared_ptr<Pending<ProjectRead>> loading;
 		std::shared_ptr<Pending<GitWorkspace::ProjectHistory>> historyLoading;
 		std::shared_ptr<Pending<GitWorkspace::CommitDetails>> detailLoading;
@@ -269,7 +302,7 @@ namespace
 			if (font) DeleteObject(font);
 		}
 
-		int scale(int value) const { return NppParameters::getInstance()._dpiManager.scaleX(value); }
+		int scale(int value) const { return pageHost->scaleX(value); }
 		HWND owner() const { return GetAncestor(hwnd, GA_ROOT); }
 		void status(const std::wstring& text) {
 			statusText = text;
@@ -288,7 +321,7 @@ namespace
 			if (activating) return;
 			activating = true;
 			HWND focus = GetFocus();
-			SendMessageW(owner(), NPPM_INTERNAL_SWITCHVIEWFROMHWND, 0, reinterpret_cast<LPARAM>(editor));
+			GitWorkspace::editorApi().activateView(editor);
 			if (focus && (focus == hwnd || IsChild(hwnd, focus))) GitWorkspace::focus(focus);
 			activating = false;
 		}
@@ -537,7 +570,7 @@ namespace
 
 		void updateFont()
 		{
-			const auto replacement = Appearance::createFont(NppParameters::getInstance()._dpiManager.getDPIY());
+			const auto replacement = Appearance::createFont(pageHost->dpiY());
 			if (!replacement) return;
 			menu.close();
 			branchPicker.close(false);
@@ -1142,7 +1175,7 @@ namespace
 			historyLoading = start<GitWorkspace::ProjectHistory>([sources = std::move(sources), batch](const std::atomic_bool& stopped) mutable {
 				return GitWorkspace::readProjectHistory(std::move(sources), batch, stopped);
 			});
-			status(L"Loading commit history...");
+			if (!initialContentPending || otherLog) status(L"Loading commit history...");
 		}
 
 		void applyFilter()
@@ -2546,7 +2579,9 @@ namespace
 				loadRelated();
 			}
 			updating = false;
+			if (initialContentPending && !otherLog) ready();
 			loadHistory(true);
+			if (!otherLog || !historyLoading) initialContentPending = false;
 		}
 
 		bool activeWorkspace() const
@@ -2556,8 +2591,7 @@ namespace
 			if (GetActiveWindow() != host || IsIconic(host) || !IsWindowEnabled(host)) return false;
 			// Both panes can be visible in a split window. Only the current page
 			// in the focused view should initiate background reads.
-			const auto active = reinterpret_cast<Buffer*>(SendMessageW(host, NPPM_GETCURRENTBUFFERID, 0, 0));
-			return active && active->page() && active->page()->contains(editor, hwnd);
+			return GitWorkspace::editorApi().isActivePage(editor, hwnd);
 		}
 
 		void pauseWatching()
@@ -2694,7 +2728,12 @@ namespace
 				std::unique_lock<std::mutex> guard(state->mutex, std::try_to_lock);
 				if (guard.owns_lock() && state->done) {
 					loading.reset();
-					if (!state->error.empty()) { status(state->error); return; }
+					if (!state->error.empty()) {
+						status(state->error);
+						initialContentPending = false;
+						if (otherLog) otherLog->initialContentPending = false;
+						return;
+					}
 					if (state->value.generation != listGeneration) { refresh(); return; }
 					guard.unlock();
 					applyProject(std::move(state->value));
@@ -2705,7 +2744,12 @@ namespace
 				std::unique_lock<std::mutex> guard(state->mutex, std::try_to_lock);
 				if (guard.owns_lock() && state->done) {
 					historyLoading.reset();
-					if (!state->error.empty()) { historyFailed = true; status(state->error); return; }
+					if (!state->error.empty()) {
+						historyFailed = true;
+						status(state->error);
+						initialContentPending = false;
+						return;
+					}
 					updating = true;
 					std::wstring selection;
 					int selected = selectedCommit();
@@ -2726,6 +2770,7 @@ namespace
 					else { append(); log.setCount(static_cast<int>(commits.size()), true); }
 					historyMore = state->value.page.more;
 					updating = false; resize(); ready();
+					initialContentPending = false;
 					if (!pendingNavigation.empty()) { auto target = pendingNavigation; selectHash(target); }
 					else if (replaceHistory && !selection.empty()) {
 						for (size_t i = 0; i < commits.size(); ++i) if (commits[i].key() == selection) { selectHash(selection); break; }
@@ -3168,14 +3213,15 @@ namespace
 			const auto prefix = normalize(root.empty() ? snapshot.root : root) + L"\\";
 			std::set<std::wstring> targets;
 			for (const auto& path : paths) targets.insert(prefix + normalize(path));
-			for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i) {
-				const auto buffer = MainFileManager.getBufferByIndex(i);
-				if (!buffer->isDirty() || buffer->isUntitled()) continue;
+			const auto& editors = GitWorkspace::editorApi();
+			for (size_t i = 0; i < editors.documentCount(); ++i) {
+				const auto buffer = editors.documentInfo(editors.documentAt(i));
+				if (!(buffer.flags & PageDocumentDirty) || (buffer.flags & PageDocumentUntitled)) continue;
 				const auto matches = [&](const std::wstring& path) {
 					return targets.count(path) || (entireRepository && path.compare(0, prefix.size(), prefix) == 0);
 				};
 				// A module can be opened through a junction while Git reports its real location.
-				const auto path = std::filesystem::path(buffer->getFullPathName());
+				const auto path = std::filesystem::path(buffer.path);
 				bool affected = matches(normalize(path.wstring()));
 				if (!affected && multiple()) {
 					std::error_code error;
@@ -3183,8 +3229,8 @@ namespace
 					affected = !error && matches(normalize(actual.wstring()));
 				}
 				if (affected)
-					throw std::runtime_error(WcharMbcsConvertor::getInstance().wchar2char(
-						(L"Save the open file before running this Git action:\n" + std::wstring(buffer->getFullPathName())).c_str(), CP_UTF8));
+					throw std::runtime_error(GitWorkspace::wideToBytes(
+						L"Save the open file before running this Git action:\n" + std::wstring(buffer.path), CP_UTF8));
 			}
 		}
 
@@ -5660,7 +5706,7 @@ namespace
 					args.insert(args.end(), group.second.begin(), group.second.end());
 					try { gitCommand(group.first, std::move(args), stop); }
 					catch (const std::exception& error) {
-						errors += std::string(WcharMbcsConvertor::getInstance().wchar2char(group.first.c_str(), CP_UTF8)) + "\n" + error.what() + "\n";
+						errors += GitWorkspace::wideToBytes(group.first, CP_UTF8) + "\n" + error.what() + "\n";
 					}
 				}
 				if (!errors.empty()) throw std::runtime_error(errors);
@@ -5856,9 +5902,13 @@ namespace
 				checkSaved({file.path}, false, file.root);
 				activateContext();
 				SendMessageW(owner(), NPPM_DOOPEN, 0, reinterpret_cast<LPARAM>(path.c_str()));
-				auto* buffer = MainFileManager.getBufferFromName(path.c_str());
+				const auto& editors = editorApi();
+				const auto buffer = editors.findDocument(path.c_str(), FALSE);
 				if (!buffer) throw std::runtime_error("Cannot open the file for annotation.");
-				if (buffer->gitRevision(0)) { buffer->setGitAnnotations({}); return; }
+				if (editors.hasMargin(buffer, annotationMargin)) {
+					editors.clearMargin(buffer, annotationMargin);
+					return;
+				}
 				using Lines = std::vector<std::pair<std::string, std::string>>;
 				auto lines = runOperation<Lines>(owner(), L"Annotate", [file](const std::atomic_bool& stop) {
 					const auto result = gitCommand(file.root, {L"--literal-pathspecs", L"blame", L"--root", L"-l", L"--date=short",
@@ -5880,8 +5930,18 @@ namespace
 					}
 					return entries;
 				});
-				if (buffer == MainFileManager.getBufferFromName(path.c_str()) && !buffer->isDirty())
-					buffer->setGitAnnotations(std::move(lines));
+				if (lines.empty() || buffer != editors.findDocument(path.c_str(), FALSE) || documentHas(buffer, PageDocumentDirty)) return;
+				auto annotations = std::make_unique<Annotations>();
+				annotations->document = buffer;
+				std::vector<const char*> labels;
+				annotations->revisions.reserve(lines.size());
+				labels.reserve(lines.size());
+				for (auto& [hash, label] : lines) {
+					annotations->revisions.push_back(std::move(hash));
+					labels.push_back(label.c_str());
+				}
+				if (editors.setMargin(buffer, labels.data(), labels.size(), annotationMargin, annotations.get()))
+					annotations.release();
 			} catch (const std::exception& error) { issue(L"Annotate", error); }
 		}
 
@@ -5915,8 +5975,9 @@ namespace
 			const bool single = targets.size() == 1 && !existing.empty();
 			const bool tracked = single && !file.untracked && !file.conflict && !source.head.empty();
 			if (tracked) {
-				const auto* buffer = MainFileManager.getBufferFromName(file.fullPath().c_str());
-				git.push_back({Menu::Toggle{L"Annotate", buffer && buffer->gitRevision(0)}, true,
+				const auto& editors = editorApi();
+				const auto buffer = editors.findDocument(file.fullPath().c_str(), FALSE);
+				git.push_back({Menu::Toggle{L"Annotate", buffer && editors.hasMargin(buffer, annotationMargin)}, true,
 					[this, file] { annotateFile(file); }, GitCommand::FileBlame, true});
 				Ref head;
 				head.name = L"HEAD"; head.hash = source.head;
@@ -6454,12 +6515,7 @@ namespace
 		Page(std::wstring folder, OpenWorkspaceDiff diff, OpenGitWorkspace open, std::wstring from, std::wstring to) :
 			_folder(std::move(folder)), _base(std::move(from)), _target(std::move(to)),
 			_openDiff(std::move(diff)), _openWorkspace(std::move(open)) {}
-		std::wstring title() const override {
-			if (!_base.empty()) return L"Compare: " + View::branchName(_target) + L" / " + View::branchName(_base);
-			const auto end = _folder.find_last_not_of(L"/\\");
-			const auto begin = _folder.find_last_of(L"/\\", end);
-			return L"Git: " + _folder.substr(begin == std::wstring::npos ? 0 : begin + 1, end - (begin == std::wstring::npos ? 0 : begin + 1) + 1);
-		}
+		std::wstring title() const override { return gitWorkspacePageTitle(_folder, _base, _target); }
 		std::wstring type() const override { return _base.empty() ? L"git-workspace" : L"git-branches"; }
 		std::wstring identity() const override { return _base.empty() ? _folder : branchPageIdentity(_folder, _base, _target); }
 		std::wstring containingDirectory(HWND editor) const override {
@@ -6509,6 +6565,12 @@ namespace
 			slot = std::move(tab);
 			return slot->window();
 		}
+		bool initialContentLoading(HWND editor) const noexcept override {
+			const auto view = _views.find(editor);
+			if (view == _views.end() || !view->second) return false;
+			const auto& tab = *view->second;
+			return tab.top.initialContentPending || (tab.bottom && tab.bottom->initialContentPending);
+		}
 		void hide(HWND editor) override {
 			auto i = _views.find(editor);
 			if (i == _views.end()) return;
@@ -6536,9 +6598,9 @@ namespace
 			const auto& tab = *i->second;
 			return tab.bottom && control >= lowerControl ? GetDlgItem(tab.bottom->hwnd, control - lowerControl) : GetDlgItem(tab.top.hwnd, control);
 		}
-		void documentSaved(Buffer* file) override {
+		void documentSaved(PageDocumentHandle file) override {
 			if (!_base.empty()) return;
-			auto name = std::wstring(file->getFullPathName());
+			auto name = std::wstring(GitWorkspace::editorApi().documentInfo(file).path);
 			std::replace(name.begin(), name.end(), L'\\', L'/');
 			for (auto& item : _views) {
 				auto& view = item.second->top;
@@ -6662,6 +6724,15 @@ bool updateCommitLines(HWND owner, const PageFocusTarget& origin, const GitWorks
 	return true;
 }
 
+std::wstring gitWorkspacePageTitle(const std::wstring& folder, const std::wstring& base, const std::wstring& target)
+{
+	if (!base.empty()) return L"Compare: " + View::branchName(target) + L" / " + View::branchName(base);
+	const auto end = folder.find_last_not_of(L"/\\");
+	const auto begin = folder.find_last_of(L"/\\", end);
+	const auto start = begin == std::wstring::npos ? 0 : begin + 1;
+	return L"Git: " + folder.substr(start, end - start + 1);
+}
+
 std::wstring branchPageIdentity(const std::wstring& folder, const std::wstring& base, const std::wstring& target)
 {
 	std::wstring value;
@@ -6673,4 +6744,9 @@ std::shared_ptr<DocumentPage> makeGitWorkspacePage(const std::wstring& folder, O
 	OpenGitWorkspace openWorkspace, const std::wstring& base, const std::wstring& target)
 {
 	return std::make_shared<Page>(folder, std::move(openDiff), std::move(openWorkspace), base, target);
+}
+
+void clearGitAnnotations()
+{
+	GitWorkspace::editorApi().clearMargins(annotationMargin);
 }

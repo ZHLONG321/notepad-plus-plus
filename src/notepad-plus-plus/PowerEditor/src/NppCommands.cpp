@@ -96,10 +96,6 @@ void Notepad_plus::command(int id)
 	}
 	switch (id)
 	{
-		case IDM_GIT_OPEN_FOLDER:
-			chooseGitWorkspace();
-			break;
-
 		case IDM_FILE_NEW:
 		{
 			fileNew();

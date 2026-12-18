@@ -1451,7 +1451,7 @@ void ScintillaEditView::setWordChars()
 		addCustomWordChars();
 }
 
-void ScintillaEditView::defineDocType(LangType typeDoc, bool preserveGitStyles)
+void ScintillaEditView::defineDocType(LangType typeDoc, bool preservePageStyles)
 {
 	StartupTraceScope trace(L"editor.defineDocType");
     StyleArray & stylers = NppParameters::getInstance().getMiscStylerArray();
@@ -1583,7 +1583,7 @@ void ScintillaEditView::defineDocType(LangType typeDoc, bool preserveGitStyles)
 	}
 
 	ScintillaViewParams & svp = (ScintillaViewParams &)NppParameters::getInstance().getSVP();
-	if (!preserveGitStyles && svp._folderStyle != FOLDER_STYLE_NONE)
+	if (!preservePageStyles && svp._folderStyle != FOLDER_STYLE_NONE)
 		showMargin(_SC_MARGE_FOLDER, isNeededFolderMarge(typeDoc));
 
 	switch (typeDoc)
@@ -2046,38 +2046,62 @@ void ScintillaEditView::styleChange()
 	restyleBuffer();
 }
 
-void Buffer::syncGitMargin(ScintillaEditView& view) const
+void Buffer::syncPageMargin(ScintillaEditView& view) const
 {
-	if (_gitMarginWidth) {
-		view.execute(SCI_SETMARGINTYPEN, gitMargin, SC_MARGIN_TEXT);
-		view.execute(SCI_SETMARGINMASKN, gitMargin, 0);
+	if (_pageMarginWidth) {
+		view.execute(SCI_SETMARGINTYPEN, pageMargin, SC_MARGIN_TEXT);
+		view.execute(SCI_SETMARGINMASKN, pageMargin, 0);
 	}
-	view.execute(SCI_SETMARGINSENSITIVEN, gitMargin, _gitMarginWidth != 0);
-	view.execute(SCI_SETMARGINWIDTHN, gitMargin, _gitMarginWidth);
+	view.execute(SCI_SETMARGINSENSITIVEN, pageMargin, _pageMarginWidth != 0);
+	view.execute(SCI_SETMARGINWIDTHN, pageMargin, _pageMarginWidth);
 }
 
-void Buffer::setGitAnnotations(std::vector<std::pair<std::string, std::string>> lines)
+bool Buffer::setPageMargin(const char* const* labels, size_t count, PageMarginCallback callback, void* context)
 {
-	_gitRevisions.clear();
-	_gitMarginWidth = 0;
-	bool applied = false;
-	for (auto* view : _referees) {
-		if (!view || view->getCurrentBuffer() != this) continue;
-		if (!applied) {
-			applied = true;
-			view->execute(SCI_MARGINTEXTCLEARALL);
-			for (auto& line : lines) {
-				const auto index = _gitRevisions.size();
-				const auto text = reinterpret_cast<LPARAM>(line.second.c_str());
-				view->execute(SCI_MARGINSETTEXT, index, text);
-				view->execute(SCI_MARGINSETSTYLE, index, STYLE_LINENUMBER);
-				const int width = static_cast<int>(view->execute(SCI_TEXTWIDTH, STYLE_LINENUMBER, text));
-				_gitMarginWidth = (std::max)(_gitMarginWidth, width + 8);
-				_gitRevisions.push_back(std::move(line.first));
-			}
-		}
-		syncGitMargin(*view);
+	if (!labels || !count || !callback || (_pageMarginCallback && _pageMarginCallback != callback)) return false;
+	const auto first = std::find_if(_referees.begin(), _referees.end(), [this](const auto* view) {
+		return view && view->getHSelf() && view->getCurrentBuffer() == this;
+	});
+	if (first == _referees.end()) return false;
+	clearPageMargin();
+	auto& editor = **first;
+	for (size_t line = 0; line < count; ++line) {
+		const auto label = reinterpret_cast<LPARAM>(labels[line]);
+		editor.execute(SCI_MARGINSETTEXT, line, label);
+		editor.execute(SCI_MARGINSETSTYLE, line, STYLE_LINENUMBER);
+		const int width = static_cast<int>(editor.execute(SCI_TEXTWIDTH, STYLE_LINENUMBER, label));
+		_pageMarginWidth = (std::max)(_pageMarginWidth, width + 8);
 	}
+	_pageMarginCallback = callback;
+	_pageMarginContext = context;
+	for (auto* view : _referees)
+		if (view && view->getHSelf() && view->getCurrentBuffer() == this) syncPageMargin(*view);
+	return true;
+}
+
+void Buffer::clearPageMargin()
+{
+	const auto callback = _pageMarginCallback;
+	if (!callback) return;
+	const auto context = _pageMarginContext;
+	_pageMarginCallback = nullptr;
+	_pageMarginContext = nullptr;
+	_pageMarginWidth = 0;
+	bool cleared = false;
+	for (auto* view : _referees) {
+		if (!view || !view->getHSelf() || view->getCurrentBuffer() != this) continue;
+		if (!cleared) {
+			view->execute(SCI_MARGINTEXTCLEARALL);
+			cleared = true;
+		}
+		syncPageMargin(*view);
+	}
+	callback(context, PageMarginReleased, nullptr, 0);
+}
+
+bool Buffer::pageMarginContextMenu(HWND editor, size_t line) const
+{
+	return _pageMarginCallback && _pageMarginCallback(_pageMarginContext, PageMarginContextMenu, editor, line);
 }
 
 void ScintillaEditView::activateBuffer(BufferID buffer)
@@ -2103,7 +2127,7 @@ void ScintillaEditView::activateBuffer(BufferID buffer)
 	_currentBuffer->setHeaderLineState(lineStateVector, this);
 	startupTrace("end", L"editor.saveState");
 
-	const bool hadAnnotations = _currentBuffer && _currentBuffer->gitRevision(0);
+	const bool hadPageMargin = _currentBuffer && _currentBuffer->hasPageMargin();
 	_currentBufferID = buffer;	//the magical switch happens here
 	_currentBuffer = newBuf;
 	// change the doc, this operation will decrease
@@ -2111,7 +2135,7 @@ void ScintillaEditView::activateBuffer(BufferID buffer)
 	// Note that the actual reference in the Buffer itself is NOT decreased, Notepad_plus does that if neccessary
 	startupTrace("begin", L"editor.documentPointer");
 	execute(SCI_SETDOCPOINTER, 0, _currentBuffer->getDocument());
-	if (hadAnnotations || _currentBuffer->gitRevision(0)) _currentBuffer->syncGitMargin(*this);
+	if (hadPageMargin || _currentBuffer->hasPageMargin()) _currentBuffer->syncPageMargin(*this);
 	startupTrace("end", L"editor.documentPointer");
 
 	// Due to execute(SCI_CLEARDOCUMENTSTYLE); in defineDocType() function
@@ -2800,7 +2824,7 @@ void ScintillaEditView::applyTextAppearance(HWND editor)
 	::SendMessage(editor, SCI_SETCARETPERIOD, gui._caretBlinkRate, 0);
 }
 
-void ScintillaEditView::performGlobalStyles(bool preserveGitStyles)
+void ScintillaEditView::performGlobalStyles(bool preservePageStyles)
 {
 	StartupTraceScope trace(L"editor.globalStyles");
 	NppParameters& nppParams = NppParameters::getInstance();
@@ -2823,7 +2847,7 @@ void ScintillaEditView::performGlobalStyles(bool preserveGitStyles)
 		edgeColor = style._fgColor;
 	}
 	execute(SCI_SETEDGECOLOUR, edgeColor);
-	if (!preserveGitStyles)
+	if (!preservePageStyles)
 		::SendMessage(_hParent, NPPM_INTERNAL_EDGEMULTISETSIZE, 0, 0);
 
 	COLORREF foldMarginColor = grey;
@@ -2838,7 +2862,7 @@ void ScintillaEditView::performGlobalStyles(bool preserveGitStyles)
 	execute(SCI_SETFOLDMARGINCOLOUR, true, foldMarginColor);
 	execute(SCI_SETFOLDMARGINHICOLOUR, true, foldMarginHiColor);
 
-	if (!preserveGitStyles)
+	if (!preservePageStyles)
 	{
 		COLORREF bookmarkMarginColor = veryLiteGrey;
 		i = stylers.getStylerIndexByName(TEXT("Bookmark margin"));

@@ -22,7 +22,6 @@
 #include "PluginsManager.h"
 #include "resource.h"
 #include "StartupTrace.h"
-#include "GitWorkspace/GitKeymap.h"
 
 using namespace std;
 
@@ -32,6 +31,9 @@ Do you want to remove this plugin from the plugins directory to prevent this mes
 
 bool PluginsManager::unloadPlugin(int index, HWND nppHandle)
 {
+	// Document pages can retain plugin code pointers for the lifetime of their tabs.
+	if (_pluginInfos[index]->_usesDocumentPages)
+		return false;
     SCNotification scnN;
 	scnN.nmhdr.code = NPPN_SHUTDOWN;
 	scnN.nmhdr.hwndFrom = nppHandle;
@@ -91,6 +93,17 @@ static WORD getBinaryArchitectureType(const TCHAR *filePath)
 	CloseHandle(hFile);
 
 	return machine_type;
+}
+
+// Inspect only the resource table. A page provider must run setInfo before
+// session restore, while ordinary plugins can keep their delayed startup.
+static bool usesDocumentPages(const TCHAR* filePath)
+{
+	const auto image = ::LoadLibraryEx(filePath, nullptr, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+	if (!image) return false;
+	const bool found = ::FindResource(image, TEXT("NPP_DOCUMENT_PAGES"), RT_RCDATA) != nullptr;
+	::FreeLibrary(image);
+	return found;
 }
 
 #ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
@@ -161,7 +174,8 @@ int PluginsManager::loadPlugin(const TCHAR *pluginFilePath)
 			throw generic_string(TEXT("Missing \"messageProc\" function"));
 
 		startupTrace("setinfo.begin", pluginFileName);
-		pi->_pFuncSetInfo(_nppData);
+		pi->_usesDocumentPages = ::GetProcAddress(pi->_hLib, "getDocumentPageProvider") != nullptr;
+		setPluginInfoWithPageShortcuts(*pi, _nppData, _pluginInfos, _discoveredModules);
 		startupTrace("setinfo.end", pluginFileName);
 
 		pi->_pFuncGetFuncsArray = (PFUNCGETFUNCSARRAY)GetProcAddress(pi->_hLib, "getFuncsArray");
@@ -173,6 +187,11 @@ int PluginsManager::loadPlugin(const TCHAR *pluginFilePath)
 
 		if ((!pi->_funcItems) || (pi->_nbFuncItem <= 0))
 			throw generic_string(TEXT("Missing \"FuncItems\" array, or the nb of Function Item is not set correctly"));
+
+		pi->_pageShortcuts.erase(std::remove_if(pi->_pageShortcuts.begin(), pi->_pageShortcuts.end(), [pi](const auto& shortcut)
+		{
+			return shortcut.getInternalID() < pi->_nbFuncItem;
+		}), pi->_pageShortcuts.end());
 
 		pi->_pluginMenu = ::CreateMenu();
 
@@ -394,7 +413,7 @@ bool PluginsManager::loadPluginsV2(const TCHAR* dir, bool queueNormal)
 		// Unconfigured plugins load after the first editor paint. Keep normal
 		// available for an explicit choice or a reproduced delayed-load crash.
 		::GetPrivateProfileString(TEXT("Plugins"), module, TEXT("delayed"), mode, 16, startupFile.c_str());
-		bool delayed = generic_stricmp(mode, TEXT("delayed")) == 0;
+		const bool delayed = generic_stricmp(mode, TEXT("delayed")) == 0 && !usesDocumentPages(path.c_str());
 		if (delayed)
 		{
 			_delayedPlugins.push_back(path);
@@ -502,7 +521,7 @@ void PluginsManager::addInMenuFromPMIndex(int i)
 		if (_pluginInfos[i]->_funcItems[j]._pShKey)
 		{
 			ShortcutKey & sKey = *(_pluginInfos[i]->_funcItems[j]._pShKey);
-            PluginCmdShortcut pcs(Shortcut(itemName.c_str(), sKey._isCtrl, sKey._isAlt, sKey._isShift, sKey._key), cmdID, _pluginInfos[i]->_moduleName.c_str(), j);
+            PluginCmdShortcut pcs(Shortcut(itemName.c_str(), sKey._isCtrl, sKey._isAlt, sKey._isShift, sKey._key), cmdID, _pluginInfos[i]->shortcutModule(), j);
 			pluginCmdSCList.push_back(pcs);
 			itemName += TEXT("\t");
 			itemName += pcs.toString();
@@ -510,7 +529,7 @@ void PluginsManager::addInMenuFromPMIndex(int i)
 		else
 		{	//no ShortcutKey is provided, add an disabled shortcut (so it can still be mapped, Paramaters class can still index any changes and the toolbar wont funk out
             Shortcut sc(itemName.c_str(), false, false, false, 0x00);
-            PluginCmdShortcut pcs(sc, cmdID, _pluginInfos[i]->_moduleName.c_str(), j);	//VK_NULL and everything disabled, the menu name is left alone
+            PluginCmdShortcut pcs(sc, cmdID, _pluginInfos[i]->shortcutModule(), j);	//VK_NULL and everything disabled, the menu name is left alone
 			pluginCmdSCList.push_back(pcs);
 		}
 		::InsertMenu(_pluginInfos[i]->_pluginMenu, j, MF_BYPOSITION, cmdID, itemName.c_str());
@@ -518,6 +537,8 @@ void PluginsManager::addInMenuFromPMIndex(int i)
 		if (_pluginInfos[i]->_funcItems[j]._init2Check)
 			::CheckMenuItem(_hPluginsMenu, cmdID, MF_BYCOMMAND | MF_CHECKED);
 	}
+	const auto& pageShortcuts = _pluginInfos[i]->_pageShortcuts;
+	pluginCmdSCList.insert(pluginCmdSCList.end(), pageShortcuts.begin(), pageShortcuts.end());
 }
 
 HMENU PluginsManager::setMenu(HMENU hMenu, const TCHAR *menuName, bool enablePluginAdmin)
@@ -542,10 +563,6 @@ HMENU PluginsManager::setMenu(HMENU hMenu, const TCHAR *menuName, bool enablePlu
 		}
 
 		::InsertMenu(_hPluginsMenu, i, MF_BYPOSITION, IDM_SETTING_OPENPLUGINSDIR, TEXT("Open Plugins Folder..."));
-		HMENU gitMenu = ::CreatePopupMenu();
-		::AppendMenu(gitMenu, MF_STRING, IDM_GIT_OPEN_FOLDER, TEXT("Open Folder..."));
-		::AppendMenu(_hPluginsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(gitMenu), TEXT("IntelliJ Git"));
-		GitWorkspace::registerShortcuts();
 	}
 
 	for (size_t i = 0; i < nbPlugin; ++i)
@@ -557,8 +574,15 @@ HMENU PluginsManager::setMenu(HMENU hMenu, const TCHAR *menuName, bool enablePlu
 
 size_t PluginsManager::startupOrder(const generic_string& module) const
 {
+	const auto* fileName = module.c_str();
+	for (const auto* plugin : _pluginInfos)
+		if (generic_stricmp(plugin->shortcutModule(), fileName) == 0)
+		{
+			fileName = plugin->_moduleName.c_str();
+			break;
+		}
 	for (size_t i = 0; i < _discoveredModules.size(); ++i)
-		if (generic_stricmp(_discoveredModules[i].c_str(), module.c_str()) == 0)
+		if (generic_stricmp(_discoveredModules[i].c_str(), fileName) == 0)
 			return i;
 	return _discoveredModules.size();
 }

@@ -15,3 +15,4 @@ std::shared_ptr<DocumentPage> makeGitDiffPage(GitWorkspace::DiffSelection select
 	HWND editor, HWND parent, HINSTANCE instance, const std::vector<PageFileState>& restore, PageFocusTarget origin);
 bool reuseGitDiffPage(DocumentPage& page, const GitWorkspace::DiffSelection& selection, const PageFocusTarget& origin);
 GitWorkspace::DiffSelection restoreGitDiffSelection(const std::wstring& identity);
+std::wstring gitDiffPageTitle(const GitWorkspace::DiffSelection& selection);

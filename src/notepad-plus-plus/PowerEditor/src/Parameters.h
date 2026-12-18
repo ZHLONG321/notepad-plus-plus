@@ -32,7 +32,6 @@
 #include <map>
 #include "DocumentPage.h"
 
-namespace GitWorkspace { struct DiffSelection; }
 
 #ifdef _WIN64
 
@@ -208,6 +207,7 @@ struct sessionFileInfo : public Position
 
 struct Session
 {
+	bool _hasUnopenedPages = false;
 	size_t nbMainFiles() const {return _mainViewFiles.size();};
 	size_t nbSubFiles() const {return _subViewFiles.size();};
 	size_t _activeView = 0;
@@ -1402,7 +1402,8 @@ public:
 	static LangType getLangIDFromStr(const TCHAR *langName);
 	static generic_string getLocPathFromStr(const generic_string & localizationCode);
 
-	bool load();
+	bool load(CmdLineParams& startup);
+	void releaseSession();
 	bool reloadLang();
 	bool reloadStylers(const TCHAR *stylePath = nullptr);
 	void destroyInstance();
@@ -1877,6 +1878,8 @@ private:
 	generic_string _shortcutsPath;
 	generic_string _contextMenuPath;
 	generic_string _sessionPath;
+	HANDLE _sessionOwner = nullptr;
+	bool claimSession();
 	generic_string _nppPath;
 	generic_string _userPath;
 	generic_string _stylerPath;

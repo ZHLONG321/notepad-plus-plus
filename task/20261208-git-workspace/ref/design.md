@@ -135,7 +135,7 @@ Git 冲突先在冲突列表中选择文件或接受整侧。三栏合并左右�
 
 ## 快捷键
 
-Git 快捷键由 Notepad++ 原生管理。在“设置 → 管理快捷键 → 插件命令”中筛选 `Git Workspace`，就能为每条命令设置、修改或清除一组按键。主程序内置了 Git 入口，无需安装插件 DLL。改动由 Notepad++ 写入当前配置目录的 [shortcuts.xml](https://github.com/notepad-plus-plus/npp-usermanual/blob/master/content/docs/config-files.md)。Git 不再加载、生成或复制 `git-keymap.xml`，也不导入其他程序的键表。
+Git 快捷键由 Notepad++ 原生管理。在“设置 → 管理快捷键 → 插件命令”中筛选 `Git Workspace`，就能为每条命令设置、修改或清除一组按键。“插件 → IntelliJ Git → Open Folder...” 和 Git 快捷键由独立的 GitWorkspace.dll 注册。改动由 Notepad++ 写入当前配置目录的 [shortcuts.xml](https://github.com/notepad-plus-plus/npp-usermanual/blob/master/content/docs/config-files.md)。Git 不再加载、生成或复制 `git-keymap.xml`，也不导入其他程序的键表。
 
 [命令表](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitKeymap.h)用固定的 `internalID` 对应原生 `PluginCommand`。已经分配的编号保持不变。“打开文件夹”可全局使用。其余 Git 命令只在对应页面和对话框里处理，避免抢用普通编辑器的按键。编辑框先处理文字输入和常用编辑键，列表先处理选中项，再由所在页面处理其他适用命令。模态窗口独立处理输入。
 
@@ -151,7 +151,9 @@ Git 快捷键由 Notepad++ 原生管理。在“设置 → 管理快捷键 → �
 
 [文档页定位](../../../src/notepad-plus-plus/PowerEditor/src/ScintillaComponent/DocTabView.cpp)在显示 Git 页时将它放在同一主窗口的标签控件上方，调整尺寸时保持窗口顺序。标签控件覆盖整个文档区。仅确认子控件存在、可见或能接收直接发给它的按键，不能证明用户能看到和点击它。隔离桌面上，构建 `f2fa1808` 的整窗是空白的，六处点击位置都落在标签控件。构建 `33d192b1` 的明暗主题均能显示并命中工作区控件，切换仓库、比较页和普通文件后返回以及调整窗口大小也通过了检查。
 
-Git 页用 C++ 接入宿主主题、Scintilla 和 Git for Windows。Win32 提供窗口承载、绘图和输入消息。基线的标签项存储 `Buffer*`，保存、关闭、插件通知和会话都从这个标识取得文档。现有插件接口支持停靠窗口，因此真正的原生 Git 标签需要改宿主。实现保留有效的 Buffer 标识并给宿主增加页面类型，由宿主管标签、焦点和文件生命周期。由 Git 界面管理它自己的仓库模型。用现有 Scintilla 文档共享工作文件，历史内容与未应用的合并结果使用独立文档。普通会话项应继续按公开版能读取的文件格式保存。仓库页和预览身份属于额外信息，恢复失败时仍应保留对未保存文件及备份的访问。[Notepad++ 基线标签代码](https://github.com/ZHLONG321/notepad-plus-plus/blob/v8.1.4-fast.1/src/notepad-plus-plus/PowerEditor/src/ScintillaComponent/DocTabView.cpp) · [插件通信接口](https://npp-user-manual.org/docs/plugin-communication/)。
+在 PowerEditor/visual.net 中构建 notepadPlus.sln 的 Release x64 配置，会在 bin64/portable 生成主程序和 `plugins/GitWorkspace/GitWorkspace.dll`。首次使用需同时更新这两个文件。页面接口版本兼容时，单独构建 GitWorkspace.vcxproj 就能更新 DLL。请关闭程序再替换文件。官方原版缺少这套页面接口。
+
+Git 页用 C++ 接入宿主主题、Scintilla 和 Git for Windows。Win32 提供窗口承载、绘图和输入消息。基线的标签项存储 `Buffer*`，保存、关闭、插件通知和会话都从这个标识取得文档。定制版通过 DocumentPageApi.h 提供通用页面接口，保留有效的 Buffer 标识，由宿主管理标签、焦点和文件生命周期。插件通过接口使用编辑器和快捷键，负责仓库模型、页面复用规则及其会话数据的解析。插件缺失时，宿主保留未打开的 Page 记录。用现有 Scintilla 文档共享工作文件，历史内容与未应用的合并结果使用独立文档。普通会话项应继续按公开版能读取的文件格式保存。仓库页和预览身份属于额外信息，恢复失败时仍应保留对未保存文件及备份的访问。[Notepad++ 基线标签代码](https://github.com/ZHLONG321/notepad-plus-plus/blob/v8.1.4-fast.1/src/notepad-plus-plus/PowerEditor/src/ScintillaComponent/DocTabView.cpp) · [插件通信接口](https://npp-user-manual.org/docs/plugin-communication/)。
 
 [Git 控件](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitControls.h)负责列表、树、按钮和菜单的输入与绘制。[GitDrawing.cpp](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitDrawing.cpp)用 GDI+ 绘制图标、提交图和差异连线。直接使用 [IntelliJ Community New UI 图标](https://github.com/JetBrains/intellij-community/tree/679d365c02e93867ed07eab503353a4ef41b642a/platform/icons/src/expui)、分支图标、文件类型及勾选框。原始 SVG 已转换为 [矢量路径和颜色](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/GitIconData.inc)，其中列出了相应源文件。程序根据宿主的明暗模式和 DPI 选择配色并缩放。按钮和菜单分别保存名称与图标，避免依赖符号字体。[来源和许可](../../../src/notepad-plus-plus/PowerEditor/src/GitWorkspace/IntelliJIcons.LICENSE.txt)随便携程序提供。搜索输入、提交说明和 Diff 文本由 Scintilla 提供编辑、选择、输入法及撤销。
 

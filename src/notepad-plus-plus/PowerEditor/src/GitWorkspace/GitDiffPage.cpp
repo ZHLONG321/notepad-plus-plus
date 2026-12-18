@@ -8,11 +8,8 @@
 #include "GitFileMenu.h"
 #include "GitChanges.h"
 #include "AsyncRead.h"
-#include "ScintillaEditView.h"
-#include "NppDarkMode.h"
 #include "MISC/PluginsManager/Notepad_plus_msgs.h"
 #include "menuCmdID.h"
-#include "Utf8_16.h"
 #include <commctrl.h>
 #include <shlwapi.h>
 #include <windowsx.h>
@@ -24,6 +21,18 @@
 namespace
 {
 	using namespace GitWorkspace;
+
+	std::wstring decodeEditorText(const std::string& bytes, UINT codePage)
+	{
+		if (bytes.empty()) return {};
+		const auto length = static_cast<int>(bytes.size());
+		const auto units = MultiByteToWideChar(codePage, 0, bytes.data(), length, nullptr, 0);
+		if (!units) throw std::runtime_error("Cannot read the source text in its current encoding.");
+		std::wstring text(units, L'\0');
+		if (!MultiByteToWideChar(codePage, 0, bytes.data(), length, text.data(), units))
+			throw std::runtime_error("Cannot read the source text in its current encoding.");
+		return text;
+	}
 
 	std::wstring packFiles(const DiffSelection& selection, bool forSession = false)
 	{
@@ -111,21 +120,21 @@ namespace
 			// Backup reads the document attached to the view. Keep edits and undo
 			// history attached, but recycle the view when just browsing files.
 			struct LocalEditor {
-				std::unique_ptr<ScintillaEditView> view;
+				std::unique_ptr<PluginEditor> view;
 				std::wstring path;
 				bool reusable() const {
-					const auto file = view->getCurrentBuffer();
-					return !file->isDirty() && !file->isLoadedDirty() && !file->getUserReadOnly() &&
-						file->getEncoding() == -1 && !file->isMonitoringOn() && file->getBackupFileName().empty() &&
+					const auto info = editorApi().documentInfo(view->document());
+					return !(info.flags & (PageDocumentDirty | PageDocumentLoadedDirty | PageDocumentUserReadOnly |
+						PageDocumentMonitored | PageDocumentHasBackup)) && info.codePage == -1 &&
 						!view->execute(SCI_CANUNDO) && !view->execute(SCI_CANREDO);
 				}
 			};
 			struct Editors {
-				ScintillaEditView history[2];
-				std::map<Buffer*, LocalEditor> local;
-				ScintillaEditView* active = nullptr;
-				ScintillaEditView& operator[](int side) { return side == 1 && active ? *active : history[side]; }
-				const ScintillaEditView& operator[](int side) const { return side == 1 && active ? *active : history[side]; }
+				PluginEditor history[2];
+				std::map<PageDocumentHandle, LocalEditor> local;
+				PluginEditor* active = nullptr;
+				PluginEditor& operator[](int side) { return side == 1 && active ? *active : history[side]; }
+				const PluginEditor& operator[](int side) const { return side == 1 && active ? *active : history[side]; }
 			} editors;
 			bool attached[2]{}, working = false, ready = false, activating = false;
 			DiffScroll scroll[3];
@@ -150,25 +159,21 @@ namespace
 			std::vector<WordSpan> wordSpans[2];
 			DiffText texts[2];
 			std::vector<DiffBlock> blocks, localBlocks;
-			bool changed = false;
+			bool changed = false, initialContentPending = true;
 			ULONGLONG changedAt = 0;
 			explicit View(DiffPage& owner) : page(owner) {}
 			~View() {
 				ready = false; cancel(comparing); folds.reset();
 				if (hwnd) { KillTimer(hwnd, 1); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
-				for (auto& [buffer, entry] : editors.local) {
-					auto& view = entry.view;
-					RemoveWindowSubclass(view->getHSelf(), editorProcedure, 1);
-					buffer->removePageDocumentReference();
-					view->destroy();
-					MainFileManager.closeBuffer(buffer, view.get());
+				for (auto& entry : editors.local) {
+					auto& view = *entry.second.view;
+					if (view.getHSelf()) RemoveWindowSubclass(view.getHSelf(), editorProcedure, 1);
+					view.destroy();
 				}
 				editors.active = nullptr;
 				for (int side = 0; side < 2; ++side) {
-					auto buffer = editors[side].getCurrentBufferID();
 					if (editors[side].getHSelf()) RemoveWindowSubclass(editors[side].getHSelf(), editorProcedure, side);
 					editors[side].destroy();
-					if (attached[side]) MainFileManager.closeBuffer(buffer, &editors[side]);
 				}
 				if (indexEditor) RemoveWindowSubclass(indexEditor, editorProcedure, 2);
 				if (unifiedEditor) RemoveWindowSubclass(unifiedEditor, unifiedProcedure, 0);
@@ -177,12 +182,12 @@ namespace
 				if (hwnd) DestroyWindow(hwnd);
 				if (font) DeleteObject(font);
 			}
-			int scale(int n) const { return NppParameters::getInstance()._dpiManager.scaleX(n); }
+			int scale(int n) const { return pageHost->scaleX(n); }
 			HWND owner() const { return GetAncestor(hwnd, GA_ROOT); }
 			void activate() {
 				if (activating) return;
 				activating = true; HWND focus = GetFocus();
-				SendMessageW(owner(), NPPM_INTERNAL_SWITCHVIEWFROMHWND, 0, reinterpret_cast<LPARAM>(hostEditor));
+				editorApi().activateView(hostEditor);
 				if (focus && IsChild(hwnd, focus)) GitWorkspace::focus(focus);
 				activating = false;
 			}
@@ -506,7 +511,7 @@ namespace
 				editor.execute(SCI_SETREADONLY, true);
 				editor.execute(SCI_GOTOPOS, 0);
 				editor.execute(SCI_SETFIRSTVISIBLELINE, 0);
-				editor.getCurrentBuffer()->setDirty(false);
+				editorApi().setDirty(editor.document(), FALSE);
 				updateMargins(side);
 			}
 
@@ -603,7 +608,7 @@ namespace
 			void theme()
 			{
 				menu.close();
-				const auto replacement = Appearance::createFont(NppParameters::getInstance()._dpiManager.getDPIY());
+				const auto replacement = Appearance::createFont(pageHost->dpiY());
 				if (replacement) {
 					for (auto button : {&previousHunk, &nextHunk, &previousFile, &nextFile, &viewerMode, &whitespaceMode, &collapseButton, &settings}) {
 						if (button->window()) button->font(replacement);
@@ -664,21 +669,17 @@ namespace
 				DiffText value(text(side));
 				UINT codepage = static_cast<UINT>(editors[side].execute(SCI_GETCODEPAGE));
 				if (codepage != SC_CP_UTF8 && !value.bytes.empty()) {
-					int length = 0;
-					auto utf8 = WcharMbcsConvertor::getInstance().encode(codepage, CP_UTF8, value.bytes.data(), static_cast<int>(value.bytes.size()), &length);
-					value.keys = DiffText(std::string(utf8, length)).keys;
+					value.keys = DiffText(wideToBytes(decodeEditorText(value.bytes, codepage), CP_UTF8)).keys;
 				}
 				return value;
 			}
 			std::optional<GitEncoding> workingEncoding() const {
 				if (!working) return {};
-				const auto file = editors[1].getCurrentBuffer();
-				if (file->getEncoding() != -1) return {};
-				switch (file->getUnicodeMode()) {
-					case uniCookie: case uni7Bit: case uni8Bit: return GitEncoding::Utf8;
-					case uniUTF8: return GitEncoding::Utf8Bom;
-					case uni16LE: return GitEncoding::Utf16LE;
-					case uni16BE: return GitEncoding::Utf16BE;
+				switch (editorApi().documentInfo(editors[1].document()).encoding) {
+					case PageTextEncodingUtf8: return GitEncoding::Utf8;
+					case PageTextEncodingUtf8Bom: return GitEncoding::Utf8Bom;
+					case PageTextEncodingUtf16LE: return GitEncoding::Utf16LE;
+					case PageTextEncodingUtf16BE: return GitEncoding::Utf16BE;
 					default: return {};
 				}
 			}
@@ -749,6 +750,7 @@ namespace
 					if (source >= 0) synchronize(source, 0);
 				}
 				updateNavigation();
+				initialContentPending = false;
 				InvalidateRect(hwnd, nullptr, TRUE);
 			}
 			int focusedSide() const { return activeSide; }
@@ -866,19 +868,16 @@ namespace
 				UINT sourceCP = static_cast<UINT>(editors[0].execute(SCI_GETCODEPAGE));
 				UINT targetCP = static_cast<UINT>(editors[1].execute(SCI_GETCODEPAGE));
 				if (sourceCP != targetCP && !replacement.empty()) {
-					int length = 0;
-					auto& converter = WcharMbcsConvertor::getInstance();
-					auto unicode = converter.char2wchar(replacement.data(), sourceCP, static_cast<int>(replacement.size()), &length);
-					if (!unicode || length <= 0)
-						throw std::runtime_error("Cannot read the source text in its current encoding.");
+					const auto unicode = decodeEditorText(replacement, sourceCP);
+					const auto length = static_cast<int>(unicode.size());
 					const DWORD flags = targetCP == CP_UTF8 ? 0 : WC_NO_BEST_FIT_CHARS;
 					BOOL substituted = FALSE;
 					auto usedDefault = targetCP == CP_UTF8 ? nullptr : &substituted;
-					const int bytes = WideCharToMultiByte(targetCP, flags, unicode, length, nullptr, 0, nullptr, usedDefault);
+					const int bytes = WideCharToMultiByte(targetCP, flags, unicode.data(), length, nullptr, 0, nullptr, usedDefault);
 					if (bytes <= 0 || substituted)
 						throw std::runtime_error("The working file encoding cannot represent this change. Change its encoding before applying it.");
 					std::string encoded(bytes, 0);
-					if (WideCharToMultiByte(targetCP, flags, unicode, length, &encoded[0], bytes, nullptr, usedDefault) != bytes || substituted)
+					if (WideCharToMultiByte(targetCP, flags, unicode.data(), length, &encoded[0], bytes, nullptr, usedDefault) != bytes || substituted)
 						throw std::runtime_error("The working file encoding cannot represent this change. Change its encoding before applying it.");
 					replacement = std::move(encoded);
 				}
@@ -896,7 +895,7 @@ namespace
 				return block.leftBegin != block.leftEnd && block.rightBegin != block.rightEnd;
 			}
 			void applyBlocks(std::vector<DiffBlock> selected, bool append = false) {
-				if (!ready || changed || comparing || !working || editors[1].getCurrentBuffer()->isReadOnly() || selected.empty()) return;
+				if (!ready || changed || comparing || !working || documentHas(editors[1].document(), PageDocumentReadOnly) || selected.empty()) return;
 				struct Edit { size_t begin, end; std::string text; };
 				std::vector<Edit> edits;
 				try {
@@ -1069,7 +1068,7 @@ namespace
 				return Appearance::changeColor(addition != localFirst() ? L'A' : L'D');
 			}
 
-			bool canApply() const { return working && !editors[1].getCurrentBuffer()->isReadOnly(); }
+			bool canApply() const { return working && !documentHas(editors[1].document(), PageDocumentReadOnly); }
 
 			const FileContents* stagingChanges(bool unstage) const
 			{
@@ -1079,7 +1078,7 @@ namespace
 
 			bool canStage(bool unstage) const
 			{
-				return !changed && !comparing && stagingChanges(unstage) && (unstage || !working || !editors[1].getCurrentBuffer()->isDirty());
+				return !changed && !comparing && stagingChanges(unstage) && (unstage || !working || !documentHas(editors[1].document(), PageDocumentDirty));
 			}
 
 			void applyStaging(bool unstage, const std::vector<DiffBlock>& selected)
@@ -1742,14 +1741,14 @@ namespace
 				}
 				int side = notification.nmhdr.hwndFrom == editors[0].getHSelf() ? 0 : notification.nmhdr.hwndFrom == editors[1].getHSelf() ? 1 : -1;
 				if (side < 0 || !attached[side]) return 0;
-				auto buffer = editors[side].getCurrentBuffer();
+				const auto buffer = editors[side].document();
 				if (notification.nmhdr.code == SCN_FOCUSIN) { activeSide = side; activate(); updateNavigation(); }
 				if (notification.nmhdr.code == SCN_SAVEPOINTLEFT || notification.nmhdr.code == SCN_SAVEPOINTREACHED) {
-					bool dirty = notification.nmhdr.code == SCN_SAVEPOINTLEFT || (buffer->isLoadedDirty() && !editors[side].execute(SCI_CANUNDO));
-					buffer->setDirty(dirty);
+					bool dirty = notification.nmhdr.code == SCN_SAVEPOINTLEFT || (documentHas(buffer, PageDocumentLoadedDirty) && !editors[side].execute(SCI_CANUNDO));
+					editorApi().setDirty(buffer, dirty);
 				}
 				if (notification.nmhdr.code == SCN_MODIFIED && (notification.modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) {
-					buffer->setModifiedStatus(true); updateMargins(side); invalidateDiff();
+					editorApi().markTextChanged(buffer); updateMargins(side); invalidateDiff();
 				}
 				if (notification.nmhdr.code == SCN_UPDATEUI) {
 					if (notification.updated & SC_UPDATE_V_SCROLL) scroll[side].notify();
@@ -1765,7 +1764,7 @@ namespace
 					updateMargins(side);
 					redrawConnectors();
 				}
-				if (notification.nmhdr.code == SCN_PAINTED) editors[side].restoreCurrentPosPostStep();
+				if (notification.nmhdr.code == SCN_PAINTED) editorApi().restorePositionAfterPaint(editors[side].handle());
 				return 0;
 			}
 			static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1844,7 +1843,7 @@ namespace
 				}
 				return DefWindowProcW(hwnd, message, wParam, lParam);
 			}
-			ScintillaEditView* workingView(const DiffRequest& request) const
+			PluginEditor* workingView(const DiffRequest& request) const
 			{
 				if (!request.workingFile.empty()) for (const auto& entry : editors.local)
 					if (OrdinalIgnoreCaseCompareStrings(entry.second.path.c_str(), request.workingFile.c_str()) == 0)
@@ -1860,57 +1859,28 @@ namespace
 					slot = std::find_if(editors.local.begin(), editors.local.end(),
 						[](const auto& entry) { return entry.second.reusable(); });
 				}
-				std::unique_ptr<ScintillaEditView> created;
+				PageDocumentRestore restore{nullptr, -1, FALSE, {}};
+				for (const auto& saved : page._restore) {
+					if (OrdinalIgnoreCaseCompareStrings(saved.path.c_str(), request.workingFile.c_str()) == 0) {
+						restore = {saved.backup.c_str(), saved.encoding, saved.readOnly, saved.timestamp};
+						break;
+					}
+				}
+				const auto existing = editorApi().findDocument(request.workingFile.c_str(), TRUE);
+				if (existing && editors.local.count(existing)) {
+					request.workingFile = editorApi().documentInfo(existing).path;
+					return;
+				}
+				std::unique_ptr<PluginEditor> created;
 				if (slot == editors.local.end()) {
-					created = std::make_unique<ScintillaEditView>();
-					created->init(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)), hwnd, false);
+					created = std::make_unique<PluginEditor>();
+					created->init(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)), hwnd);
 					ShowWindow(created->getHSelf(), SW_HIDE);
 				}
 				auto local = created ? created.get() : slot->second.view.get();
-				const auto initial = local->getCurrentBufferID();
-				try {
-					auto file = MainFileManager.getBufferFromName(request.workingFile.c_str(), true);
-					if (!file) {
-						PageFileState state;
-						for (const auto& saved : page._restore) {
-							if (OrdinalIgnoreCaseCompareStrings(saved.path.c_str(), request.workingFile.c_str()) == 0) {
-								state = saved;
-								break;
-							}
-						}
-						const bool hasBackup = !state.backup.empty() && PathFileExists(state.backup.c_str());
-						file = MainFileManager.loadFile(request.workingFile.c_str(), 0, state.encoding,
-							hasBackup ? state.backup.c_str() : nullptr, state.timestamp);
-						if (file) {
-							file->setUserReadOnly(state.readOnly);
-							if (hasBackup) {
-								file->setLoadedDirty(true);
-								file->setDirty(true);
-							}
-						}
-					}
-					if (!file) throw std::runtime_error("Cannot open the working file for comparison.");
-					request.workingFile = file->getFullPathName();
-					if (editors.local.count(file)) {
-						if (created) {
-							created->destroy();
-							MainFileManager.closeBuffer(initial, local);
-						}
-						return;
-					}
-					MainFileManager.addBufferReference(file, local);
-					local->activateBuffer(file);
-					if (!created) initial->removePageDocumentReference();
-					MainFileManager.closeBuffer(initial, local);
-					file->addPageDocumentReference();
-				} catch (...) {
-					if (created) {
-						const auto buffer = local->getCurrentBufferID();
-						local->destroy();
-						MainFileManager.closeBuffer(buffer, local);
-					}
-					throw;
-				}
+				const auto file = editorApi().attachDocument(local->handle(), request.workingFile.c_str(), &restore);
+				if (!file) throw std::runtime_error("Cannot open the working file for comparison.");
+				request.workingFile = editorApi().documentInfo(file).path;
 				if (created) {
 					const auto input = local->getHSelf();
 					SetWindowLongPtrW(input, GWL_STYLE, GetWindowLongPtrW(input, GWL_STYLE) | WS_TABSTOP | WS_CLIPSIBLINGS);
@@ -1922,7 +1892,7 @@ namespace
 					created = std::move(slot->second.view);
 					editors.local.erase(slot);
 				}
-				editors.local.emplace(local->getCurrentBuffer(), LocalEditor{std::move(created), request.workingFile});
+				editors.local.emplace(file, LocalEditor{std::move(created), request.workingFile});
 			}
 
 			void selectWorking(const DiffRequest& request)
@@ -1962,7 +1932,7 @@ namespace
 				previousFile.action = [this] { focus(focusedEditor()); page.goToFile(false); };
 				nextFile.action = [this] { focus(focusedEditor()); page.goToFile(true); };
 				for (int side = 0; side < 2; ++side) {
-					editors[side].init(instance, hwnd, false); attached[side] = true;
+					editors[side].init(instance, hwnd); attached[side] = true;
 					const auto input = editors[side].getHSelf();
 					SetWindowLongPtrW(input, GWL_STYLE, GetWindowLongPtrW(input, GWL_STYLE) | WS_TABSTOP | WS_CLIPSIBLINGS);
 					editors[side].execute(SCI_USEPOPUP, SC_POPUP_NEVER);
@@ -1971,9 +1941,7 @@ namespace
 					bars[side].vertical.create(hwnd, instance, input);
 					bars[side].horizontal.create(hwnd, instance, input);
 					SetWindowSubclass(input, editorProcedure, side, reinterpret_cast<DWORD_PTR>(this));
-					auto file = editors[side].getCurrentBuffer();
-					file->setPageInput();
-					file->setUserReadOnly(true);
+					editorApi().setUserReadOnly(editors[side].document(), TRUE);
 					editors[side].execute(SCI_SETREADONLY, true);
 				}
 				for (auto& request : page._selection.files) {
@@ -2159,9 +2127,7 @@ namespace
 
 		std::wstring title() const override
 		{
-			const auto& file = _selection.files[_selection.index];
-			const auto& path = file.right.path.empty() ? file.left.path : file.right.path;
-			return L"Diff: " + path.substr(path.find_last_of(L"/\\") + 1);
+			return gitDiffPageTitle(_selection);
 		}
 
 		std::wstring type() const override { return L"git-diff"; }
@@ -2189,6 +2155,12 @@ namespace
 			auto hwnd = view->hwnd;
 			_views.emplace(editor, std::move(view));
 			return hwnd;
+		}
+
+		bool initialContentLoading(HWND editor) const noexcept override
+		{
+			const auto view = _views.find(editor);
+			return view != _views.end() && view->second->initialContentPending;
 		}
 
 		void loadContent(DiffContent value)
@@ -2279,52 +2251,52 @@ namespace
 				item.second->resize();
 			}
 		}
-		std::vector<Buffer*> documents() const override
+		std::vector<PageDocumentHandle> documents() const override
 		{
-			std::vector<Buffer*> result;
+			std::vector<PageDocumentHandle> result;
 			for (const auto& item : _views) for (const auto& entry : item.second->editors.local) {
 				if (_views.size() > 1 && std::find(result.begin(), result.end(), entry.first) != result.end()) continue;
 				result.push_back(entry.first);
 			}
 			return result;
 		}
-		ScintillaEditView* documentView(Buffer* buffer) const override
+		PageEditorHandle documentView(PageDocumentHandle buffer) const override
 		{
 			for (const auto& item : _views) {
 				const auto& local = item.second->editors.local;
 				auto it = local.find(buffer);
-				if (it != local.end()) return it->second.view.get();
+				if (it != local.end()) return it->second.view->handle();
 			}
 			return nullptr;
 		}
 		bool dirty() const override
 		{
-			for (auto document : documents()) if (document->isDirty()) return true;
+			for (auto document : documents()) if (documentHas(document, PageDocumentDirty)) return true;
 			return false;
 		}
-		void documentSaved(Buffer* buffer) override {
+		void documentSaved(PageDocumentHandle buffer) override {
 			if (!request().staging) return;
-			for (const auto& item : _views) if (item.second->working && item.second->editors[1].getCurrentBuffer() == buffer)
+			for (const auto& item : _views) if (item.second->working && item.second->editors[1].document() == buffer)
 				_reloadStaging = true;
 		}
-		void documentChanged(Buffer* buffer, int mask) override
+		void documentChanged(PageDocumentHandle buffer, int mask) override
 		{
 			for (auto& item : _views) {
 				auto& local = item.second->editors.local;
 				const auto found = local.find(buffer);
 				if (found == local.end()) continue;
 				auto& entry = found->second;
-				entry.view->bufferUpdated(buffer, mask);
-				if (mask & BufferChangeFilename) {
+				editorApi().updateEditor(entry.view->handle(), buffer, mask);
+				if (mask & PageDocumentChangedFilename) {
 					for (auto& file : _selection.files)
 						if (OrdinalIgnoreCaseCompareStrings(file.workingFile.c_str(), entry.path.c_str()) == 0)
-							file.workingFile = buffer->getFullPathName();
-					entry.path = buffer->getFullPathName();
+							file.workingFile = editorApi().documentInfo(buffer).path;
+					entry.path = editorApi().documentInfo(buffer).path;
 				}
-				if (!item.second->working || item.second->editors[1].getCurrentBuffer() != buffer) continue;
-				if (mask & (BufferChangeContent | BufferChangeReadonly | BufferChangeUnicode)) item.second->invalidateDiff();
-				if ((mask & BufferChangeTimestamp) && request().staging && !buffer->isDirty()) load();
-				if (mask & BufferChangeFilename) item.second->setLabels();
+				if (!item.second->working || item.second->editors[1].document() != buffer) continue;
+				if (mask & (PageDocumentChangedContent | PageDocumentChangedReadOnly | PageDocumentChangedUnicode)) item.second->invalidateDiff();
+				if ((mask & PageDocumentChangedTimestamp) && request().staging && !documentHas(buffer, PageDocumentDirty)) load();
+				if (mask & PageDocumentChangedFilename) item.second->setLabels();
 			}
 		}
 
@@ -2342,7 +2314,7 @@ namespace
 		{
 			for (auto& item : _views) item.second->selectWorking(request());
 			load();
-			MainFileManager.updatePageTitle(*this);
+			updatePluginPageTitle(*this);
 		}
 
 		void goToFile(bool forward)
@@ -2364,6 +2336,7 @@ namespace
 		{
 			if (!_error.empty()) {
 				view.say(_error);
+				view.initialContentPending = false;
 				return;
 			}
 			try {
@@ -2372,6 +2345,8 @@ namespace
 				view.loading();
 				view.say(fromUtf8(error.what()));
 			}
+			// Binary, combined, and failed reads have no line comparison to wait for.
+			if (!view.ready) view.initialContentPending = false;
 		}
 
 		void receiveContent()
@@ -2427,6 +2402,13 @@ bool reuseGitDiffPage(DocumentPage& page, const GitWorkspace::DiffSelection& sel
 {
 	auto diff = dynamic_cast<DiffPage*>(&page);
 	return diff && diff->reuse(selection, origin);
+}
+
+std::wstring gitDiffPageTitle(const GitWorkspace::DiffSelection& selection)
+{
+	const auto& file = selection.files[selection.index];
+	const auto& path = file.right.path.empty() ? file.left.path : file.right.path;
+	return L"Diff: " + path.substr(path.find_last_of(L"/\\") + 1);
 }
 
 GitWorkspace::DiffSelection restoreGitDiffSelection(const std::wstring& identity)

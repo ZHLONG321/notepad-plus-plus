@@ -81,8 +81,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			static bool prevWasEdit = false;
 			if (notification->modificationType & (SC_MOD_DELETETEXT | SC_MOD_INSERTTEXT))
 			{
-				auto* annotated = notifyView->getCurrentBuffer();
-				if (annotated && annotated->gitRevision(0)) annotated->setGitAnnotations({});
+				if (auto* buffer = notifyView->getCurrentBuffer()) buffer->clearPageMargin();
 				_pEditView->updateBeginEndSelectPosition(notification->modificationType & SC_MOD_INSERTTEXT, notification->position, notification->length);
 				prevWasEdit = true;
 				_linkTriggered = true;
@@ -320,7 +319,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					if (lstrcmp(className, _pPublicInterface->getClassName()) == 0 && hWinParent != _pPublicInterface->getHSelf()) // another Notepad++
 					{
 						int index = _pDocTab->getCurrentTabIndex();
-						BufferID bufferToClose = notifyDocTab->getBufferByIndex(index);
+						BufferID bufferToClose = resolvePendingClose(notifyDocTab->getBufferByIndex(index));
+			if (!bufferToClose) return TRUE;
 						Buffer * buf = MainFileManager.getBufferByID(bufferToClose);
 						int iView = isFromPrimary?MAIN_VIEW:SUB_VIEW;
 						if (buf->isDirty())
@@ -358,7 +358,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 		case TCN_TABDELETE:
 		{
 			int index = tabNotification->_tabOrigin;
-			BufferID bufferToClose = notifyDocTab->getBufferByIndex(index);
+			BufferID bufferToClose = resolvePendingClose(notifyDocTab->getBufferByIndex(index));
+			if (!bufferToClose) return TRUE;
 			Buffer * buf = MainFileManager.getBufferByID(bufferToClose);
 			int iView = isFromPrimary?MAIN_VIEW:SUB_VIEW;
 			if (buf->isDirty())
@@ -639,23 +640,10 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case SCN_MARGINRIGHTCLICK:
 		{
-			if (notifyView && notification->margin == Buffer::gitMargin) {
+			if (notifyView && notification->margin == Buffer::pageMargin) {
 				auto* buffer = notifyView->getCurrentBuffer();
 				const auto line = notifyView->execute(SCI_LINEFROMPOSITION, notification->position);
-				const auto* entry = buffer ? buffer->gitRevision(line) : nullptr;
-				if (entry) {
-					const auto hash = *entry;
-					POINT point{};
-					GetCursorPos(&point);
-					auto popup = CreatePopupMenu();
-					AppendMenuW(popup, hash.empty() ? MF_GRAYED : MF_STRING, 1, L"Copy Revision Number");
-					AppendMenuW(popup, MF_STRING, 2, L"Close Annotations");
-					const auto choice = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, _pPublicInterface->getHSelf(), nullptr);
-					DestroyMenu(popup);
-					if (choice == 1) notifyView->execute(SCI_COPYTEXT, hash.size(), reinterpret_cast<LPARAM>(hash.c_str()));
-					if (choice == 2 && buffer == notifyView->getCurrentBuffer()) buffer->setGitAnnotations({});
-					return TRUE;
-				}
+				if (buffer && buffer->pageMarginContextMenu(notifyView->getHSelf(), line)) return TRUE;
 			}
 			if (notification->nmhdr.hwndFrom == _mainEditView.getHSelf())
 				switchEditViewTo(MAIN_VIEW);

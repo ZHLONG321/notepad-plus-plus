@@ -1,0 +1,98 @@
+// This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
+#pragma once
+#include <windows.h>
+#include "PageEditorApi.h"
+#include "PageShortcutApi.h"
+
+// Query from setInfo with wParam = DOCUMENT_PAGE_API_VERSION and lParam = 0.
+// The result is a borrowed DocumentPageApi*, or null on an incompatible host.
+// All calls are synchronous. Objects stay on their allocating side of the DLL.
+constexpr UINT NPPM_GETDOCUMENTPAGEAPI = WM_USER + 1280;
+constexpr UINT DOCUMENT_PAGE_API_VERSION = 1;
+
+struct PageSavedFile
+{
+	const wchar_t* path;
+	const wchar_t* backup;
+	int encoding;
+	BOOL readOnly;
+	FILETIME timestamp;
+};
+
+enum class PageTextField : UINT { title, type, identity, directory };
+using PageTextReceiver = void (*)(void*, const wchar_t*);
+using PageDocumentReceiver = void (*)(void*, void*);
+
+struct PageReturnFocus
+{
+	void* page;
+	HWND editor;
+	int controlId;
+};
+
+// Embed NPP_DOCUMENT_PAGES RCDATA { 1 } to load before session restore. Export
+// getDocumentPageProvider(version) to return this immutable table for that
+// version. Keep the module loaded through SHUTDOWN. Page and document tokens
+// are opaque. Text, arrays and request data are borrowed only for the call.
+struct DocumentPageProvider
+{
+	// Return the host tab token from open(), or null for an unhandled record.
+	void* (*restore)(HWND, const wchar_t*, const wchar_t*, const PageSavedFile*, size_t);
+	void (*release)(void*);
+	void (*text)(void*, PageTextField, HWND, PageTextReceiver, void*);
+	HWND (*window)(void*, HWND editor, HWND parent);
+	void (*hide)(void*, HWND);
+	BOOL (*visible)(void*, HWND);
+	BOOL (*contains)(void*, HWND, HWND);
+	void (*detach)(void*, HWND);
+	BOOL (*translate)(void*, MSG*);
+	void (*themeChanged)(void*);
+	HWND (*focusControl)(void*, HWND, int);
+	PageReturnFocus (*returnFocus)(void*);
+	void (*documents)(void*, PageDocumentReceiver, void*);
+	void* (*documentView)(void*, void*);
+	void (*documentChanged)(void*, void*, int);
+	void (*documentSaved)(void*, void*);
+	BOOL (*dirty)(void*);
+};
+using GetDocumentPageProvider = const DocumentPageProvider* (__cdecl *)(UINT);
+
+// Optional exports for staged session restoration. Title lookup must only
+// decode the saved identity. Loading refers to the first usable view.
+using GetDocumentPageTitle = BOOL (__cdecl *)(UINT, const wchar_t*, const wchar_t*, PageTextReceiver, void*);
+using IsDocumentPageLoading = BOOL (__cdecl *)(UINT, void*, HWND);
+
+struct PageOpenRequest
+{
+	const DocumentPageProvider* provider;
+	HWND editor; // null selects the current view
+	BOOL activate;
+	BOOL searchOtherView;
+	BOOL focus;
+	void* request;
+	// Called only for pages of this provider. A positive result reuses the tab,
+	// zero continues the search, and a negative result aborts opening.
+	int (*reuse)(void* request, void* page);
+	// On success the host owes exactly one release(), including failed opens.
+	void* (*create)(void* request, HWND editor);
+};
+
+struct DocumentPageApi
+{
+	void* host;
+	const PageEditorApi* editors;
+	const PageShortcutApi* shortcuts;
+	void* (*open)(void* host, const PageOpenRequest*, HWND* selectedWindow);
+	void (*updateTitle)(const DocumentPageProvider*, void* page);
+	int (*scaleX)(int);
+	int (*dpiY)();
+	BOOL (*darkMode)();
+	COLORREF (*mutedText)();
+	COLORREF (*hotBackground)();
+	COLORREF (*edge)();
+	COLORREF (*text)();
+	void (*themeTitleBar)(HWND);
+	BOOL (*permitsFocus)();
+	void* (*suppressActivation)();
+	void (*restoreActivation)(void*);
+};

@@ -517,7 +517,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	}
 
 	startupTrace("parameters.begin");
-	nppParameters.load();
+	if (doFunctionListExport || doPrintAndQuit || nppParameters.asNotepadStyle())
+		cmdLineParams._isNoSession = true;
+	nppParameters.load(cmdLineParams);
 	startupTrace("parameters.end");
 
 	NppGUI & nppGui = nppParameters.getNppGUI();
@@ -531,7 +533,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	{
 		isMultiInst = true;
 		doUpdateNpp = doUpdatePluginList = false;
-		cmdLineParams._isNoSession = true;
 	}
 
 	nppParameters.setFunctionListExportBoolean(doFunctionListExport);
@@ -542,18 +543,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	{
 		isMultiInst = true;
 		cmdLineParams._isNoTab = true;
-		cmdLineParams._isNoSession = true;
 	}
 
 	// override the settings if multiInst is choosen by user in the preference dialog
 	const NppGUI & nppGUI = nppParameters.getNppGUI();
 	if (nppGUI._multiInstSetting == multiInst)
-	{
 		isMultiInst = true;
-		// Only the first launch remembers the session
-		if (!TheFirstOne)
-			cmdLineParams._isNoSession = true;
-	}
 
 	generic_string quotFileName = TEXT("");
     // tell the running instance the FULL path to the new files to load

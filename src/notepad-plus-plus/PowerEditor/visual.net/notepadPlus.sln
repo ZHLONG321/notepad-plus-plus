@@ -10,6 +10,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Notepad++", "notepadPlus.vc
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "SciLexer", "..\..\scintilla\win32\SciLexer.vcxproj", "{FBE04237-9C7B-4973-9C60-505975998B39}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "GitWorkspace", "GitWorkspace.vcxproj", "{F370978B-C472-4B6C-B0AC-9C38435FA180}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|ARM64 = Debug|ARM64
@@ -44,6 +46,18 @@ Global
 		{FBE04237-9C7B-4973-9C60-505975998B39}.Release|Win32.Build.0 = Release|Win32
 		{FBE04237-9C7B-4973-9C60-505975998B39}.Release|x64.ActiveCfg = Release|x64
 		{FBE04237-9C7B-4973-9C60-505975998B39}.Release|x64.Build.0 = Release|x64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|ARM64.Build.0 = Debug|ARM64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|Win32.ActiveCfg = Debug|Win32
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|Win32.Build.0 = Debug|Win32
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|x64.ActiveCfg = Debug|x64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Debug|x64.Build.0 = Debug|x64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|ARM64.ActiveCfg = Release|ARM64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|ARM64.Build.0 = Release|ARM64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|Win32.ActiveCfg = Release|Win32
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|Win32.Build.0 = Release|Win32
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|x64.ActiveCfg = Release|x64
+		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

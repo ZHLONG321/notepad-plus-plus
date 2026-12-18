@@ -1,11 +1,12 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #pragma once
 
-#include "Parameters.h"
+#include "PluginHost.h"
 #include "menuCmdID.h"
-#include "resource.h"
+#include "Scintilla.h"
 #include <algorithm>
 #include <commctrl.h>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <cwctype>
@@ -208,21 +209,18 @@ namespace GitWorkspace
 		Find = 0xff00, Copy, Undo, Redo
 	};
 
-	struct KeyStroke
+	struct KeyStroke : PageShortcutKey
 	{
-		UINT key = 0;
-		bool control = false, alt = false, shift = false;
-		bool matches(const KeyCombo& combo) const {
-			return combo._key && key == combo._key && control == combo._isCtrl && alt == combo._isAlt && shift == combo._isShift;
-		}
 		static KeyStroke current(WPARAM key) {
-			return {static_cast<UINT>(key), GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_MENU) < 0, GetKeyState(VK_SHIFT) < 0};
+			return {{GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_MENU) < 0, GetKeyState(VK_SHIFT) < 0, static_cast<UINT>(key)}};
 		}
 	};
 
+	inline constexpr wchar_t shortcutModule[] = L"Git Workspace";
+
 	inline void registerShortcuts()
 	{
-		struct Entry { GitCommand command; const wchar_t* name; KeyCombo binding{}; };
+		struct Entry { GitCommand command; LPCWSTR name; PageShortcutKey binding{}; };
 		static constexpr Entry commands[]{
 			{GitCommand::OpenCommit, L"Open Commit", {true, false, false, 'K'}},
 			{GitCommand::CommitAndPush, L"Commit and Push", {true, true, false, 'K'}},
@@ -411,83 +409,66 @@ namespace GitWorkspace
 			{GitCommand::AddToIndex, L"Files - Git Add"},
 			{GitCommand::FileRevision, L"Compare with Revision"},
 		};
-		auto& list = NppParameters::getInstance().getPluginCommandList();
-		constexpr auto module = L"Git Workspace";
-		list.emplace_back(Shortcut(L"Open Folder...", false, false, false, 0), IDM_GIT_OPEN_FOLDER, module, static_cast<unsigned short>(0));
-		for (const auto& entry : commands) {
-			const auto& key = entry.binding;
-			const auto id = static_cast<unsigned short>(entry.command);
-			list.emplace_back(Shortcut(entry.name, key._isCtrl, key._isAlt, key._isShift, key._key),
-				48600 + id, module, id, PluginCmdShortcut::Scope::Page);
-		}
+		std::vector<PageShortcutEntry> entries;
+		entries.reserve(std::size(commands));
+		for (const auto& entry : commands)
+			entries.push_back({static_cast<WORD>(entry.command), entry.name, entry.binding});
+		static_cast<void>(pageHost->shortcuts->registerPageShortcuts(shortcutModule, entries.data(),
+			static_cast<UINT>(entries.size())));
 	}
 
-	// Read the live shortcut lists. The mapper can edit them while a workspace is open,
-	// and loading delayed plugins can reorder or reallocate the plugin list.
+	// Read the live shortcuts so changes in the mapper apply to open pages.
 	class Keymap
 	{
-		static const CommandShortcut* menuCommand(unsigned int id) {
-			for (const auto& command : NppParameters::getInstance().getUserShortcuts())
-				if (command.getID() == id) return &command;
-			return nullptr;
-		}
-
-		static const ScintillaKeyMap* editorCommand(GitCommand action) {
-			const unsigned int id = action == GitCommand::Copy ? SCI_COPY : action == GitCommand::Undo ? SCI_UNDO : SCI_REDO;
-			for (const auto& command : NppParameters::getInstance().getScintillaKeyList())
-				if (command.getScintillaKeyID() == id) return &command;
-			return nullptr;
+		static UINT editorCommand(GitCommand action) {
+			return action == GitCommand::Copy ? SCI_COPY : action == GitCommand::Undo ? SCI_UNDO : SCI_REDO;
 		}
 
 		static bool matchesEditor(GitCommand action, const KeyStroke& stroke) {
-			if (action == GitCommand::Find) {
-				const auto* find = menuCommand(IDM_SEARCH_FIND);
-				return find && stroke.matches(find->getKeyCombo());
-			}
-			if (const auto* command = editorCommand(action))
-				for (size_t i = 0; i < command->getSize(); ++i)
-					if (stroke.matches(command->getKeyComboByIndex(i))) return true;
-			return false;
+			if (action == GitCommand::Find)
+				return pageHost->shortcuts->matchesBinding(PageShortcutMenu, IDM_SEARCH_FIND, &stroke);
+			return pageHost->shortcuts->matchesBinding(PageShortcutEditor, editorCommand(action), &stroke);
 		}
 
 	public:
 		unsigned int hostCommand(const KeyStroke& stroke) const {
-			for (const auto& item : NppParameters::getInstance().getUserShortcuts()) {
-				if (!stroke.matches(item.getKeyCombo())) continue;
-				switch (item.getID()) {
-					case IDM_FILE_CLOSE: case IDM_FILE_SAVE: case IDM_FILE_SAVEALL:
-					case IDM_VIEW_TAB_NEXT: case IDM_VIEW_TAB_PREV: case IDC_NEXT_DOC: case IDC_PREV_DOC:
-						return item.getID();
-				}
-			}
-			return 0;
+			constexpr UINT ids[]{IDM_FILE_CLOSE, IDM_FILE_SAVE, IDM_FILE_SAVEALL, IDM_VIEW_TAB_NEXT,
+				IDM_VIEW_TAB_PREV, PageShortcutNextDocument, PageShortcutPreviousDocument};
+			return pageHost->shortcuts->matchMenuShortcut(&stroke, ids, static_cast<UINT>(std::size(ids)));
 		}
 
 		std::wstring caption(GitCommand action) const {
-			if (action == GitCommand::Find) {
-				if (const auto* find = menuCommand(IDM_SEARCH_FIND)) return find->toString();
-			} else if (action >= GitCommand::Copy) {
-				if (const auto* command = editorCommand(action)) return command->toString();
-			} else {
-				for (const auto& item : NppParameters::getInstance().getPluginCommandList())
-					if (item.isPageShortcut() && item.getInternalID() == static_cast<int>(action)) return item.toString();
-			}
-			return {};
+			const auto kind = action == GitCommand::Find ? PageShortcutMenu :
+				action >= GitCommand::Copy ? PageShortcutEditor : PageShortcutLocal;
+			const UINT id = action == GitCommand::Find ? IDM_SEARCH_FIND :
+				action >= GitCommand::Copy ? editorCommand(action) : static_cast<UINT>(action);
+			const auto getLabel = pageHost->shortcuts->getLabel;
+			const auto required = getLabel(kind, shortcutModule, id, nullptr, 0);
+			if (!required)
+				return {};
+			std::wstring label(required, L'\0');
+			getLabel(kind, shortcutModule, id, label.data(), required);
+			label.resize(required - 1);
+			return label;
 		}
 
 		bool startsShortcut(const KeyStroke& stroke) const {
-			for (const auto& item : NppParameters::getInstance().getPluginCommandList())
-				if (item.isPageShortcut() && stroke.matches(item.getKeyCombo())) return true;
-			return matchesEditor(GitCommand::Find, stroke) || matchesEditor(GitCommand::Copy, stroke);
+			return pageHost->shortcuts->matchPageShortcut(shortcutModule, &stroke, nullptr, 0) == 0 ||
+				matchesEditor(GitCommand::Find, stroke) || matchesEditor(GitCommand::Copy, stroke);
 		}
 
 		GitCommand action(const KeyStroke& stroke, const std::vector<GitCommand>& actions, bool repeated, bool& consumed) const {
 			// The caller puts actions for the focused control before workspace-wide ones.
-			auto best = actions.end();
-			for (const auto& item : NppParameters::getInstance().getPluginCommandList()) {
-				if (!item.isPageShortcut() || !stroke.matches(item.getKeyCombo())) continue;
-				best = std::find(actions.begin(), best, static_cast<GitCommand>(item.getInternalID()));
+			if (actions.empty()) {
+				consumed = false;
+				return GitCommand::None;
 			}
+			std::vector<UINT> ids;
+			ids.reserve(actions.size());
+			for (const auto action : actions)
+				ids.push_back(static_cast<UINT>(action));
+			auto best = actions.begin() + pageHost->shortcuts->matchPageShortcut(shortcutModule, &stroke, ids.data(),
+				static_cast<UINT>(ids.size()));
 			for (auto it = actions.begin(); it != best; ++it) {
 				if (*it >= GitCommand::Find && matchesEditor(*it, stroke)) { best = it; break; }
 			}

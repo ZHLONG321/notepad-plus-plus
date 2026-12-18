@@ -1260,6 +1260,8 @@ bool ShortcutMapper::findKeyConflicts(__inout_opt generic_string * const keyConf
 				{
 					if (!vShortcuts[itemIndex].isEnabled() || vShortcuts[itemIndex].isPageShortcut() != local)
 						continue;
+					if (local && generic_stricmp(vShortcuts[itemIndex].getModuleName(), vShortcuts[itemIndexToTest].getModuleName()) != 0)
+						continue;
 
 					if ((itemIndex == itemIndexToTest) && (gridState == static_cast<size_t>(_currentState))) //don't catch oneself
 						continue;

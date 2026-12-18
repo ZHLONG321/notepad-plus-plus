@@ -31,6 +31,7 @@
 #include "NppDarkMode.h"
 #include "StartupTrace.h"
 #include "StartupNoActivate.h"
+#include "MISC/PluginsManager/DocumentPageApi.h"
 #if defined(NPP_STARTUP_PROFILE_PROBE)
 #include <imm.h>
 #endif
@@ -135,14 +136,18 @@ LRESULT Notepad_plus_Window::runProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	{
 		if (message == WM_TIMER && wParam == _startupTimer)
 		{
-			if (_startupEditorPainted && !isEditorComposing() && ::GetTickCount() - _lastInputTick >= 250 &&
+			if (_startupEditorPainted && !isEditorComposing() &&
+				(_sessionTabsPresented || ::GetTickCount() - _lastInputTick >= 250) &&
 				!HIWORD(::GetQueueStatus(QS_INPUT | QS_PAINT)))
 				finishStartup(true);
 			return 0;
 		}
 		// These requests need the full owner. Process the original message only
 		// after completion, so borrowed COPYDATA/drop payloads remain valid.
-		if ((message == WM_COMMAND && !lParam) || message == NPPM_MENUCOMMAND || message == WM_CLOSE ||
+		const UINT command = message == NPPM_MENUCOMMAND ? static_cast<UINT>(lParam) : LOWORD(wParam);
+		const bool switchTab = _sessionTabsPresented && (command == IDM_VIEW_TAB_NEXT || command == IDM_VIEW_TAB_PREV ||
+			command == IDC_NEXT_DOC || command == IDC_PREV_DOC);
+		if ((!switchTab && ((message == WM_COMMAND && !lParam) || message == NPPM_MENUCOMMAND)) || message == WM_CLOSE ||
 			message == WM_QUERYENDSESSION || message == WM_COPYDATA || message == WM_DROPFILES ||
 			message == WM_CONTEXTMENU)
 			finishStartup();
@@ -224,6 +229,9 @@ int CharacterIs(TCHAR c, const TCHAR *any)
 
 LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+	// setInfo may run while incremental startup still presents only the editor.
+	if (message == NPPM_GETDOCUMENTPAGEAPI)
+		return wParam == DOCUMENT_PAGE_API_VERSION ? reinterpret_cast<LRESULT>(documentPageApi()) : 0;
 	if (_startupEditorOnly)
 	{
 		// Scintilla's legacy change/focus notifications are control messages,
@@ -2119,7 +2127,12 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 				//Sends WM_DESTROY, Notepad++ will end
 				if (message == WM_CLOSE)
+				{
+					// The close is committed. Allow an immediate relaunch even
+					// if plugin and process teardown take longer than expected.
+					nppParam.releaseSession();
 					::DestroyWindow(hwnd);
+				}
 
 				generic_string updaterFullPath = nppParam.getWingupFullPath();
 				if (!updaterFullPath.empty())
@@ -2153,6 +2166,7 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		case WM_DESTROY:
 		{
 			StartupTraceScope trace(L"shutdown.destroy");
+			nppParam.releaseSession(); // Also covers a confirmed WM_ENDSESSION.
 			killAllChildren();
 			::PostQuitMessage(0);
 			_pPublicInterface->gNppHWND = NULL;

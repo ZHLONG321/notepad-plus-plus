@@ -3,7 +3,6 @@
 
 #include "GitControls.h"
 #include "AsyncRead.h"
-#include "StartupNoActivate.h"
 #include <stdexcept>
 #include <commctrl.h>
 #include <imm.h>
@@ -103,8 +102,8 @@ namespace GitWorkspace
 
 		bool run(HWND owner, const std::wstring& title, int width, int height)
 		{
-			instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE));
-			font = Appearance::createFont(NppParameters::getInstance()._dpiManager.getDPIY());
+			instance = pluginInstance;
+			font = Appearance::createFont(pageHost->dpiY());
 			_title = title;
 			_width = width;
 			_height = height;
@@ -381,7 +380,7 @@ namespace GitWorkspace
 			Appearance::label(dc, rect, title + L"...", Appearance::text());
 		};
 		dialog.run(owner, title, 360, 102);
-		if (!error.empty()) throw std::runtime_error(WcharMbcsConvertor::getInstance().wchar2char(error.c_str(), CP_UTF8));
+		if (!error.empty()) throw std::runtime_error(wideToBytes(error, CP_UTF8));
 		return value;
 	}
 
@@ -495,7 +494,8 @@ namespace GitWorkspace
 		if (!prompt(owner, L"Find in Diff", L"", fields) || fields.front().second.empty()) return true;
 		findText = fields.front().second;
 		const auto cp = static_cast<UINT>(SendMessageW(control, SCI_GETCODEPAGE, 0, 0));
-		const auto* bytes = WcharMbcsConvertor::getInstance().wchar2char(findText.c_str(), cp);
+		const auto encoded = wideToBytes(findText, cp);
+		const auto* bytes = encoded.c_str();
 		const auto start = SendMessageW(control, SCI_GETSELECTIONEND, 0, 0);
 		const auto length = SendMessageW(control, SCI_GETLENGTH, 0, 0);
 		SendMessageW(control, SCI_SETTARGETRANGE, start, length);

@@ -58,7 +58,11 @@ struct PluginInfo
 	FuncItem *_funcItems = nullptr;
 	int _nbFuncItem = 0;
 	generic_string _moduleName;
+	generic_string _shortcutModule;
+	std::vector<PluginCmdShortcut> _pageShortcuts;
 	generic_string _funcName;
+	bool _usesDocumentPages = false;
+	const TCHAR* shortcutModule() const { return _shortcutModule.empty() ? _moduleName.c_str() : _shortcutModule.c_str(); }
 	bool _menuRegistered = false;
 };
 
@@ -129,6 +133,8 @@ public:
 
 	void disable() {_isDisabled = true;}
 	bool hasPlugins() {return (_pluginInfos.size()!= 0);}
+	size_t pluginCount() const { return _pluginInfos.size(); }
+	HMODULE pluginModule(size_t i) const { return i < _pluginInfos.size() ? _pluginInfos[i]->_hLib : nullptr; }
 
 	bool allocateCmdID(int numberRequired, int *start);
 	bool inDynamicRange(int id) { return _dynamicIDAlloc.isInRange(id); }
@@ -183,6 +189,9 @@ private:
 		_loadedDlls.push_back(LoadedDllInfo(fullPath, fn));
 	}
 };
+
+void setPluginInfoWithPageShortcuts(PluginInfo& plugin, const NppData& nppData,
+	const std::vector<PluginInfo*>& loaded, const std::vector<generic_string>& discovered);
 
 #define EXT_LEXER_DECL __stdcall
 

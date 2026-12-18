@@ -2239,6 +2239,11 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 			else
 			{
 				allSessionFilesLoaded = false;
+				session._hasUnopenedPages = true;
+				if (!shouldLoadFileBrowser) {
+					auto& pending = _unopenedPages[0];
+					pending.emplace_back(i + pending.size(), entry);
+				}
 				erasePageEntry(session._mainViewFiles, i, session._activeMainIndex, mainIndex2Update);
 			}
 			if (progress) { yieldToInput(); return false; }
@@ -2382,6 +2387,11 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 			else
 			{
 				allSessionFilesLoaded = false;
+				session._hasUnopenedPages = true;
+				if (!shouldLoadFileBrowser) {
+					auto& pending = _unopenedPages[1];
+					pending.emplace_back(k + pending.size(), entry);
+				}
 				erasePageEntry(session._subViewFiles, k, session._activeSubIndex, subIndex2Update);
 			}
 			if (progress) { yieldToInput(); return false; }
@@ -2632,7 +2642,7 @@ bool Notepad_plus::fileLoadSession(const TCHAR *fn)
 				isAllSuccessful = loadSession(session2Load, isSnapshotMode, shouldLoadFileBrowser);
 				result = true;
 			}
-			if (!isAllSuccessful)
+			if (!isAllSuccessful && !session2Load._hasUnopenedPages)
 				(NppParameters::getInstance()).writeSession(session2Load, sessionFileName.c_str());
 		}
 		if (result == false)

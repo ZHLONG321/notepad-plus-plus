@@ -63,33 +63,15 @@ SET(projIncludDir	../../scintilla/include/
 
 
 SET_SOURCE_FILES_PROPERTIES(
-	./GitWorkspace/GitRepository.cpp
-	./GitWorkspace/GitWorkspacePage.cpp
-	./GitWorkspace/GitChanges.cpp
-	./GitWorkspace/GitDrawing.cpp
-	./GitWorkspace/GitMergeDialog.cpp
-	./GitWorkspace/GitStashDialog.cpp
-	./GitWorkspace/GitHistoryDialog.cpp
-	./GitWorkspace/GitRemoteDialog.cpp
-	./GitWorkspace/GitBranchDialog.cpp
-	./GitWorkspace/GitDiffPage.cpp
 	./NppDocumentPage.cpp
+	./NppPageEditor.cpp
+	./NppPageShortcut.cpp
 	PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/std:c++17>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-std=c++17>")
-SET_PROPERTY(SOURCE ./GitWorkspace/GitWorkspacePage.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
 
 SET(src_files
-			./GitWorkspace/GitRepository.cpp
-			./GitWorkspace/GitWorkspacePage.cpp
-			./GitWorkspace/GitChanges.cpp
-			./GitWorkspace/GitDrawing.cpp
-			./GitWorkspace/GitMergeDialog.cpp
-			./GitWorkspace/GitStashDialog.cpp
-			./GitWorkspace/GitHistoryDialog.cpp
-			./GitWorkspace/GitRemoteDialog.cpp
-			./GitWorkspace/GitBranchDialog.cpp
-			./GitWorkspace/GitDiffPage.cpp
 			./NppDocumentPage.cpp
-			./MISC/Process/CapturedProcess.cpp
+			./NppPageEditor.cpp
+			./NppPageShortcut.cpp
 
 			./MISC/Common/verifySignedfile.cpp
 			./MISC/md5/md5Dlgs.cpp
@@ -293,6 +275,9 @@ SET(include_files
 			./menuCmdID.h
 			./MISC/Exception/MiniDumper.h
 			./Notepad_plus.h
+			./MISC/PluginsManager/DocumentPageApi.h
+			./MISC/PluginsManager/PageEditorApi.h
+			./MISC/PluginsManager/PageShortcutApi.h
 			./MISC/PluginsManager/Notepad_plus_msgs.h
 			./Notepad_plus_Window.h
 			./uchardet/nsBig5Prober.h
@@ -400,6 +385,7 @@ SET(rcFiles
 )
 
 IF (WIN32)
+	enable_language(RC)
 	SET(option WIN32)
 	SET(win32_LIBRARIES comctl32 shlwapi dbghelp version crypt32 wintrust sensapi wininet imm32 msimg32)
 if ( MSVC )
@@ -430,3 +416,12 @@ ADD_EXECUTABLE(notepad++ ${option} ${src_files} ${include_files} ${rcFiles})
 
 TARGET_LINK_LIBRARIES (notepad++ ${win32_LIBRARIES} ${SCILEXER_STATIC_LIBRARY})
 
+IF (WIN32)
+	if(CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
+		set(portable_runtime_dir "${CMAKE_CURRENT_SOURCE_DIR}/../bin64/portable")
+		set_target_properties(notepad++ PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${portable_runtime_dir}")
+	endif()
+	if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/GitWorkspace/CMakeLists.txt")
+		add_subdirectory(GitWorkspace)
+	endif()
+ENDIF (WIN32)

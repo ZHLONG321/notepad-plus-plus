@@ -500,7 +500,7 @@ public:
 		return (execute(SCI_GETCARETLINEVISIBLE) != 0);
 	};
 
-	void performGlobalStyles(bool preserveGitStyles = false);
+	void performGlobalStyles(bool preservePageStyles = false);
 	static void applyTextAppearance(HWND editor);
 
 	void expand(size_t& line, bool doExpand, bool force = false, int visLevels = 0, int level = -1);
@@ -603,7 +603,7 @@ public:
 			typeDoc == L_PHP || typeDoc == L_JS || typeDoc == L_JAVASCRIPT || typeDoc == L_MAKEFILE || typeDoc == L_ASN1);
 	};
 
-	void defineDocType(LangType typeDoc, bool preserveGitStyles = false);	//setup stylers for active document
+	void defineDocType(LangType typeDoc, bool preservePageStyles = false);	//setup stylers for active document
 
 	void addCustomWordChars();
 	void restoreDefaultWordChars();

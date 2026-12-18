@@ -71,7 +71,7 @@ public:
 	}
 	void onInputMessage(const MSG& msg) {
 		// Resolve configured application shortcuts before translating this key.
-		if (_startupTimer && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+		if (_startupTimer && !_sessionTabsPresented && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
 			((::GetKeyState(VK_CONTROL) & 0x8000) || (::GetKeyState(VK_MENU) & 0x8000)))
 			finishStartup();
 		if ((msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST) ||
@@ -135,6 +135,7 @@ private:
 	int prepareNextDelayedPlugin();
 	void notifyDelayedPluginReady(int index);
 	bool _editorFirstStartup = false;
+	bool _sessionTabsPresented = false;
 	UINT_PTR _startupTimer = 0;
 	bool _startupInProgress = false;
 	enum class StartupStage { core, session, catalogs, panels, finalize, done };

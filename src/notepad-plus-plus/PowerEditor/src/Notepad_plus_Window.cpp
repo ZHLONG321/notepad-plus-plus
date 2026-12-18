@@ -161,6 +161,26 @@ void Notepad_plus_Window::init(HINSTANCE hInst, HWND parent, const TCHAR *cmdLin
 			return;
 		_startupTimer = 0;
 	}
+	// The full UI already exists after WM_CREATE. Publish saved tab labels
+	// before reading files, creating plugin views or running READY handlers.
+	const auto& session = nppParams.getSession();
+	if (!_editorFirstStartup && !_isPrelaunch && !nppParams.doFunctionListExport() &&
+		!nppParams.doPrintAndExit() && nppGUI._rememberLastSession &&
+		!cmdLineParams->_isNoSession && (session.nbMainFiles() || session.nbSubFiles()))
+	{
+		finishStartup(true); // apply the normal menu, toolbar and tab settings
+		if (_notepad_plus_plus_core.prepareSessionTabs())
+		{
+			if (!cmdLineParams->_noActivate) noActivate.finish();
+			_sessionTabsPresented = true;
+			presentStartupWindow(false);
+			_startupEditorPainted = true;
+			_startupTimer = reinterpret_cast<UINT_PTR>(this) + 1;
+			if (::SetTimer(_hSelf, _startupTimer, USER_TIMER_MINIMUM, nullptr))
+				return;
+			_startupTimer = 0;
+		}
+	}
 	// finishStartup owns its activation guard. Release the creation guard so
 	// a normal full-window launch can activate when that inner guard finishes.
 	noActivate.finish();
@@ -169,13 +189,17 @@ void Notepad_plus_Window::init(HINSTANCE hInst, HWND parent, const TCHAR *cmdLin
 
 void Notepad_plus_Window::finishStartup(bool incremental)
 {
-	if (_startupInProgress || _startupStage == StartupStage::done)
+	if (_startupInProgress || _notepad_plus_plus_core._restoringTab || _startupStage == StartupStage::done)
 		return;
 	_startupInProgress = true;
 	struct ResetBusy { bool& busy; ~ResetBusy() { busy = false; } } resetBusy{_startupInProgress};
 	if (_startupStage == StartupStage::core)
 		startupTrace("startup.completion.begin");
-	StartupNoActivate noActivate(true);
+	// A visible, focused session must be able to hand focus from its
+	// loading surface to the real editor. Never activate a background owner.
+	const bool interactiveStep = _sessionTabsPresented && _startupStage == StartupStage::session &&
+		!_startupNoActivate && ::GetActiveWindow() == _hSelf && ::GetForegroundWindow() == _hSelf;
+	StartupNoActivate noActivate(!interactiveStep);
 	CmdLineParams* cmdLineParams = &_startupParams;
 	const TCHAR* cmdLine = _startupCommandLine.c_str();
 	time_t timestampBegin = _startupTimestamp;
@@ -227,7 +251,12 @@ void Notepad_plus_Window::finishStartup(bool incremental)
 	{
 		if (nppGUI._rememberLastSession && !nppGUI._isCmdlineNosessionActivated)
 		{
-			if (_notepad_plus_plus_core._startupDocument != BUFFER_INVALID)
+			if (_sessionTabsPresented)
+			{
+				while (!_notepad_plus_plus_core.restoreNextTab(!incremental))
+					if (incremental) return;
+			}
+			else if (_notepad_plus_plus_core._startupDocument != BUFFER_INVALID)
 			{
 				bool complete;
 				do
@@ -359,7 +388,7 @@ void Notepad_plus_Window::finishStartup(bool incremental)
 	DWORD foregroundProcess = 0;
 	::GetWindowThreadProcessId(::GetForegroundWindow(), &foregroundProcess);
 	const bool activateAtCompletion = !cmdLineParams->_noActivate &&
-		(!_editorFirstStartup || !::IsWindowVisible(_hSelf) ||
+		((!_editorFirstStartup && !_sessionTabsPresented) ||
 			foregroundProcess == ::GetCurrentProcessId());
 	startupTrace(activateAtCompletion ? "startup.completion.activation.allowed" :
 		"startup.completion.activation.suppressed");
@@ -385,11 +414,14 @@ void Notepad_plus_Window::finishStartup(bool incremental)
 	}
 	else if (!cmdLineParams->_isPreLaunch)
 	{
-		if (_editorFirstStartup && ::IsWindowVisible(_hSelf))
+		if (_sessionTabsPresented || (_editorFirstStartup && ::IsWindowVisible(_hSelf)))
 		{
-			_notepad_plus_plus_core.commitStartupLayout();
-			::RedrawWindow(_hSelf, nullptr, nullptr,
-				RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+			if (::IsWindowVisible(_hSelf) && !::IsIconic(_hSelf))
+			{
+				_notepad_plus_plus_core.commitStartupLayout();
+				::RedrawWindow(_hSelf, nullptr, nullptr,
+					RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+			}
 		}
 		else
 			presentStartupWindow(false);
@@ -401,7 +433,8 @@ void Notepad_plus_Window::finishStartup(bool incremental)
 		_notepad_plus_plus_core._pTrayIco->doTrayIcon(ADD);
 	}
 	startupTrace("window.shown");
-	if (activateAtCompletion)
+	if (activateAtCompletion && (!_sessionTabsPresented ||
+		(::GetForegroundWindow() == _hSelf && (!::GetFocus() || ::GetFocus() == _hSelf))))
 		::SendMessage(_hSelf, WM_ACTIVATE, WA_ACTIVE, 0);
 
 	// Notify plugins that Notepad++ is ready

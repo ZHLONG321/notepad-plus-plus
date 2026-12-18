@@ -16,13 +16,18 @@
 #pragma once
 #include <mutex>
 #include <memory>
+#include <atomic>
+#include <cstdio>
 #include "DocumentPage.h"
+#include "MISC/PluginsManager/PageEditorApi.h"
 
 #include "Utf8_16.h"
 
 
 
+class ILoader;
 class Notepad_plus;
+class WcharMbcsConvertor;
 class Buffer;
 typedef Buffer* BufferID;	//each buffer has unique ID by which it can be retrieved
 #define BUFFER_INVALID	reinterpret_cast<BufferID>(0)
@@ -86,6 +91,11 @@ public:
 	void addBufferReference(BufferID id, ScintillaEditView * identifer);	//called by Scintilla etc indirectly
 
 	BufferID loadFile(const TCHAR * filename, Document doc = NULL, int encoding = -1, const TCHAR *backupFileName = NULL, FILETIME fileNameTimestamp = {});	//ID == BUFFER_INVALID on failure. If Doc == NULL, a new file is created, otherwise data is loaded in given document
+	// Session reads have one detached document in flight. Call these from the UI thread.
+	bool beginSessionRead(const wchar_t* filename, int encoding, const wchar_t* backupFileName, FILETIME fileNameTimestamp);
+	bool sessionReadReady() const;
+	BufferID takeSessionRead();
+	void discardSessionRead();
 	BufferID newEmptyDocument();
 	//create Buffer from existing Scintilla, used from new Scintillas. If dontIncrease = true, then the new document number isnt increased afterwards.
 	//usefull for temporary but neccesary docs
@@ -95,7 +105,6 @@ public:
 	BufferID getBufferFromName(const TCHAR* name, bool includeHidden = false);
 	BufferID getBufferFromDocument(Document doc);
 
-	void setLoadedBufferEncodingAndEol(Buffer* buf, const Utf8_16_Read& UnicodeConvertor, int encoding, EolType bkformat);
 	bool reloadBuffer(BufferID id);
 	bool reloadBufferDeferred(BufferID id);
 	SavingStatus saveBuffer(BufferID id, const TCHAR* filename, bool isCopy = false);
@@ -118,11 +127,13 @@ private:
 	struct LoadedFileFormat {
 		LoadedFileFormat() = default;
 		LangType _language = L_TEXT;
-		int _encoding = 0;
-		EolType _eolFormat = EolType::osdefault;
+		int _encoding = -1;
+		UniMode _unicodeMode = uni8Bit;
+		EolType _eolFormat = EolType::unknown;
 	};
 
-	FileManager() = default;
+	struct SessionRead;
+	FileManager();
 	~FileManager();
 
 	// No copy ctor and assignment
@@ -133,15 +144,21 @@ private:
 	FileManager(FileManager&&) = delete;
 	FileManager& operator=(FileManager&&) = delete;
 
-	int detectCodepage(char* buf, size_t len);
-	bool loadFileData(Document& doc, const TCHAR* filename, char* buffer, Utf8_16_Read* UnicodeConvertor, LoadedFileFormat& fileFormat, bool detached = false);
-	LangType detectLanguageFromTextBegining(const unsigned char *data, size_t dataLen);
+	bool loadFileData(Document& doc, const TCHAR* filename, LoadedFileFormat& fileFormat, bool detached = false);
+	static bool readFileBlocks(FILE* fp, LoadedFileFormat& fileFormat, WcharMbcsConvertor& mbcsConvertor,
+		bool detectEncoding, ScintillaEditView* view, ILoader* loader, const std::atomic<bool>* cancelled = nullptr);
+	static void applyDefaultFileFormat(LoadedFileFormat& fileFormat, unsigned __int64 fileSize);
+	static void setLoadedBufferEncodingAndEol(Buffer* buf, const LoadedFileFormat& fileFormat);
+	void finishLoadedDocument(Document doc, int encoding, bool detached, bool readOnly);
+	BufferID registerLoadedFile(Document doc, const TCHAR* fullpath, const TCHAR* backupFileName, FILETIME fileNameTimestamp);
+	void applyNewBufferFormat(Buffer* buffer, const LoadedFileFormat& fileFormat);
 
 
 private:
 	Notepad_plus* _pNotepadPlus = nullptr;
 	ScintillaEditView* _pscratchTilla = nullptr;
 	Document _scratchDocDefault;
+	std::unique_ptr<SessionRead> _sessionRead;
 	std::vector<Buffer*> _buffers;
 	BufferID _nextBufferID = 0;
 	size_t _nbBufs = 0;
@@ -161,6 +178,7 @@ public:
 	//The entire lifetime if the buffer, the Document has reference count of _atleast_ one
 	//Destructor makes sure its purged
 	Buffer(FileManager * pManager, BufferID id, Document doc, DocFileStatus type, const TCHAR *fileName);
+	~Buffer();
 
 	// this method 1. copies the file name
 	//             2. determinates the language from the ext of file name
@@ -174,12 +192,14 @@ public:
 	const TCHAR * getFileName() const { return _fileName; }
 
 	BufferID getID() const { return _id; }
-	static constexpr int gitMargin = 3;
-	void setGitAnnotations(std::vector<std::pair<std::string, std::string>> lines);
-	void syncGitMargin(ScintillaEditView& view) const;
-	const std::string* gitRevision(size_t line) const {
-		return line < _gitRevisions.size() ? &_gitRevisions[line] : nullptr;
+	static constexpr int pageMargin = 3;
+	bool setPageMargin(const char* const* labels, size_t count, PageMarginCallback callback, void* context);
+	void clearPageMargin();
+	bool hasPageMargin(PageMarginCallback callback = nullptr) const {
+		return _pageMarginCallback && (!callback || _pageMarginCallback == callback);
 	}
+	void syncPageMargin(ScintillaEditView& view) const;
+	bool pageMarginContextMenu(HWND editor, size_t line) const;
 
 	DocumentPage* page() const { return _page.get(); }
 	std::weak_ptr<DocumentPage> pageHandle() const { return _page; }
@@ -412,8 +432,9 @@ private:
 	BufferID _id = nullptr;
 
 	//document properties
-	std::vector<std::string> _gitRevisions;
-	int _gitMarginWidth = 0;
+	PageMarginCallback _pageMarginCallback = nullptr;
+	void* _pageMarginContext = nullptr;
+	int _pageMarginWidth = 0;
 	std::shared_ptr<DocumentPage> _page;
 	Document _doc;	//invariable
 	LangType _lang;

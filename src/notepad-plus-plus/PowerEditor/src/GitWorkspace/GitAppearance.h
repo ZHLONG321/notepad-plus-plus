@@ -1,7 +1,7 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #pragma once
 
-#include "NppDarkMode.h"
+#include "PluginHost.h"
 #include <commctrl.h>
 #include <string>
 

@@ -229,16 +229,13 @@ public:
     void loadLastSession();
 	bool loadSession(Session & session, bool isSnapshotMode = false, bool shouldLoadFileBrowser = false);
 	void commitStartupLayout();
-	BufferID openGitWorkspace(const generic_string& folder, int view, bool activate = true,
-		const generic_string& base = {}, const generic_string& target = {});
-	BufferID openGitDiff(GitWorkspace::DiffSelection selection, int view, bool activate = true,
-		const std::vector<PageFileState>& restore = {}, PageFocusTarget origin = {});
+	const struct DocumentPageApi* documentPageApi();
+	BufferID openDocumentPage(const struct PageOpenRequest& request, HWND* selected);
 	void restorePageFocus(const PageFocusTarget& target);
 	BufferID restoreDocumentPage(const sessionFileInfo& info, int view, bool snapshot);
 	void notifyPageDocuments(Buffer* buffer, int mask);
 	void closePagesForDocument(Buffer* buffer);
 	bool confirmPageClose(BufferID page, bool snapshot, bool& noSaveToAll, bool& saveToAll, std::unordered_set<BufferID>& checked);
-	void chooseGitWorkspace();
 	bool translatePageMessage(MSG& message) const;
 
 	void prepareBufferChangedDialog(Buffer * buffer);
@@ -304,6 +301,18 @@ private:
 		std::vector<BufferID> mainBuffers;
 		std::vector<BufferID> subBuffers;
 	};
+	// Retain records whose provider was unavailable. Their fallback files
+	// remain accessible through ordinary file tabs.
+	std::vector<std::pair<size_t, sessionFileInfo>> _unopenedPages[2];
+	class SessionTab;
+	std::vector<std::shared_ptr<SessionTab>> _sessionTabs;
+	std::shared_ptr<SessionTab> _sessionRead;
+	bool _openingSessionPage = false;
+	bool _restoringTab = false;
+	bool prepareSessionTabs();
+	BufferID resolvePendingClose(BufferID id);
+	bool restoreNextTab(bool wait);
+	void finishSessionTab(const std::shared_ptr<SessionTab>& tab, BufferID actual, bool newlyRead);
 	Session _startupSession;
 	SessionRestoreProgress _startupSessionProgress;
 	bool restoreStartupSession();

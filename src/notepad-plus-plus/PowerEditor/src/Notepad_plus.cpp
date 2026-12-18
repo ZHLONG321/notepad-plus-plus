@@ -4423,7 +4423,8 @@ void Notepad_plus::docGotoAnotherEditView(FileTransferMode mode)
 
 	//First put the doc in the other view if not present (if it is, activate it).
 	//Then if needed close in the original tab
-	BufferID current = _pEditView->getCurrentBufferID();
+	BufferID current = resolvePendingClose(_pEditView->getCurrentBufferID());
+	if (!current || current != _pEditView->getCurrentBufferID()) return;
 	int viewToGo = otherView();
 	int indexFound = _pNonDocTab->getIndexByBuffer(current);
 	if (indexFound != -1)	//activate it
@@ -5873,6 +5874,10 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 
 			if (buf->page())
 			{
+				if (auto saved = buf->page()->pendingSession()) {
+					viewFiles->push_back(*saved);
+					continue;
+				}
 				sessionFileInfo pageInfo(buf->page()->identity());
 				pageInfo._pageType = buf->page()->type();
 				for (auto document : buf->page()->documents()) {
@@ -5916,6 +5921,15 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 				sfi._foldStates = buf->getHeaderLineState(editView);
 			}
 			viewFiles->push_back(sfi);
+		}
+		if (includUntitledDoc) {
+			auto& files = k == 0 ? session._mainViewFiles : session._subViewFiles;
+			auto& active = k == 0 ? session._activeMainIndex : session._activeSubIndex;
+			for (const auto& pending : _unopenedPages[k]) {
+				const auto position = (std::min)(pending.first, files.size());
+				if (position <= active && active < files.size()) ++active;
+				files.insert(files.begin() + position, pending.second);
+			}
 		}
 	}
 	_invisibleEditView.execute(SCI_SETDOCPOINTER, 0, oldDoc);
@@ -6220,6 +6234,7 @@ void Notepad_plus::notifyBufferActivated(BufferID bufid, int view)
 	::InvalidateRect(_mainDocTab.getHSelf(), NULL, FALSE);
 	::InvalidateRect(_subDocTab.getHSelf(), NULL, FALSE);
 	startupTrace("end", L"activation.chrome");
+	if (buf->page() && buf->page()->pendingSession()) return;
 
 	SCNotification scnN;
 	scnN.nmhdr.code = NPPN_BUFFERACTIVATED;
