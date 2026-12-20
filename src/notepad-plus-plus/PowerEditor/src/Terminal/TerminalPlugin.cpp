@@ -11,6 +11,7 @@
 #include "Profiles.h"
 #include "Pty.h"
 #include "TerminalView.h"
+#include "TerminalAppearance.h"
 #include "Diagnostics.h"
 
 namespace
@@ -36,6 +37,36 @@ HWND currentEditor()
 	int side = 0;
 	SendMessageW(owner(), NPPM_GETCURRENTSCINTILLA, 0, reinterpret_cast<LPARAM>(&side));
 	return side == 1 ? npp._scintillaSecondHandle : npp._scintillaMainHandle;
+}
+
+TerminalAppearance editorAppearance(HWND editor)
+{
+	const auto style = [editor](UINT msg) {
+		return SendMessageW(editor,msg,STYLE_DEFAULT,0);
+	};
+	const auto length = style(SCI_STYLEGETFONT);
+	wstring face;
+	if (length > 0) {
+		std::string utf8(static_cast<size_t>(length)+1, '\0');
+		SendMessageW(editor,SCI_STYLEGETFONT,STYLE_DEFAULT,reinterpret_cast<LPARAM>(utf8.data()));
+		face.resize(static_cast<size_t>(length));
+		const auto count = MultiByteToWideChar(CP_UTF8,0,utf8.data(),static_cast<int>(length),
+			face.data(),static_cast<int>(face.size()));
+		face.resize(count);
+	}
+	BYTE quality = DEFAULT_QUALITY;
+	switch (SendMessageW(editor,SCI_GETFONTQUALITY,0,0)) {
+	case SC_EFF_QUALITY_NON_ANTIALIASED: quality = NONANTIALIASED_QUALITY; break;
+	case SC_EFF_QUALITY_ANTIALIASED: quality = ANTIALIASED_QUALITY; break;
+	case SC_EFF_QUALITY_LCD_OPTIMIZED: quality = CLEARTYPE_QUALITY; break;
+	}
+	// Scintilla applies zoom in points and floors the result at two points.
+	const auto zoom = static_cast<int>(SendMessageW(editor,SCI_GETZOOM,0,0));
+	const auto size = static_cast<int>(style(SCI_STYLEGETSIZEFRACTIONAL)) + zoom * SC_FONT_SIZE_MULTIPLIER;
+	return {host->darkMode()!=FALSE,std::move(face),std::max(2*SC_FONT_SIZE_MULTIPLIER,size),
+		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTFOREGROUNDCOLOR,0,0)),
+		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR,0,0)),
+		quality,style(SCI_STYLEGETBOLD)!=0,style(SCI_STYLEGETITALIC)!=0};
 }
 
 const wstring& configPath()
@@ -99,7 +130,14 @@ struct Pane
 {
 	std::weak_ptr<Tab> tab;
 	HWND editor{}, window{};
+	TerminalAppearance appearance{};
 	std::unique_ptr<TerminalView> view;
+	void applyAppearance()
+	{
+		appearance = editorAppearance(editor);
+		if (view) view->theme(appearance);
+		if (window) InvalidateRect(window,nullptr,FALSE);
+	}
 	std::shared_ptr<PaneDiagnosticCounters> diagnostics;
 	bool ready = false, writing = false, resolving = true;
 	int cols = 80, rows = 24;
@@ -227,6 +265,7 @@ struct Tab : std::enable_shared_from_this<Tab>
 		if (!pane) {
 			auto item = std::make_unique<Pane>();
 			item->editor = editor;
+			item->applyAppearance();
 			item->tab = shared_from_this();
 			item->window = CreateWindowExW(WS_EX_CONTROLPARENT,L"STATIC",L"",WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
 				0,0,0,0,parent,nullptr,module,nullptr);
@@ -250,6 +289,8 @@ struct Tab : std::enable_shared_from_this<Tab>
 			// Native move adds the destination before detaching the source.
 			// Defer terminal creation until that transaction and layout finish.
 			PostMessageW(pane->window,createViewMessage,0,0);
+		} else {
+			pane->applyAppearance();
 		}
 		return pane->window;
 	}
@@ -268,6 +309,7 @@ struct Tab : std::enable_shared_from_this<Tab>
 				const bool focus = contains(other->editor,GetFocus());
 				if (other->diagnostics) other->diagnostics->present.set(0);
 				pane->editor = other->editor;
+				pane->applyAppearance();
 				pane->updateDiagnosticSide();
 				SetWindowPos(pane->window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW|SWP_NOACTIVATE);
 				pane->view->visible(true);
@@ -372,7 +414,7 @@ void Pane::initialize()
 		}
 		if (this == primary) session->pty->input(std::move(bytes));
 	};
-	view = std::make_unique<TerminalView>(window,host->darkMode()!=FALSE,p->profile->ssh,
+	view = std::make_unique<TerminalView>(window,appearance,p->profile->ssh,
 		p->profile->copyOnSelect,p->profile->middlePaste,std::move(events),diagnostics);
 	layout();
 	ShowWindow(view->window(),SW_SHOWNA);
@@ -394,12 +436,12 @@ LRESULT CALLBACK Pane::proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWOR
 		HDC dc = BeginPaint(hwnd,&ps);
 		RECT area{};
 		GetClientRect(hwnd,&area);
-		const auto background = host->darkMode() ? RGB(32,32,32) : GetSysColor(COLOR_WINDOW);
+		const auto background = pane.appearance.background;
 		SetDCBrushColor(dc,background);
 		FillRect(dc,&area,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 		if (auto session = pane.tab.lock(); session && !pane.resolving && !session->profile) {
 			SetBkMode(dc,TRANSPARENT);
-			SetTextColor(dc,host->darkMode() ? RGB(230,230,230) : GetSysColor(COLOR_WINDOWTEXT));
+			SetTextColor(dc,pane.appearance.foreground);
 			DrawTextW(dc,L"Terminal profile unavailable. Check Plugins > Terminal > Terminal Settings.",-1,&area,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 		}
 		EndPaint(hwnd,&ps);
@@ -564,10 +606,7 @@ const DocumentPageProvider& provider()
 		},
 		[](void* token){
 			auto page = retain(token);
-			for (auto& pane : page->panes) {
-				if (pane->view) pane->view->theme(host->darkMode()!=FALSE);
-				InvalidateRect(pane->window,nullptr,FALSE);
-			}
+			for (auto& pane : page->panes) pane->applyAppearance();
 		},
 		[](void* token,HWND editor,int)->HWND { auto pane=retain(token)->find(editor); return pane ? pane->window : nullptr; },
 		[](void*)->PageReturnFocus { return {}; },
@@ -618,17 +657,17 @@ void renameSession(const TabPtr& tab)
 struct Popup
 {
 	HMENU menu = CreatePopupMenu();
-	~Popup() { DestroyMenu(menu); }
-	void add(UINT id,const wstring& text,bool checked=false)
+	~Popup() { if (menu) DestroyMenu(menu); }
+	static void append(HMENU target,UINT id,const wstring& text,bool checked=false)
 	{
 		wstring label;
 		for (auto ch : text) {
 			if (ch == L'&') label += L'&';
 			label += ch;
 		}
-		AppendMenuW(menu,MF_STRING | (checked ? MF_CHECKED : 0),id,label.c_str());
+		AppendMenuW(target,MF_STRING | (checked ? MF_CHECKED : 0),id,label.c_str());
 	}
-	void separator() { AppendMenuW(menu,MF_SEPARATOR,0,nullptr); }
+
 	UINT choose()
 	{
 		HWND area = currentEditor();
@@ -650,24 +689,119 @@ void newSsh()
 {
 	if (auto profile = profiles().newSsh(owner())) launch(*profile);
 }
+// The keyboard menu uses local command numbers. The attached submenu uses
+// IDs allocated by Notepad++ so selections cannot run another plugin's command.
+template<class CommandId>
+void populateProfiles(HMENU menu,const std::vector<Profile>& all,CommandId id)
+{
+	bool local = false;
+	for (size_t i=0; i<all.size(); ++i) {
+		if (all[i].ssh) continue;
+		Popup::append(menu,id(i+1),all[i].name);
+		local = true;
+	}
+	if (local) AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+	Popup::append(menu,id(0),L"New SSH Session...");
+	for (size_t i=0; i<all.size(); ++i)
+		if (all[i].ssh) Popup::append(menu,id(i+1),all[i].name);
+}
+
+void chooseProfile(const std::vector<Profile>& all,size_t index)
+{
+	if (!index) newSsh();
+	else if (index<=all.size()) {
+		// Re-entering the host can rebuild the menu while opening a page.
+		const auto selected = all[index-1];
+		launch(selected);
+	}
+}
+
 void menu()
 {
 	const auto all = profiles().list();
 	Popup popup;
+	// Only the standalone keyboard popup includes the settings commands.
 	constexpr UINT newSshItem = 1, terminalSettingsItem = 2, sshSettingsItem = 3, firstProfileItem = 4;
-	for (size_t i=0; i<all.size(); ++i)
-		if (!all[i].ssh) popup.add(firstProfileItem+static_cast<UINT>(i),all[i].name);
-	popup.separator();
-	popup.add(newSshItem,L"New SSH Session...");
-	for (size_t i=0; i<all.size(); ++i)
-		if (all[i].ssh) popup.add(firstProfileItem+static_cast<UINT>(i),all[i].name);
-	popup.separator();
-	popup.add(terminalSettingsItem,L"Terminal Settings...");
-	popup.add(sshSettingsItem,L"SSH Configurations...");
+	populateProfiles(popup.menu,all,[](size_t index) {
+		return index ? firstProfileItem + static_cast<UINT>(index-1) : newSshItem;
+	});
+	AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
+	Popup::append(popup.menu,terminalSettingsItem,L"Terminal Settings...");
+	Popup::append(popup.menu,sshSettingsItem,L"SSH Configurations...");
 	const auto id = popup.choose();
-	if (id == newSshItem) newSsh();
-	else if (id == terminalSettingsItem || id == sshSettingsItem) profiles().settings(owner(),id == sshSettingsItem);
-	else if (id >= firstProfileItem && id-firstProfileItem < all.size()) launch(all[id-firstProfileItem]);
+	if (id == terminalSettingsItem || id == sshSettingsItem)
+		profiles().settings(owner(),id == sshSettingsItem);
+	else if (id == newSshItem) chooseProfile(all,0);
+	else if (id >= firstProfileItem) chooseProfile(all,id-firstProfileItem+1);
+}
+
+struct ProfileSubmenu
+{
+	HMENU handle{};
+	std::vector<UINT> ids;
+	std::vector<Profile> entries;
+
+	void refresh()
+	{
+		entries.clear();
+		while (GetMenuItemCount(handle)>0)
+			if (!RemoveMenu(handle,0,MF_BYPOSITION)) return;
+
+		auto all = profiles().list();
+		// The host never recycles IDs. Only allocate the additional slots
+		// needed when the largest observed profile list grows.
+		const size_t count = all.size()+1;
+		if (count>ids.size()) {
+			int first = 0;
+			const size_t extra = count-ids.size();
+			ids.reserve(count);
+			if (!SendMessageW(owner(),NPPM_ALLOCATECMDID,extra,reinterpret_cast<LPARAM>(&first))) {
+				AppendMenuW(handle,MF_GRAYED,0,L"No menu command IDs available");
+				return;
+			}
+			for (size_t i=0; i<extra; ++i) ids.push_back(static_cast<UINT>(first)+static_cast<UINT>(i));
+		}
+		entries = std::move(all);
+		populateProfiles(handle,entries,[this](size_t index) { return ids[index]; });
+	}
+
+	void select(UINT id) const
+	{
+		const auto item = std::find(ids.begin(),ids.end(),id);
+		if (item==ids.end()) return;
+		const auto index = static_cast<size_t>(item-ids.begin());
+		chooseProfile(entries,index);
+	}
+};
+ProfileSubmenu profileSubmenu;
+
+LRESULT CALLBACK profileMenuProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR)
+{
+	if (msg==WM_INITMENUPOPUP && profileSubmenu.handle && reinterpret_cast<HMENU>(wp)==profileSubmenu.handle)
+		command([] { profileSubmenu.refresh(); });
+	else if (msg==WM_NCDESTROY)
+		RemoveWindowSubclass(hwnd,profileMenuProc,id);
+	return DefSubclassProc(hwnd,msg,wp,lp);
+}
+
+void attachProfiles(UINT commandId)
+{
+	if (!commandId || profileSubmenu.handle) return;
+	const auto plugins = reinterpret_cast<HMENU>(SendMessageW(owner(),NPPM_GETMENUHANDLE,NPPPLUGINMENU,0));
+	if (!plugins) return;
+	Popup popup;
+	if (!popup.menu || !SetWindowSubclass(owner(),profileMenuProc,1,0)) return;
+	MENUITEMINFOW item{sizeof(item)};
+	item.fMask = MIIM_SUBMENU | MIIM_ID;
+	item.wID = commandId;
+	item.hSubMenu = popup.menu;
+	if (!SetMenuItemInfoW(plugins,commandId,FALSE,&item)) {
+		RemoveWindowSubclass(owner(),profileMenuProc,1);
+		return;
+	}
+	// The parent menu now owns the child. Keep the original command ID
+	// for Shortcut Mapper and keyboard invocation.
+	profileSubmenu.handle = std::exchange(popup.menu,nullptr);
 }
 
 int position(void* buffer,int preferredView)
@@ -756,7 +890,7 @@ void chooseTab(UINT action)
 	if (action==Next || action==Previous) selectTab(list[(index + (action==Next ? 1 : count-1)) % count]);
 	else {
 		Popup popup;
-		for (size_t i=0; i<count; ++i) popup.add(static_cast<UINT>(i+1),list[i]->saved.title,index==i);
+		for (size_t i=0; i<count; ++i) Popup::append(popup.menu,static_cast<UINT>(i+1),list[i]->saved.title,index==i);
 		const UINT choice=popup.choose();
 		if (choice && choice<=count) selectTab(list[choice-1]);
 	}
@@ -799,7 +933,7 @@ void runAction(UINT action)
 
 ShortcutKey activateKey{false,true,false,VK_F12};
 // Positions in this table are persisted as the plugin command internal IDs.
-constexpr size_t renameCommandIndex = 5, switchCommandIndex = 6;
+constexpr size_t profileCommandIndex = 2, renameCommandIndex = 5, switchCommandIndex = 6;
 FuncItem commands[] = {
 	{L"Toggle Terminal / Editor", []{ command(toggleTerminal); },0,false,&activateKey},
 	{L"New Local Terminal", []{ command([]{ launch(profiles().defaultLocal()); }); }},
@@ -835,7 +969,17 @@ void trackTerminalMenu(const SCNotification& notification)
 {
 	if (!host || stopping) return;
 	switch (notification.nmhdr.code) {
+	case SCN_ZOOM:
+		for (const auto& ref : tabs) {
+			if (auto tab = ref.lock()) {
+				if (auto pane = tab->find(static_cast<HWND>(notification.nmhdr.hwndFrom)); pane && IsWindowVisible(pane->window))
+					pane->applyAppearance();
+			}
+		}
+		break;
 	case NPPN_READY:
+		attachProfiles(commands[profileCommandIndex]._cmdID);
+		[[fallthrough]];
 	case NPPN_BUFFERACTIVATED:
 		if (!changingTerminalPage) {
 			rememberCurrentPage();
@@ -935,8 +1079,17 @@ extern "C" void beNotified(SCNotification* notification)
 		}
 	} else if (notification->nmhdr.code==NPPN_SHUTDOWN && !stopping) {
 		stopping=true;
+		if (profileSubmenu.handle) {
+			RemoveWindowSubclass(owner(),profileMenuProc,1);
+			profileSubmenu = {};
+		}
 		const auto pending=tabs;
 		for (auto& ref : pending) if (auto tab=ref.lock()) tab->shutdown();
 	}
 }
-extern "C" LRESULT messageProc(UINT,WPARAM,LPARAM) { return TRUE; }
+extern "C" LRESULT messageProc(UINT message,WPARAM wp,LPARAM)
+{
+	if (message==WM_COMMAND && profileSubmenu.handle && !stopping)
+		command([&] { profileSubmenu.select(LOWORD(wp)); });
+	return TRUE;
+}

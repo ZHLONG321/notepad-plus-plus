@@ -1,5 +1,6 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "TerminalScreen.h"
+#include "TerminalAppearance.h"
 
 #include <algorithm>
 #include <array>
@@ -15,16 +16,6 @@ namespace
 constexpr size_t historyLimit = 10000;
 constexpr size_t pasteChunk = 4096;
 constexpr uint32_t wideContinuation = UINT32_MAX;
-
-COLORREF foreground(bool dark)
-{
-    return dark ? RGB(221, 221, 221) : RGB(34, 34, 34);
-}
-
-COLORREF background(bool dark)
-{
-    return dark ? RGB(30, 30, 30) : RGB(255, 255, 255);
-}
 
 VTermColor rgb(COLORREF color)
 {
@@ -81,10 +72,9 @@ struct TerminalScreen::Impl
         bool continuation;
     };
 
-    Impl(int cols, int rows, bool isDark, Output onOutput)
+    Impl(int cols, int rows, const TerminalAppearance& appearance, Output onOutput)
         : output(std::move(onOutput)),
-          vt(vterm_new(rowCount(rows), columnCount(cols)), &vterm_free),
-          dark(isDark)
+          vt(vterm_new(rowCount(rows), columnCount(cols)), &vterm_free)
     {
         vterm_set_utf8(vt.get(), 1);
         screen = vterm_obtain_screen(vt.get());
@@ -111,15 +101,18 @@ struct TerminalScreen::Impl
         vterm_screen_set_unrecognised_fallbacks(screen, &fallbacks, this);
         vterm_output_set_callback(vt.get(), &terminalOutput, this);
         vterm_screen_reset(screen, 1);
-        setTheme(isDark);
+        setTheme(appearance);
     }
 
-    void setTheme(bool isDark)
+    void setTheme(const TerminalAppearance& appearance)
     {
-        dark = isDark;
-        const auto fg = rgb(foreground(dark));
-        const auto bg = rgb(background(dark));
-        vterm_screen_set_default_colors(screen, &fg, &bg);
+        defaultForeground = appearance.foreground;
+        defaultBackground = appearance.background;
+        const auto fg = rgb(defaultForeground);
+        const auto bg = rgb(defaultBackground);
+        // Keep the default-color flags in both screen buffers and scrollback.
+        // The screen-level setter can overwrite them with the current pen colors.
+        vterm_state_set_default_colors(state, &fg, &bg);
     }
 
     int historyRows() const
@@ -263,15 +256,16 @@ struct TerminalScreen::Impl
     unsigned long long promptMarker = 0;
     char promptCode = '\0';
     bool promptHasSeparator = false;
-    bool dark = false;
+    COLORREF defaultForeground = 0;
+    COLORREF defaultBackground = 0;
     bool alternate = false;
     bool cursorVisible = true;
     bool mouseEnabled = false;
     bool reverse = false;
 };
 
-TerminalScreen::TerminalScreen(int cols, int rows, bool dark, Output output)
-    : _impl(std::make_unique<Impl>(cols, rows, dark, std::move(output)))
+TerminalScreen::TerminalScreen(int cols, int rows, const TerminalAppearance& appearance, Output output)
+    : _impl(std::make_unique<Impl>(cols, rows, appearance, std::move(output)))
 {
 }
 
@@ -282,10 +276,9 @@ void TerminalScreen::resize(int cols, int rows)
     vterm_set_size(_impl->vt.get(), rowCount(rows), columnCount(cols));
 }
 
-void TerminalScreen::theme(bool dark)
+void TerminalScreen::theme(const TerminalAppearance& appearance)
 {
-    if (_impl->dark != dark)
-        _impl->setTheme(dark);
+    _impl->setTheme(appearance);
 }
 
 void TerminalScreen::write(std::string_view bytes)
@@ -396,9 +389,9 @@ VTermScreenCell TerminalScreen::cell(int row, int col) const
 COLORREF TerminalScreen::color(VTermColor value) const
 {
     if (VTERM_COLOR_IS_DEFAULT_FG(&value))
-        return foreground(_impl->dark);
+        return _impl->defaultForeground;
     if (VTERM_COLOR_IS_DEFAULT_BG(&value))
-        return background(_impl->dark);
+        return _impl->defaultBackground;
 
     vterm_screen_convert_color_to_rgb(_impl->screen, &value);
     return RGB(value.rgb.red, value.rgb.green, value.rgb.blue);

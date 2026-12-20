@@ -14,16 +14,18 @@
 
 namespace terminal
 {
+struct TerminalAppearance;
+
 // Rows are absolute within the retained buffer. The live screen starts at
 // history(). A width of zero denotes the second half of a wide glyph.
 class TerminalScreen
 {
 public:
     using Output = std::function<void(std::string)>;
-    TerminalScreen(int cols, int rows, bool dark, Output output);
+    TerminalScreen(int cols, int rows, const TerminalAppearance& appearance, Output output);
     ~TerminalScreen();
     void resize(int cols, int rows);
-    void theme(bool dark);
+    void theme(const TerminalAppearance& appearance);
     void write(std::string_view bytes);
     int cols() const;
     int rows() const;

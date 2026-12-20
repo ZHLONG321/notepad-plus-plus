@@ -10,6 +10,7 @@
 namespace terminal
 {
 struct PaneDiagnosticCounters;
+struct TerminalAppearance;
 
 struct ViewEvents
 {
@@ -25,7 +26,7 @@ struct ViewEvents
 class TerminalView
 {
 public:
-    TerminalView(HWND parent, bool dark, bool ssh, bool copyOnSelect, bool middlePaste,
+    TerminalView(HWND parent, const TerminalAppearance& appearance, bool ssh, bool copyOnSelect, bool middlePaste,
         ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics);
     ~TerminalView();
 
@@ -35,7 +36,7 @@ public:
     HWND window() const;
     void focus();
     void visible(bool show);
-    void theme(bool dark);
+    void theme(const TerminalAppearance& appearance);
     void write(std::string_view utf8);
     bool translate(MSG& message);
 

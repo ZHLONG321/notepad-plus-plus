@@ -1,12 +1,14 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "TerminalView.h"
 #include "Diagnostics.h"
+#include "TerminalAppearance.h"
 #include "TerminalInteraction.h"
 #include "TerminalPrediction.h"
 #include "TerminalScreen.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -111,9 +113,9 @@ struct ScreenReply
 
 struct TerminalView::State : std::enable_shared_from_this<State>
 {
-    State(bool darkTheme, bool sshSession, bool copy, bool paste, ViewEvents callbacks,
+    State(const TerminalAppearance& settings, bool sshSession, bool copy, bool paste, ViewEvents callbacks,
         std::shared_ptr<PaneDiagnosticCounters> counters) :
-        events(std::move(callbacks)), diagnostics(std::move(counters)), dark(darkTheme),
+        events(std::move(callbacks)), diagnostics(std::move(counters)), appearance(settings),
         ssh(sshSession), copyOnSelect(copy), middlePaste(paste) {}
 
     ~State()
@@ -126,6 +128,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     ViewEvents events;
     std::shared_ptr<PaneDiagnosticCounters> diagnostics;
+    TerminalAppearance appearance;
     HWND hwnd = nullptr;
     std::unique_ptr<TerminalScreen> screen;
     std::unique_ptr<TerminalInteraction> interaction;
@@ -140,7 +143,6 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     int cellHeight = 1;
     int reportedCols = 0;
     int reportedRows = 0;
-    bool dark;
     bool ssh;
     bool copyOnSelect;
     bool middlePaste;
@@ -301,26 +303,54 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
         dpi = newDpi;
         destroyCaret();
+        const auto face = appearance.font.empty() ? L"Consolas" : appearance.font.c_str();
+        const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 7200));
         for (unsigned style = 0; style < fonts.size(); ++style)
         {
             if (fonts[style]) DeleteObject(fonts[style]);
-            fonts[style] = CreateFontW(-MulDiv(11, static_cast<int>(dpi), 72), 0, 0, 0,
-                style & 1 ? FW_BOLD : FW_NORMAL, (style & 2) != 0, FALSE, FALSE,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                FIXED_PITCH | FF_MODERN, L"Consolas");
+            const bool bold = appearance.bold || (style & 1) != 0;
+            const bool italic = appearance.italic || (style & 2) != 0;
+            fonts[style] = CreateFontW(height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, appearance.quality,
+                DEFAULT_PITCH | FF_DONTCARE, face);
         }
 
         const HDC dc = GetDC(hwnd);
         if (dc)
         {
-            const auto previous = SelectObject(dc, font());
-            TEXTMETRICW metrics{};
-            if (GetTextMetricsW(dc, &metrics))
+            // Keep the chosen face, even when it is proportional. Use one advance for the grid.
+            cellWidth = 1;
+            cellHeight = 1;
+            constexpr UINT first = 0x20;
+            constexpr UINT last = 0x7e;
+            constexpr wchar_t wideGlyph = L'\u754c';
+            for (unsigned style = 0; style < fonts.size(); ++style)
             {
-                cellWidth = (std::max)(1, static_cast<int>(metrics.tmAveCharWidth));
-                cellHeight = (std::max)(1, static_cast<int>(metrics.tmHeight + metrics.tmExternalLeading));
+                if (style && !fonts[style]) continue;
+                const auto previous = SelectObject(dc, font(style));
+                TEXTMETRICW metrics{};
+                if (GetTextMetricsW(dc, &metrics))
+                {
+                    cellWidth = (std::max)(cellWidth, static_cast<int>(metrics.tmAveCharWidth));
+                    cellHeight = (std::max)(cellHeight,
+                        static_cast<int>(metrics.tmHeight + metrics.tmExternalLeading));
+                }
+                std::array<ABCFLOAT, last - first + 1> widths{};
+                if (GetCharABCWidthsFloatW(dc, first, last, widths.data()))
+                {
+                    for (const auto& width : widths)
+                        cellWidth = (std::max)(cellWidth,
+                            static_cast<int>(std::ceil(width.abcfA + width.abcfB + width.abcfC)));
+                }
+                WORD glyph = 0;
+                SIZE extent{};
+                if (GetGlyphIndicesW(dc, &wideGlyph, 1, &glyph, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR &&
+                    glyph != 0xffff && GetTextExtentPoint32W(dc, &wideGlyph, 1, &extent))
+                {
+                    cellWidth = (std::max)(cellWidth, (static_cast<int>(extent.cx) + 1) / 2);
+                }
+                if (previous) SelectObject(dc, previous);
             }
-            if (previous) SelectObject(dc, previous);
             ReleaseDC(hwnd, dc);
         }
         advances.fill(cellWidth);
@@ -342,10 +372,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         updateFonts();
 
         const auto [cols, rows] = dimensions(rc);
-        screen = std::make_unique<TerminalScreen>(cols, rows, dark,
+        screen = std::make_unique<TerminalScreen>(cols, rows, appearance,
             [this](std::string bytes) { send(std::move(bytes)); });
         interaction = std::make_unique<TerminalInteraction>(hwnd, *screen, copyOnSelect, middlePaste);
-        interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+        interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
         interaction->output();
         reportSize();
         if (terminating || failed) return;
@@ -376,7 +406,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         const auto [cols, rows] = dimensions(rc);
         if (!fontsChanged && cols == screen->cols() && rows == screen->rows()) return;
         stopPrediction();
-        interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+        interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
         {
             ScreenReply replyScope(replying);
             if (cols != screen->cols() || rows != screen->rows()) screen->resize(cols, rows);
@@ -476,14 +506,26 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         invalidate();
     }
 
-    void changeTheme(bool isDark)
+    void changeTheme(const TerminalAppearance& settings)
     {
-        if (dark == isDark) return;
-        dark = isDark;
-        if (screen && interaction)
+        const bool fontChanged = appearance.font != settings.font || appearance.size100 != settings.size100 ||
+            appearance.bold != settings.bold || appearance.italic != settings.italic ||
+            appearance.quality != settings.quality;
+        const bool colorsChanged = appearance.foreground != settings.foreground ||
+            appearance.background != settings.background;
+        const bool darkChanged = appearance.dark != settings.dark;
+        if (!fontChanged && !colorsChanged && !darkChanged) return;
+
+        appearance = settings;
+        if (colorsChanged && screen) screen->theme(appearance);
+        if (fontChanged)
         {
-            screen->theme(dark);
-            interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+            dpi = 0;
+            arrange();
+        }
+        else if (darkChanged && interaction)
+        {
+            interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
         }
         invalidate();
     }
@@ -625,8 +667,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         if (cell.attrs.reverse) std::swap(fg, bg);
         if (selected)
         {
-            fg = dark ? RGB(255, 255, 255) : GetSysColor(COLOR_HIGHLIGHTTEXT);
-            bg = dark ? RGB(42, 72, 111) : GetSysColor(COLOR_HIGHLIGHT);
+            fg = appearance.dark ? RGB(255, 255, 255) : GetSysColor(COLOR_HIGHLIGHTTEXT);
+            bg = appearance.dark ? RGB(42, 72, 111) : GetSysColor(COLOR_HIGHLIGHT);
         }
         if (cell.attrs.conceal) fg = bg;
         return {fg, bg, (cell.attrs.bold ? 1u : 0u) | (cell.attrs.italic ? 2u : 0u),
@@ -714,11 +756,11 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     {
         if (!ready || !screen || !interaction || failed)
         {
-            fill(dc, dirty, dark ? RGB(30, 30, 30) : RGB(255, 255, 255));
+            fill(dc, dirty, appearance.background);
             if (failed)
             {
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, dark ? RGB(225, 225, 225) : RGB(35, 35, 35));
+                SetTextColor(dc, appearance.foreground);
                 SelectObject(dc, font());
                 RECT status = client;
                 InflateRect(&status, -12, -12);
@@ -855,9 +897,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     }
 };
 
-TerminalView::TerminalView(HWND parent, bool dark, bool ssh, bool copyOnSelect, bool middlePaste,
-    ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics) :
-    _state(std::make_shared<State>(dark, ssh, copyOnSelect, middlePaste, std::move(events), std::move(diagnostics)))
+TerminalView::TerminalView(HWND parent, const TerminalAppearance& appearance, bool ssh, bool copyOnSelect,
+    bool middlePaste, ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics) :
+    _state(std::make_shared<State>(appearance, ssh, copyOnSelect, middlePaste,
+        std::move(events), std::move(diagnostics)))
 {
     _state->create(parent);
 }
@@ -884,10 +927,17 @@ void TerminalView::visible(bool show)
     state->show(show);
 }
 
-void TerminalView::theme(bool dark)
+void TerminalView::theme(const TerminalAppearance& appearance)
 {
     const auto state = _state;
-    state->changeTheme(dark);
+    try
+    {
+        state->changeTheme(appearance);
+    }
+    catch (...)
+    {
+        state->fail();
+    }
 }
 
 void TerminalView::write(std::string_view utf8)
