@@ -33,6 +33,8 @@ public:
 	virtual const sessionFileInfo* pendingSession() const { return nullptr; }
 	virtual HWND loadingCover(HWND, HWND) { return nullptr; }
 	virtual std::wstring title() const = 0;
+	virtual bool canRename() const { return false; }
+	virtual void rename(HWND) {}
 	virtual std::wstring type() const = 0;
 	virtual std::wstring identity() const = 0;
 	virtual std::wstring containingDirectory(HWND) const { return {}; }

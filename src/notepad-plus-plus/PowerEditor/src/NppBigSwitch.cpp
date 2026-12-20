@@ -232,6 +232,9 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 	// setInfo may run while incremental startup still presents only the editor.
 	if (message == NPPM_GETDOCUMENTPAGEAPI)
 		return wParam == DOCUMENT_PAGE_API_VERSION ? reinterpret_cast<LRESULT>(documentPageApi()) : 0;
+	if (message == NPPM_CLOSEDOCUMENTPAGE)
+		return wParam == DOCUMENT_PAGE_CLOSE_VERSION && lParam &&
+			closeDocumentPage(*reinterpret_cast<const PageCloseRequest*>(lParam));
 	if (_startupEditorOnly)
 	{
 		// Scintilla's legacy change/focus notifications are control messages,

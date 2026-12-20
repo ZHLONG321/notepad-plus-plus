@@ -79,12 +79,18 @@ void Notepad_plus::command(int id)
 			}
 			return;
 		}
+		if (id == IDM_FILE_RENAME)
+		{
+			auto keepAlive = _pEditView->getCurrentBuffer()->pageHandle().lock();
+			if (keepAlive) keepAlive->rename(_pPublicInterface->getHSelf());
+			return;
+		}
 		// These commands require a file or a Scintilla document. A hosted page
 		// must never forward them to the hidden compatibility document.
 		switch (id)
 		{
 		case IDM_FILE_SAVEAS: case IDM_FILE_SAVECOPYAS:
-		case IDM_FILE_RELOAD: case IDM_FILE_DELETE: case IDM_FILE_RENAME:
+		case IDM_FILE_RELOAD: case IDM_FILE_DELETE:
 		case IDM_FILE_PRINT: case IDM_FILE_PRINTNOW: case IDM_FILE_OPEN_DEFAULT_VIEWER:
 		case IDM_VIEW_GOTO_NEW_INSTANCE: case IDM_VIEW_LOAD_IN_NEW_INSTANCE:
 		case IDM_FILE_CONTAININGFOLDERASWORKSPACE: return;

@@ -1,0 +1,1086 @@
+// This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
+#include "TerminalInteraction.h"
+
+#include <imm.h>
+#include <windowsx.h>
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdlib>
+#include <iterator>
+#include <optional>
+#include <utility>
+
+#pragma comment(lib, "imm32.lib")
+
+namespace terminal
+{
+namespace
+{
+struct Position
+{
+    int row;
+    int col;
+};
+
+bool operator<(Position lhs, Position rhs)
+{
+    return lhs.row < rhs.row || (lhs.row == rhs.row && lhs.col < rhs.col);
+}
+
+struct Selection
+{
+    Position start;
+    Position end;
+    bool rectangular = false;
+
+    bool contains(Position cell) const
+    {
+        if (rectangular)
+            return cell.row >= start.row && cell.row <= end.row && cell.col >= start.col && cell.col < end.col;
+        return !(cell < start) && cell < end;
+    }
+};
+
+VTermModifier modifiers(bool ctrl, bool alt, bool shift)
+{
+    return static_cast<VTermModifier>((ctrl ? VTERM_MOD_CTRL : 0) |
+        (alt ? VTERM_MOD_ALT : 0) | (shift ? VTERM_MOD_SHIFT : 0));
+}
+
+bool down(int key)
+{
+    return GetKeyState(key) < 0;
+}
+
+bool altGr()
+{
+    return down(VK_CONTROL) && down(VK_RMENU);
+}
+
+VTermKey terminalKey(UINT key, bool extended)
+{
+    if (key >= VK_F1 && key <= VK_F24)
+        return static_cast<VTermKey>(VTERM_KEY_FUNCTION(static_cast<int>(key - VK_F1 + 1)));
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9)
+        return static_cast<VTermKey>(VTERM_KEY_KP_0 + key - VK_NUMPAD0);
+    switch (key)
+    {
+    case VK_RETURN: return extended ? VTERM_KEY_KP_ENTER : VTERM_KEY_ENTER;
+    case VK_TAB: return VTERM_KEY_TAB;
+    case VK_BACK: return VTERM_KEY_BACKSPACE;
+    case VK_ESCAPE: return VTERM_KEY_ESCAPE;
+    case VK_UP: return VTERM_KEY_UP;
+    case VK_DOWN: return VTERM_KEY_DOWN;
+    case VK_LEFT: return VTERM_KEY_LEFT;
+    case VK_RIGHT: return VTERM_KEY_RIGHT;
+    case VK_INSERT: return VTERM_KEY_INS;
+    case VK_DELETE: return VTERM_KEY_DEL;
+    case VK_HOME: return VTERM_KEY_HOME;
+    case VK_END: return VTERM_KEY_END;
+    case VK_PRIOR: return VTERM_KEY_PAGEUP;
+    case VK_NEXT: return VTERM_KEY_PAGEDOWN;
+    case VK_MULTIPLY: return VTERM_KEY_KP_MULT;
+    case VK_ADD: return VTERM_KEY_KP_PLUS;
+    case VK_SEPARATOR: return VTERM_KEY_KP_COMMA;
+    case VK_SUBTRACT: return VTERM_KEY_KP_MINUS;
+    case VK_DECIMAL: return VTERM_KEY_KP_PERIOD;
+    case VK_DIVIDE: return VTERM_KEY_KP_DIVIDE;
+    default: return VTERM_KEY_NONE;
+    }
+}
+
+class Clipboard
+{
+public:
+    explicit Clipboard(HWND window) : _open(OpenClipboard(window) != FALSE) {}
+    ~Clipboard() { if (_open) CloseClipboard(); }
+    explicit operator bool() const { return _open; }
+private:
+    bool _open;
+};
+
+void copyText(HWND window, const std::wstring& text)
+{
+    if (text.empty())
+        return;
+    Clipboard clipboard(window);
+    if (!clipboard)
+        return;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    if (!memory)
+        return;
+    if (auto* target = static_cast<wchar_t*>(GlobalLock(memory)))
+    {
+        text.copy(target, text.size());
+        target[text.size()] = L'\0';
+        GlobalUnlock(memory);
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory))
+            return;
+    }
+    GlobalFree(memory);
+}
+
+std::string clipboardText(HWND window)
+{
+    Clipboard clipboard(window);
+    if (!clipboard)
+        return {};
+    const auto memory = GetClipboardData(CF_UNICODETEXT);
+    if (!memory)
+        return {};
+    const auto* source = static_cast<const wchar_t*>(GlobalLock(memory));
+    if (!source)
+        return {};
+    const std::wstring_view bounded(source, GlobalSize(memory) / sizeof(wchar_t));
+    const auto end = bounded.find(L'\0');
+    const int length = end != bounded.npos && end <= INT_MAX ? static_cast<int>(end) : 0;
+    const int size = length ? WideCharToMultiByte(CP_UTF8, 0, source, length, nullptr, 0, nullptr, nullptr) : 0;
+    std::string result(size, '\0');
+    if (size)
+        WideCharToMultiByte(CP_UTF8, 0, source, length, result.data(), size, nullptr, nullptr);
+    GlobalUnlock(memory);
+    return result;
+}
+
+constexpr int searchEditId = 100;
+constexpr int findPreviousId = 101;
+constexpr int findNextId = 102;
+constexpr int closeSearchId = 103;
+}
+
+struct TerminalInteraction::Impl
+{
+    HWND window;
+    TerminalScreen& screen;
+    const bool copyOnSelect;
+    const bool middlePaste;
+    int width = 1, height = 1, left = 0, top = 0;
+    int viewRow = 0, wheel = 0;
+    long long discarded;
+    bool alternate, follow = true;
+    bool dark = false, miss = false, settingQuery = false;
+    bool composing = false;
+    wchar_t highSurrogate = 0;
+    std::optional<Selection> selection, match;
+    Position anchor{};
+    POINT lastClick{};
+    DWORD clickTick = 0;
+    int clicks = 0, reportedButtons = 0;
+    bool selecting = false, selectionChanged = false, rectangle = false;
+    std::array<HWND, 4> search{};
+    HBRUSH searchBackground = nullptr, missingBackground = nullptr;
+    HFONT font = nullptr;
+
+    Impl(HWND owner, TerminalScreen& terminal, bool autoCopy, bool middle) :
+        window(owner), screen(terminal), copyOnSelect(autoCopy), middlePaste(middle),
+        discarded(terminal.discarded()), alternate(terminal.alternate())
+    {
+        updateScroll();
+    }
+
+    ~Impl()
+    {
+        for (const auto control : search)
+            if (control && IsWindow(control))
+                DestroyWindow(control);
+        if (searchBackground)
+            DeleteObject(searchBackground);
+        if (missingBackground)
+            DeleteObject(missingBackground);
+    }
+
+    int firstRow() const
+    {
+        return follow ? screen.history() : std::clamp(viewRow, 0, screen.history());
+    }
+
+    int totalRows() const { return screen.history() + screen.rows(); }
+
+    void repaint() const { InvalidateRect(window, nullptr, FALSE); }
+
+    void updateScroll()
+    {
+        SCROLLINFO scroll{};
+        scroll.cbSize = sizeof(scroll);
+        scroll.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+        scroll.nMax = (std::max)(0, totalRows() - 1);
+        scroll.nPage = static_cast<UINT>(screen.rows());
+        scroll.nPos = firstRow();
+        SetScrollInfo(window, SB_VERT, &scroll, TRUE);
+    }
+
+    void scrollTo(int row)
+    {
+        const int old = firstRow();
+        viewRow = std::clamp(row, 0, screen.history());
+        follow = viewRow == screen.history();
+        if (old != viewRow)
+        {
+            updateScroll();
+            repaint();
+        }
+    }
+
+    void beforeInput()
+    {
+        scrollTo(screen.history());
+        if (selection || match)
+        {
+            selection.reset();
+            match.reset();
+            repaint();
+        }
+    }
+
+    bool scrollBar(WPARAM wp)
+    {
+        int target = firstRow();
+        switch (LOWORD(wp))
+        {
+        case SB_LINEUP: --target; break;
+        case SB_LINEDOWN: ++target; break;
+        case SB_PAGEUP: target -= screen.rows(); break;
+        case SB_PAGEDOWN: target += screen.rows(); break;
+        case SB_TOP: target = 0; break;
+        case SB_BOTTOM: target = screen.history(); break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK:
+        {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_TRACKPOS;
+            if (GetScrollInfo(window, SB_VERT, &info))
+                target = info.nTrackPos;
+            break;
+        }
+        default: return false;
+        }
+        scrollTo(target);
+        return true;
+    }
+
+    Position glyph(POINT point, bool boundary) const
+    {
+        const int row = std::clamp(firstRow() + (static_cast<int>(point.y) - top) / height, 0, (std::max)(0, totalRows() - 1));
+        int col = (point.x - left + (boundary ? width / 2 : 0)) / width;
+        col = std::clamp(col, 0, boundary ? screen.cols() : (std::max)(0, screen.cols() - 1));
+        if (col > 0 && col < screen.cols() && screen.cell(row, col).width == 0)
+        {
+            if (boundary && point.x - left >= col * width)
+                ++col;
+            else
+                --col;
+        }
+        return {row, col};
+    }
+
+    int glyphEnd(Position cell) const
+    {
+        const int cellWidth = (std::max)(1, static_cast<int>(screen.cell(cell.row, cell.col).width));
+        return (std::min)(screen.cols(), cell.col + cellWidth);
+    }
+
+    bool wordSeparator(Position point) const
+    {
+        const auto codepoint = screen.cell(point.row, point.col).chars[0];
+        constexpr std::wstring_view separators = L" ()[]{}',\"\u0060";
+        return !codepoint || (codepoint <= 0xffff && separators.find(static_cast<wchar_t>(codepoint)) != separators.npos);
+    }
+
+    Selection word(Position point) const
+    {
+        if (wordSeparator(point))
+            return {point, {point.row, glyphEnd(point)}};
+        auto begin = point;
+        int end = glyphEnd(point);
+        while (begin.col > 0)
+        {
+            int col = begin.col - 1;
+            if (col > 0 && screen.cell(point.row, col).width == 0)
+                --col;
+            if (wordSeparator({point.row, col}))
+                break;
+            begin.col = col;
+        }
+        while (end < screen.cols() && !wordSeparator({point.row, end}))
+            end = glyphEnd({point.row, end});
+        return {begin, {point.row, end}};
+    }
+
+    int logicalStart(int row) const
+    {
+        while (row > 0 && screen.wrapped(row))
+            --row;
+        return row;
+    }
+
+    int logicalEnd(int row) const
+    {
+        while (row + 1 < totalRows() && screen.wrapped(row + 1))
+            ++row;
+        return row;
+    }
+
+    const Selection* activeSelection() const
+    {
+        return selection ? &*selection : match ? &*match : nullptr;
+    }
+
+    std::wstring selectedText() const
+    {
+        const auto* range = activeSelection();
+        if (!range)
+            return {};
+        std::wstring result;
+        for (int row = range->start.row; row <= range->end.row && row < totalRows(); ++row)
+        {
+            const int low = range->rectangular || row == range->start.row ? range->start.col : 0;
+            const int high = range->rectangular || row == range->end.row ? range->end.col : screen.cols();
+            if (row == range->end.row && high == 0 && !range->rectangular)
+                break;
+            if (row != range->start.row && (range->rectangular || !screen.wrapped(row)))
+                result += L"\r\n";
+            std::vector<int> columns;
+            const auto line = screen.text(row, &columns);
+            for (size_t i = 0; i < line.size() && i < columns.size(); ++i)
+            {
+                if (columns[i] >= high)
+                    break;
+                if (columns[i] >= low)
+                    result += line[i];
+            }
+        }
+        return result;
+    }
+
+    void paste()
+    {
+        auto bytes = clipboardText(window);
+        if (bytes.empty())
+            return;
+        beforeInput();
+        screen.paste(bytes);
+    }
+
+    void startSelection(POINT point, bool extend)
+    {
+        SetCapture(window);
+        selecting = true;
+        selectionChanged = false;
+        const auto current = glyph(point, true);
+        const auto cell = glyph(point, false);
+        const DWORD now = GetTickCount();
+        const bool withinClickRange = std::abs(point.x - lastClick.x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+            std::abs(point.y - lastClick.y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+        clicks = withinClickRange && now - clickTick <= GetDoubleClickTime() ? clicks % 3 + 1 : 1;
+        lastClick = point;
+        clickTick = now;
+        rectangle = down(VK_MENU) && !altGr();
+        if (extend && selection)
+        {
+            anchor = selection->start;
+            moveSelection(point);
+        }
+        else if (!rectangle && clicks == 2)
+        {
+            selection = word(cell);
+            anchor = selection->start;
+            selectionChanged = true;
+        }
+        else if (!rectangle && clicks == 3)
+        {
+            selection = Selection{{logicalStart(cell.row), 0}, {logicalEnd(cell.row), screen.cols()}};
+            anchor = selection->start;
+            selectionChanged = true;
+        }
+        else
+        {
+            anchor = current;
+            selection.reset();
+        }
+        match.reset();
+        repaint();
+    }
+
+    void moveSelection(POINT point)
+    {
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        if (point.y < top)
+            scrollTo(firstRow() - 1);
+        else if (point.y >= bounds.bottom)
+            scrollTo(firstRow() + 1);
+        const auto current = glyph(point, true);
+        if (rectangle)
+        {
+            const int startCol = (std::min)(anchor.col, current.col);
+            const int endCol = (std::max)(anchor.col, current.col);
+            if (startCol < endCol)
+                selection = Selection{{(std::min)(anchor.row, current.row), startCol},
+                    {(std::max)(anchor.row, current.row), endCol}, true};
+            else
+                selection.reset();
+        }
+        else if (current < anchor)
+            selection = Selection{current, anchor};
+        else if (anchor < current)
+            selection = Selection{anchor, current};
+        else
+            selection.reset();
+        selectionChanged = true;
+        repaint();
+    }
+
+    void finishSelection()
+    {
+        if (!selecting)
+            return;
+        selecting = false;
+        if (GetCapture() == window)
+            ReleaseCapture();
+        if (copyOnSelect && selectionChanged && selection && IsWindowVisible(window))
+            copyText(window, selectedText());
+    }
+
+
+    void reportPosition(POINT point)
+    {
+        const auto position = glyph(point, false);
+        if (position.row >= screen.history())
+            screen.mouse(position.row - screen.history(), position.col,
+                modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
+    }
+
+    bool pointer(UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (!IsWindowVisible(window))
+            return false;
+        if (msg == WM_MOUSEWHEEL)
+        {
+            wheel += GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps = wheel / WHEEL_DELTA;
+            wheel %= WHEEL_DELTA;
+            if (screen.mouseEnabled() && !down(VK_SHIFT) && firstRow() == screen.history())
+            {
+                POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ScreenToClient(window, &point);
+                reportPosition(point);
+                for (int i = 0; i < std::abs(steps); ++i)
+                    screen.button(steps > 0 ? 4 : 5, true,
+                        modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
+            }
+            else
+            {
+                UINT lines = 3;
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+                const int step = lines == WHEEL_PAGESCROLL ? screen.rows() : static_cast<int>((std::min)(lines, 10000u));
+                scrollTo(firstRow() - steps * step);
+            }
+            return true;
+        }
+
+        const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (msg == WM_MOUSEMOVE)
+        {
+            if (selecting)
+            {
+                if (point.x != lastClick.x || point.y != lastClick.y)
+                    moveSelection(point);
+            }
+            else if (screen.mouseEnabled() && !down(VK_SHIFT) && firstRow() == screen.history())
+                reportPosition(point);
+            return true;
+        }
+
+        const bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+            msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+        int button = 0;
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP)
+            button = 1;
+        else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
+            button = 2;
+        else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)
+            button = 3;
+        if (!button)
+            return false;
+        if (press)
+            SetFocus(window);
+        if (button == 2 && middlePaste)
+        {
+            if (press)
+                paste();
+            return true;
+        }
+        if (button == 1 && !press && selecting)
+        {
+            finishSelection();
+            return true;
+        }
+        const int mask = 1 << button;
+        if ((reportedButtons & mask) || (press && screen.mouseEnabled() && !down(VK_SHIFT) &&
+            firstRow() == screen.history()))
+        {
+            if (press)
+            {
+                reportedButtons |= mask;
+                SetCapture(window);
+            }
+            else
+                reportedButtons &= ~mask;
+            reportPosition(point);
+            screen.button(button, press, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
+            if (!reportedButtons && GetCapture() == window)
+                ReleaseCapture();
+            return true;
+        }
+        if (button == 1 && press)
+            startSelection(point, down(VK_SHIFT));
+        return true;
+    }
+
+    bool searchOpen() const
+    {
+        return search[0] && IsWindowVisible(search[0]);
+    }
+
+    void layoutSearch()
+    {
+        if (!search[0])
+            return;
+        RECT client{};
+        GetClientRect(window, &client);
+        const int boxWidth = std::clamp(client.right - 12, 0L, 310L);
+        const int boxHeight = (std::max)(height + 6, 22);
+        const int buttonWidth = (std::min)(boxHeight, boxWidth / 5);
+        const int editWidth = (std::max)(0, boxWidth - 3 * buttonWidth);
+        int x = (std::max)(0L, client.right - boxWidth - 6);
+        const int y = 6;
+        for (size_t i = 0; i < search.size(); ++i)
+        {
+            const int controlWidth = i == 0 ? editWidth : buttonWidth;
+            MoveWindow(search[i], x, y, controlWidth, boxHeight, TRUE);
+            SendMessageW(search[i], WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            x += controlWidth;
+        }
+    }
+
+    bool createSearch()
+    {
+        const auto module = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
+        constexpr std::array<const wchar_t*, 4> captions{L"", L"\u2191", L"\u2193", L"\u00d7"};
+        for (size_t i = 0; i < search.size(); ++i)
+        {
+            const DWORD controlStyle = i == 0 ? WS_BORDER | ES_AUTOHSCROLL : BS_OWNERDRAW;
+            search[i] = CreateWindowExW(0, i == 0 ? L"EDIT" : L"BUTTON", captions[i], WS_CHILD | WS_TABSTOP | controlStyle,
+                0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(searchEditId + i)), module, nullptr);
+            if (!search[i])
+            {
+                for (auto& control : search)
+                {
+                    if (control)
+                        DestroyWindow(control);
+                    control = nullptr;
+                }
+                return false;
+            }
+        }
+        layoutSearch();
+        return true;
+    }
+
+    void openSearch()
+    {
+        if (!search[0] && !createSearch())
+            return;
+        const auto text = selectedText();
+        if (!text.empty() && text.find_first_of(L"\r\n") == text.npos)
+        {
+            settingQuery = true;
+            SetWindowTextW(search[0], text.c_str());
+            settingQuery = false;
+        }
+        for (const auto control : search)
+            ShowWindow(control, SW_SHOWNA);
+        SetFocus(search[0]);
+        SendMessageW(search[0], EM_SETSEL, 0, -1);
+    }
+
+    void closeSearch()
+    {
+        for (const auto control : search)
+            if (control)
+                ShowWindow(control, SW_HIDE);
+        match.reset();
+        selection.reset();
+        miss = false;
+        SetFocus(window);
+        repaint();
+    }
+
+    std::optional<Selection> findInLine(int startRow, int endRow, std::wstring_view query,
+        bool backwards, std::optional<Position> boundary, bool inclusive) const
+    {
+        std::wstring text;
+        std::vector<Position> positions;
+        for (int row = startRow; row <= endRow; ++row)
+        {
+            std::vector<int> columns;
+            const auto line = screen.text(row, &columns);
+            text += line;
+            for (size_t i = 0; i < line.size(); ++i)
+                positions.push_back({row, i < columns.size() ? columns[i] : 0});
+        }
+        if (text.size() < query.size())
+            return std::nullopt;
+        std::optional<Selection> result;
+        const int length = static_cast<int>(text.size());
+        const int size = static_cast<int>(query.size());
+        int start = 0;
+        while (start <= length - size)
+        {
+            const int offset = FindStringOrdinal(FIND_FROMSTART, text.data() + start,
+                length - start, query.data(), size, TRUE);
+            if (offset < 0)
+                break;
+            const int found = start + offset;
+            const auto first = positions[found];
+            const auto last = positions[found + size - 1];
+            const bool allowed = !boundary || (backwards ? first < *boundary :
+                inclusive ? !(first < *boundary) : *boundary < first);
+            if (allowed)
+            {
+                result = Selection{first, {last.row, glyphEnd(last)}};
+                if (!backwards)
+                    break;
+            }
+            start = found + 1;
+        }
+        return result;
+    }
+
+    void find(bool backwards, bool incremental = false)
+    {
+        if (!search[0])
+            return;
+        const int length = GetWindowTextLengthW(search[0]);
+        std::wstring query(static_cast<size_t>(length) + 1, L'\0');
+        query.resize(GetWindowTextW(search[0], query.data(), length + 1));
+        const auto* previous = activeSelection();
+        Position start = previous ? previous->start : Position{firstRow(), 0};
+        match.reset();
+        if (!query.empty() && totalRows() > 0)
+        {
+            start.row = std::clamp(start.row, 0, totalRows() - 1);
+            const int initial = logicalStart(start.row);
+            int row = initial;
+            bool circled = false;
+            do
+            {
+                const int end = logicalEnd(row);
+                const auto boundary = row == initial && !circled ? std::optional{start} : std::nullopt;
+                match = findInLine(row, end, query, backwards, boundary, incremental || !previous);
+                if (match || circled)
+                    break;
+                row = backwards ? logicalStart(row > 0 ? row - 1 : totalRows() - 1) :
+                    end + 1 < totalRows() ? end + 1 : 0;
+                circled = row == initial;
+            } while (true);
+            selection.reset();
+            if (match)
+            {
+                if (match->start.row < firstRow())
+                    scrollTo(match->start.row);
+                else if (match->end.row >= firstRow() + screen.rows())
+                    scrollTo(match->end.row - screen.rows() + 1);
+            }
+        }
+        miss = !query.empty() && !match;
+        InvalidateRect(search[0], nullptr, TRUE);
+        repaint();
+    }
+
+    bool drawSearchButton(const DRAWITEMSTRUCT& item) const
+    {
+        if (std::find(search.begin() + 1, search.end(), item.hwndItem) == search.end())
+            return false;
+        const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+        SetDCBrushColor(item.hDC, dark ? (pressed ? RGB(78, 78, 78) : RGB(58, 58, 58)) :
+            (pressed ? RGB(205, 220, 237) : RGB(242, 242, 242)));
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        FillRect(item.hDC, &item.rcItem, brush);
+        SetDCBrushColor(item.hDC, dark ? RGB(100, 100, 100) : RGB(175, 175, 175));
+        FrameRect(item.hDC, &item.rcItem, brush);
+        wchar_t text[8]{};
+        GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
+        const auto oldFont = font ? SelectObject(item.hDC, font) : nullptr;
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(item.hDC, dark ? RGB(230, 230, 230) : RGB(34, 34, 34));
+        RECT textRect = item.rcItem;
+        DrawTextW(item.hDC, text, -1, &textRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        if (oldFont)
+            SelectObject(item.hDC, oldFont);
+        if (item.itemState & ODS_FOCUS)
+        {
+            InflateRect(&textRect, -3, -3);
+            DrawFocusRect(item.hDC, &textRect);
+        }
+        return true;
+    }
+
+    bool imeInProgress(HWND control) const
+    {
+        if (control == window)
+            return composing;
+        const auto context = ImmGetContext(control);
+        if (!context)
+            return false;
+        const bool active = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0) > 0;
+        ImmReleaseContext(control, context);
+        return active;
+    }
+
+    void placeIme()
+    {
+        if (!composing)
+            return;
+        if (auto context = ImmGetContext(window))
+        {
+            const auto cursor = screen.cursor();
+            const LONG x = left + cursor.x * width;
+            const LONG y = top + (screen.history() + cursor.y - firstRow()) * height;
+            COMPOSITIONFORM composition{};
+            composition.dwStyle = CFS_POINT;
+            composition.ptCurrentPos = {x, y};
+            ImmSetCompositionWindow(context, &composition);
+            CANDIDATEFORM candidate{};
+            candidate.dwStyle = CFS_EXCLUDE;
+            candidate.ptCurrentPos = {x, y + height};
+            candidate.rcArea = {x, y, x + width, y + height};
+            ImmSetCandidateWindow(context, &candidate);
+            ImmReleaseContext(window, context);
+        }
+    }
+
+    void codepoint(unsigned value, bool alt)
+    {
+        beforeInput();
+        screen.character(value, modifiers(false, alt, false));
+    }
+
+    void character(wchar_t unit, bool alt, unsigned repeat)
+    {
+        if (unit >= 0xd800 && unit <= 0xdbff)
+        {
+            highSurrogate = unit;
+            return;
+        }
+        unsigned value = unit;
+        if (unit >= 0xdc00 && unit <= 0xdfff)
+            value = highSurrogate ? 0x10000 + ((highSurrogate - 0xd800) << 10) + (unit - 0xdc00) : 0xfffd;
+        else if (highSurrogate)
+            codepoint(0xfffd, alt);
+        highSurrogate = 0;
+        for (unsigned i = 0; i < repeat; ++i)
+            codepoint(value, alt);
+    }
+
+    bool translate(MSG& msg)
+    {
+        if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN)
+            return false;
+        const auto control = std::find(search.begin(), search.end(), msg.hwnd);
+        const bool inSearch = searchOpen() && control != search.end();
+        if (!inSearch && msg.hwnd != window)
+            return false;
+        const auto key = static_cast<UINT>(msg.wParam);
+        const bool ctrl = down(VK_CONTROL);
+        const bool alt = down(VK_MENU);
+        const bool shift = down(VK_SHIFT);
+        const bool repeat = (msg.lParam & (1L << 30)) != 0;
+        const bool composingInput = key == VK_PROCESSKEY || altGr() || imeInProgress(msg.hwnd);
+        if (!composingInput)
+        {
+            if (alt && !ctrl && (key == VK_F4 || key == VK_SPACE || key == VK_MENU))
+                return false;
+            if (ctrl && !alt && !shift && key == 'F')
+            {
+                if (!repeat)
+                {
+                    if (inSearch)
+                    {
+                        SetFocus(search[0]);
+                        SendMessageW(search[0], EM_SETSEL, 0, -1);
+                    }
+                    else
+                        openSearch();
+                }
+                return true;
+            }
+            if (inSearch)
+            {
+                if (key == VK_ESCAPE && !alt)
+                {
+                    closeSearch();
+                    return true;
+                }
+                if (key == VK_RETURN && !alt && !ctrl)
+                {
+                    if (control == search.begin())
+                        find(shift);
+                    else
+                        SendMessageW(*control, BM_CLICK, 0, 0);
+                    return true;
+                }
+                if (key == VK_TAB && !alt && !ctrl)
+                {
+                    const auto index = static_cast<size_t>(control - search.begin());
+                    SetFocus(search[(index + (shift ? search.size() - 1 : 1)) % search.size()]);
+                    return true;
+                }
+            }
+            else
+            {
+                if (ctrl && !alt && key == 'C')
+                {
+                    if (shift || activeSelection())
+                    {
+                        if (!repeat)
+                            copyText(window, selectedText());
+                    }
+                    else
+                    {
+                        beforeInput();
+                        screen.character('c', VTERM_MOD_CTRL);
+                    }
+                    return true;
+                }
+                if (!alt && ((ctrl && key == 'V') || (!ctrl && shift && key == VK_INSERT)))
+                {
+                    if (!repeat)
+                        paste();
+                    return true;
+                }
+                if (shift && !ctrl && !alt && !screen.alternate() && (key == VK_PRIOR || key == VK_NEXT))
+                {
+                    scrollTo(firstRow() + (key == VK_PRIOR ? -screen.rows() : screen.rows()));
+                    return true;
+                }
+                const auto special = terminalKey(key, (msg.lParam & (1L << 24)) != 0);
+                if (special != VTERM_KEY_NONE)
+                {
+                    beforeInput();
+                    const auto count = (std::max)(1u, static_cast<unsigned>(LOWORD(msg.lParam)));
+                    for (unsigned i = 0; i < count; ++i)
+                        screen.key(special, modifiers(ctrl, alt, shift));
+                    return true;
+                }
+            }
+        }
+
+        // Handle native character translation inside the page so the editor's
+        // global accelerator table cannot consume ordinary shell or search keys.
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        return true;
+    }
+
+
+    bool message(UINT msg, WPARAM wp, LPARAM lp, LRESULT& result)
+    {
+        result = 0;
+        switch (msg)
+        {
+        case WM_CHAR:
+        case WM_SYSCHAR:
+            character(static_cast<wchar_t>(wp), msg == WM_SYSCHAR && !altGr() && (lp & (1L << 29)),
+                (std::max)(1u, static_cast<unsigned>(LOWORD(lp))));
+            return true;
+        case WM_UNICHAR:
+            if (wp == UNICODE_NOCHAR)
+                result = TRUE;
+            else if (wp <= 0x10ffff && (wp < 0xd800 || wp > 0xdfff))
+                codepoint(static_cast<unsigned>(wp), false);
+            return true;
+        case WM_IME_STARTCOMPOSITION:
+            composing = true;
+            scrollTo(screen.history());
+            placeIme();
+            return false;
+        case WM_IME_ENDCOMPOSITION:
+            composing = false;
+            return false;
+        case WM_KILLFOCUS:
+            highSurrogate = 0;
+            composing = false;
+            return false;
+        case WM_GETDLGCODE:
+            result = DLGC_WANTALLKEYS | DLGC_WANTCHARS;
+            return true;
+        case WM_COPY:
+            copyText(window, selectedText());
+            return true;
+        case WM_PASTE:
+            paste();
+            return true;
+        case WM_VSCROLL:
+            return scrollBar(wp);
+        case WM_CAPTURECHANGED:
+        {
+            selecting = false;
+            const int buttons = std::exchange(reportedButtons, 0);
+            for (int button = 1; button <= 3; ++button)
+                if (buttons & (1 << button))
+                    screen.button(button, false, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
+            return false;
+        }
+        case WM_COMMAND:
+        {
+            const auto source = reinterpret_cast<HWND>(lp);
+            if (!source || std::find(search.begin(), search.end(), source) == search.end())
+                return false;
+            if (source == search[0] && HIWORD(wp) == EN_CHANGE && searchOpen() && !settingQuery)
+                find(false, true);
+            else if (source == search[1] && HIWORD(wp) == BN_CLICKED)
+                find(true);
+            else if (source == search[2] && HIWORD(wp) == BN_CLICKED)
+                find(false);
+            else if (source == search[3] && HIWORD(wp) == BN_CLICKED)
+                closeSearch();
+            return true;
+        }
+        case WM_CTLCOLOREDIT:
+            if (search[0] && reinterpret_cast<HWND>(lp) == search[0])
+            {
+                const auto dc = reinterpret_cast<HDC>(wp);
+                const auto background = miss ? (dark ? RGB(85, 43, 43) : RGB(255, 226, 226)) :
+                    (dark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+                SetBkColor(dc, background);
+                SetTextColor(dc, dark ? RGB(230, 230, 230) : RGB(34, 34, 34));
+                const auto brush = miss ? missingBackground : searchBackground;
+                result = reinterpret_cast<LRESULT>(brush ? brush : GetSysColorBrush(COLOR_WINDOW));
+                return true;
+            }
+            return false;
+        case WM_DRAWITEM:
+            if (lp && drawSearchButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp)))
+            {
+                result = TRUE;
+                return true;
+            }
+            return false;
+        default:
+            return pointer(msg, wp, lp);
+        }
+    }
+
+    void layout(int cellWidth, int cellHeight, int x, int y, HFONT textFont, bool isDark)
+    {
+        width = (std::max)(1, cellWidth);
+        height = (std::max)(1, cellHeight);
+        left = x;
+        top = y;
+        font = textFont;
+        if (!searchBackground || dark != isDark)
+        {
+            dark = isDark;
+            if (searchBackground)
+                DeleteObject(searchBackground);
+            if (missingBackground)
+                DeleteObject(missingBackground);
+            searchBackground = CreateSolidBrush(dark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+            missingBackground = CreateSolidBrush(dark ? RGB(85, 43, 43) : RGB(255, 226, 226));
+        }
+        layoutSearch();
+        updateScroll();
+        placeIme();
+    }
+
+    void output()
+    {
+        const auto removed = screen.discarded();
+        const bool newAlternate = screen.alternate();
+        if (alternate != newAlternate || removed < discarded)
+        {
+            follow = true;
+            viewRow = 0;
+            selection.reset();
+            match.reset();
+            selecting = false;
+        }
+        else if (removed != discarded)
+        {
+            const auto delta = removed - discarded;
+            viewRow = delta < viewRow ? viewRow - static_cast<int>(delta) : 0;
+            if (selecting && anchor.row >= delta)
+                anchor.row -= static_cast<int>(delta);
+            else if (selecting)
+                selecting = false;
+            for (auto* range : {&selection, &match})
+            {
+                if (!*range)
+                    continue;
+                if ((*range)->start.row < delta)
+                    range->reset();
+                else
+                {
+                    (*range)->start.row -= static_cast<int>(delta);
+                    (*range)->end.row -= static_cast<int>(delta);
+                }
+            }
+        }
+        alternate = newAlternate;
+        discarded = removed;
+        for (auto* range : {&selection, &match})
+        {
+            if (*range && ((*range)->end.row >= totalRows() || (*range)->start.col > screen.cols() ||
+                (*range)->end.col > screen.cols()))
+                range->reset();
+        }
+        updateScroll();
+        placeIme();
+    }
+};
+
+TerminalInteraction::TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste) :
+    _impl(std::make_unique<Impl>(window, screen, copyOnSelect, middlePaste))
+{
+}
+
+TerminalInteraction::~TerminalInteraction() = default;
+
+void TerminalInteraction::layout(int cellWidth, int cellHeight, int left, int top, HFONT font, bool dark)
+{
+    _impl->layout(cellWidth, cellHeight, left, top, font, dark);
+}
+
+void TerminalInteraction::output()
+{
+    _impl->output();
+}
+
+bool TerminalInteraction::translate(MSG& msg)
+{
+    return _impl->translate(msg);
+}
+
+bool TerminalInteraction::message(UINT msg, WPARAM wp, LPARAM lp, LRESULT& result)
+{
+    return _impl->message(msg, wp, lp, result);
+}
+
+int TerminalInteraction::firstRow() const
+{
+    return _impl->firstRow();
+}
+
+bool TerminalInteraction::selected(int row, int col) const
+{
+    const auto range = _impl->activeSelection();
+    if (!range || row < 0 || row >= _impl->totalRows() || col < 0 || col >= _impl->screen.cols())
+        return false;
+    if (col > 0 && _impl->screen.cell(row, col).width == 0)
+        --col;
+    return range->contains({row, col});
+}
+}

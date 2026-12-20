@@ -592,7 +592,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			const bool isFileExisting = !page && PathFileExists(buf->getFullPathName()) != FALSE;
 			const bool hasDirectory = page ? !directory.empty() && ::PathIsDirectoryW(directory.c_str()) : isFileExisting;
 			// The menu is reused. Restore normal tab actions on the next invocation.
-			for (const auto commandId : {IDM_FILE_RENAME, IDM_FILE_SAVEAS, IDM_FILE_RELOAD, IDM_FILE_PRINT,
+			_tabPopupMenu.enableItem(IDM_FILE_RENAME, !page || page->canRename());
+			for (const auto commandId : {IDM_FILE_SAVEAS, IDM_FILE_RELOAD, IDM_FILE_PRINT,
 				IDM_FILE_CONTAININGFOLDERASWORKSPACE, IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
 				_tabPopupMenu.enableItem(commandId, !page);
 			_tabPopupMenu.enableItem(IDM_FILE_DELETE, isFileExisting);

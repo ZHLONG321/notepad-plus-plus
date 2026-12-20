@@ -10,6 +10,12 @@
 constexpr UINT NPPM_GETDOCUMENTPAGEAPI = WM_USER + 1280;
 constexpr UINT DOCUMENT_PAGE_API_VERSION = 1;
 
+// Synchronous opt-in request. wParam is DOCUMENT_PAGE_CLOSE_VERSION.
+// lParam points to a PageCloseRequest borrowed for the call. Returns TRUE
+// if at least one view of this exact page closed, or FALSE if unsupported.
+constexpr UINT NPPM_CLOSEDOCUMENTPAGE = WM_USER + 1281;
+constexpr UINT DOCUMENT_PAGE_CLOSE_VERSION = 1;
+
 struct PageSavedFile
 {
 	const wchar_t* path;
@@ -57,9 +63,17 @@ struct DocumentPageProvider
 };
 using GetDocumentPageProvider = const DocumentPageProvider* (__cdecl *)(UINT);
 
+struct PageCloseRequest
+{
+	const DocumentPageProvider* provider;
+	void* page;
+};
+
 // Optional exports for staged session restoration. Title lookup must only
 // decode the saved identity. Loading refers to the first usable view.
 using GetDocumentPageTitle = BOOL (__cdecl *)(UINT, const wchar_t*, const wchar_t*, PageTextReceiver, void*);
+// Optional. Rename only this page label, never the backing file.
+using RenameDocumentPage = void (__cdecl *)(UINT version, void* token, HWND owner);
 using IsDocumentPageLoading = BOOL (__cdecl *)(UINT, void*, HWND);
 
 struct PageOpenRequest

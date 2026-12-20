@@ -230,6 +230,7 @@ public:
 	bool loadSession(Session & session, bool isSnapshotMode = false, bool shouldLoadFileBrowser = false);
 	void commitStartupLayout();
 	const struct DocumentPageApi* documentPageApi();
+	bool closeDocumentPage(const struct PageCloseRequest& request);
 	BufferID openDocumentPage(const struct PageOpenRequest& request, HWND* selected);
 	void restorePageFocus(const PageFocusTarget& target);
 	BufferID restoreDocumentPage(const sessionFileInfo& info, int view, bool snapshot);

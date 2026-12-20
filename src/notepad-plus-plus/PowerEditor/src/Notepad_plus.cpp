@@ -2269,7 +2269,8 @@ void Notepad_plus::checkDocState()
 	::CheckMenuItem(_mainMenuHandle, IDM_EDIT_SETREADONLY, MF_BYCOMMAND | (isUserReadOnly ? MF_CHECKED : MF_UNCHECKED));
 
 	enableCommand(IDM_FILE_DELETE, isFileExisting, MENU);
-	for (const auto commandId : {IDM_FILE_RENAME, IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
+	enableCommand(IDM_FILE_RENAME, !hosted || curBuf->page()->canRename(), MENU);
+	for (const auto commandId : {IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
 		enableCommand(commandId, !hosted, MENU);
 	enableCommand(IDM_FILE_PRINT, !hosted, MENU | TOOLBAR);
 	enableCommand(IDM_FILE_OPEN_CMD, hosted || isFileExisting, MENU);

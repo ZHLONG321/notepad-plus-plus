@@ -20,6 +20,7 @@ namespace
 		void* _token;
 		std::shared_ptr<SessionLoading> _cover;
 		IsDocumentPageLoading _loading = nullptr;
+		RenameDocumentPage _rename = nullptr;
 		HWND _coverEditor = nullptr;
 		std::wstring read(PageTextField field, HWND editor = nullptr) const
 		{
@@ -30,7 +31,15 @@ namespace
 			return result;
 		}
 	public:
-		PluginPage(const DocumentPageProvider* provider, void* token) : _provider(provider), _token(token) {}
+		PluginPage(const DocumentPageProvider* provider, void* token) : _provider(provider), _token(token)
+		{
+			HMODULE module = nullptr;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(_provider), &module))
+				_rename = reinterpret_cast<RenameDocumentPage>(GetProcAddress(module, "renameDocumentPage"));
+		}
+		bool canRename() const override { return _rename != nullptr; }
+		void rename(HWND owner) override { if (_rename) _rename(DOCUMENT_PAGE_API_VERSION, _token, owner); }
 		~PluginPage() override { _cover.reset(); _provider->release(_token); }
 		void* token(const DocumentPageProvider* provider) const { return _provider == provider ? _token : nullptr; }
 
@@ -124,6 +133,37 @@ const DocumentPageApi* Notepad_plus::documentPageApi()
 		[](void* guard) { delete static_cast<StartupNoActivate*>(guard); }
 	};
 	return &api;
+}
+
+bool Notepad_plus::closeDocumentPage(const PageCloseRequest& request)
+{
+	const HWND owner = _pPublicInterface->getHSelf();
+	if (_startupEditorOnly || _isAttemptingCloseOnQuit || !request.provider || !request.page)
+		return false;
+
+	const auto original = PluginPage::find(request.provider, request.page);
+	if (!original)
+		return false;
+	const auto expectedPage = original->pageHandle();
+
+	bool closed = false;
+	for (const int view : {otherView(), currentView()}) {
+		if (!IsWindowEnabled(owner) || _isAttemptingCloseOnQuit)
+			break;
+		// Closing a view can notify plugins and detach the page. Resolve its
+		// identity afresh before closing a possible copy in the second view.
+		const auto buffer = PluginPage::find(request.provider, request.page);
+		if (!buffer || buffer->page() != expectedPage.lock().get())
+			break;
+		auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
+		if (tabs.getIndexByBuffer(buffer) >= 0) {
+			if (!fileClose(buffer, view))
+				break;
+			closed = true;
+		}
+	}
+	if (closed && IsWindow(owner)) checkDocState();
+	return closed;
 }
 
 BufferID Notepad_plus::openDocumentPage(const PageOpenRequest& request, HWND* selected)

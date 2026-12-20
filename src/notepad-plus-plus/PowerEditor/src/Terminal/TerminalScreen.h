@@ -1,0 +1,54 @@
+// This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
+#pragma once
+#include <windows.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+// RPC headers define "small" as a macro. libvterm uses it as a cell attribute.
+#ifdef small
+#undef small
+#endif
+#include <vterm.h>
+
+namespace terminal
+{
+// Rows are absolute within the retained buffer. The live screen starts at
+// history(). A width of zero denotes the second half of a wide glyph.
+class TerminalScreen
+{
+public:
+    using Output = std::function<void(std::string)>;
+    TerminalScreen(int cols, int rows, bool dark, Output output);
+    ~TerminalScreen();
+    void resize(int cols, int rows);
+    void theme(bool dark);
+    void write(std::string_view bytes);
+    int cols() const;
+    int rows() const;
+    int history() const;
+    long long discarded() const;
+    bool wrapped(int row) const;
+    bool alternate() const;
+    bool mouseEnabled() const;
+    bool cursorVisible() const;
+    // Incrementing generation and low bit indicating OSC 133/633 prompt end.
+    unsigned long long promptMarker() const;
+    POINT cursor() const; // x column and y live row, zero-based
+    VTermScreenCell cell(int row, int col) const;
+    COLORREF color(VTermColor value) const;
+    // Row text in UTF-16. Optional map associates each UTF-16 code unit
+    // with its display column and includes an end-of-line sentinel.
+    std::wstring text(int row, std::vector<int>* columns = nullptr) const;
+    void key(VTermKey key, VTermModifier mods);
+    void character(unsigned codepoint, VTermModifier mods);
+    void paste(std::string_view utf8);
+    void mouse(int row, int col, VTermModifier mods); // live coordinates
+    void button(int button, bool down, VTermModifier mods);
+    void focus(bool active);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+}

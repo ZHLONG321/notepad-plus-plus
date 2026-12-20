@@ -12,6 +12,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "SciLexer", "..\..\scintilla
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "GitWorkspace", "GitWorkspace.vcxproj", "{F370978B-C472-4B6C-B0AC-9C38435FA180}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Terminal", "Terminal.vcxproj", "{A11154E9-5BB6-4FA2-856C-E99888164EDE}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|ARM64 = Debug|ARM64
@@ -58,6 +60,18 @@ Global
 		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|Win32.Build.0 = Release|Win32
 		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|x64.ActiveCfg = Release|x64
 		{F370978B-C472-4B6C-B0AC-9C38435FA180}.Release|x64.Build.0 = Release|x64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|ARM64.Build.0 = Debug|ARM64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|Win32.ActiveCfg = Debug|Win32
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|Win32.Build.0 = Debug|Win32
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|x64.ActiveCfg = Debug|x64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Debug|x64.Build.0 = Debug|x64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|ARM64.ActiveCfg = Release|ARM64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|ARM64.Build.0 = Release|ARM64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|Win32.ActiveCfg = Release|Win32
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|Win32.Build.0 = Release|Win32
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|x64.ActiveCfg = Release|x64
+		{A11154E9-5BB6-4FA2-856C-E99888164EDE}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

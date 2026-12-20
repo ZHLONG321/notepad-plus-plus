@@ -1,0 +1,911 @@
+// This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
+#include "TerminalView.h"
+#include "Diagnostics.h"
+#include "TerminalInteraction.h"
+#include "TerminalPrediction.h"
+#include "TerminalScreen.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace terminal
+{
+namespace
+{
+constexpr wchar_t windowClass[] = L"NppTerminalView";
+constexpr UINT initializeMessage = WM_APP + 1;
+constexpr UINT outputMessage = WM_APP + 2;
+constexpr UINT_PTR predictionTimer = 1;
+constexpr UINT_PTR outputTimer = 2;
+constexpr UINT predictionTimeout = 1200;
+constexpr ULONGLONG paintInterval = 16;
+
+void fill(HDC dc, const RECT& bounds, COLORREF color)
+{
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+size_t appendGlyph(uint32_t codepoint, wchar_t* text)
+{
+    if (codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff))
+        codepoint = 0xfffd;
+    if (codepoint <= 0xffff)
+    {
+        text[0] = static_cast<wchar_t>(codepoint);
+        return 1;
+    }
+    codepoint -= 0x10000;
+    text[0] = static_cast<wchar_t>(0xd800 + (codepoint >> 10));
+    text[1] = static_cast<wchar_t>(0xdc00 + (codepoint & 0x3ff));
+    return 2;
+}
+
+struct PaintStyle
+{
+    COLORREF fg;
+    COLORREF bg;
+    unsigned font;
+    unsigned underline;
+    bool strike;
+
+    bool operator==(const PaintStyle& other) const
+    {
+        return fg == other.fg && bg == other.bg && font == other.font &&
+            underline == other.underline && strike == other.strike;
+    }
+};
+
+struct BackBuffer
+{
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    int width = 0;
+    int height = 0;
+
+    ~BackBuffer() { reset(); }
+
+    void reset()
+    {
+        if (dc && previous && previous != HGDI_ERROR) SelectObject(dc, previous);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        dc = nullptr;
+        bitmap = nullptr;
+        previous = nullptr;
+        width = height = 0;
+    }
+
+    bool prepare(HDC target, int cx, int cy)
+    {
+        if (dc && width == cx && height == cy) return true;
+        reset();
+        dc = CreateCompatibleDC(target);
+        if (dc) bitmap = CreateCompatibleBitmap(target, cx, cy);
+        if (bitmap) previous = SelectObject(dc, bitmap);
+        if (!previous || previous == HGDI_ERROR)
+        {
+            reset();
+            return false;
+        }
+        width = cx;
+        height = cy;
+        return true;
+    }
+};
+
+struct ScreenReply
+{
+    explicit ScreenReply(bool& active) : flag(active), previous(std::exchange(flag, true)) {}
+    ~ScreenReply() { flag = previous; }
+
+    bool& flag;
+    bool previous;
+};
+}
+
+struct TerminalView::State : std::enable_shared_from_this<State>
+{
+    State(bool darkTheme, bool sshSession, bool copy, bool paste, ViewEvents callbacks,
+        std::shared_ptr<PaneDiagnosticCounters> counters) :
+        events(std::move(callbacks)), diagnostics(std::move(counters)), dark(darkTheme),
+        ssh(sshSession), copyOnSelect(copy), middlePaste(paste) {}
+
+    ~State()
+    {
+        interaction.reset();
+        screen.reset();
+        for (const auto font : fonts)
+            if (font) DeleteObject(font);
+    }
+
+    ViewEvents events;
+    std::shared_ptr<PaneDiagnosticCounters> diagnostics;
+    HWND hwnd = nullptr;
+    std::unique_ptr<TerminalScreen> screen;
+    std::unique_ptr<TerminalInteraction> interaction;
+    TerminalPrediction prediction;
+    BackBuffer buffer;
+    std::array<HFONT, 4> fonts{};
+    std::array<int, 256> advances{};
+    std::string queued;
+    ULONGLONG lastPaint = 0;
+    UINT dpi = 0;
+    int cellWidth = 1;
+    int cellHeight = 1;
+    int reportedCols = 0;
+    int reportedRows = 0;
+    bool dark;
+    bool ssh;
+    bool copyOnSelect;
+    bool middlePaste;
+    bool shown = true;
+    bool focused = false;
+    bool ready = false;
+    bool failed = false;
+    bool initializing = false;
+    bool terminating = false;
+    bool replying = false;
+    bool processing = false;
+    bool caretCreated = false;
+    bool caretShown = false;
+
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
+    {
+        if (message == WM_NCCREATE)
+        {
+            const auto* creation = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            auto* state = static_cast<State*>(creation->lpCreateParams);
+            state->hwnd = window;
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+            return TRUE;
+        }
+
+        auto* pointer = reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        const auto state = pointer ? pointer->weak_from_this().lock() : nullptr;
+        if (!state) return DefWindowProcW(window, message, wp, lp);
+        try
+        {
+            return state->dispatch(window, message, wp, lp);
+        }
+        catch (...)
+        {
+            state->fail();
+            return 0;
+        }
+    }
+
+    LRESULT dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp)
+    {
+        switch (message)
+        {
+        case initializeMessage:
+            initializing = false;
+            initialize();
+            return 0;
+        case outputMessage:
+            if (HIWORD(GetQueueStatus(QS_INPUT)) && SetTimer(window, outputTimer, USER_TIMER_MINIMUM, nullptr))
+                return 0;
+            processOutput();
+            return 0;
+        case WM_TIMER:
+            if (wp == predictionTimer)
+            {
+                stopPrediction();
+                return 0;
+            }
+            if (wp == outputTimer)
+            {
+                KillTimer(window, outputTimer);
+                processOutput();
+                return 0;
+            }
+            break;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            paint(window);
+            return 0;
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED)
+                buffer.reset();
+            arrange();
+            return 0;
+        case WM_DPICHANGED:
+        case WM_DPICHANGED_AFTERPARENT:
+            arrange();
+            return 0;
+        case WM_SETFOCUS:
+            changeFocus(true);
+            break;
+        case WM_KILLFOCUS:
+            changeFocus(false);
+            break;
+        case WM_DESTROY:
+            teardown();
+            return 0;
+        case WM_NCDESTROY:
+            hwnd = nullptr;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            return DefWindowProcW(window, message, wp, lp);
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_VSCROLL:
+        case WM_IME_STARTCOMPOSITION:
+            stopPrediction();
+            break;
+        }
+
+        LRESULT result = 0;
+        if (!terminating && !failed && interaction && interaction->message(message, wp, lp, result))
+        {
+            if (message == WM_VSCROLL || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+                updateCaret();
+            return result;
+        }
+        return DefWindowProcW(window, message, wp, lp);
+    }
+
+    void create(HWND parent)
+    {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windowClass, &module))
+            throw std::runtime_error("Could not locate the native terminal window module.");
+
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = windowProc;
+        wc.hInstance = module;
+        wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+        wc.lpszClassName = windowClass;
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            throw std::runtime_error("Could not register the native terminal window.");
+
+        if (!CreateWindowExW(0, windowClass, L"", WS_CHILD | WS_TABSTOP | WS_VSCROLL |
+            WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, parent, nullptr, module, this))
+            throw std::runtime_error("Could not create the native terminal window.");
+
+        scheduleInitialize();
+    }
+
+    void scheduleInitialize()
+    {
+        if (initializing || ready || failed || terminating || !hwnd) return;
+        initializing = PostMessageW(hwnd, initializeMessage, 0, 0) != FALSE;
+        if (!initializing) fail(GetLastError());
+    }
+
+    bool showing() const { return shown && hwnd && IsWindowVisible(hwnd); }
+
+    HFONT font(unsigned style = 0) const
+    {
+        if (fonts[style]) return fonts[style];
+        if (fonts[0]) return fonts[0];
+        return static_cast<HFONT>(GetStockObject(SYSTEM_FIXED_FONT));
+    }
+
+    bool updateFonts()
+    {
+        UINT newDpi = GetDpiForWindow(hwnd);
+        if (!newDpi) newDpi = USER_DEFAULT_SCREEN_DPI;
+        if (dpi == newDpi) return false;
+
+        dpi = newDpi;
+        destroyCaret();
+        for (unsigned style = 0; style < fonts.size(); ++style)
+        {
+            if (fonts[style]) DeleteObject(fonts[style]);
+            fonts[style] = CreateFontW(-MulDiv(11, static_cast<int>(dpi), 72), 0, 0, 0,
+                style & 1 ? FW_BOLD : FW_NORMAL, (style & 2) != 0, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                FIXED_PITCH | FF_MODERN, L"Consolas");
+        }
+
+        const HDC dc = GetDC(hwnd);
+        if (dc)
+        {
+            const auto previous = SelectObject(dc, font());
+            TEXTMETRICW metrics{};
+            if (GetTextMetricsW(dc, &metrics))
+            {
+                cellWidth = (std::max)(1, static_cast<int>(metrics.tmAveCharWidth));
+                cellHeight = (std::max)(1, static_cast<int>(metrics.tmHeight + metrics.tmExternalLeading));
+            }
+            if (previous) SelectObject(dc, previous);
+            ReleaseDC(hwnd, dc);
+        }
+        advances.fill(cellWidth);
+        return true;
+    }
+
+    std::pair<int, int> dimensions(RECT rc) const
+    {
+        constexpr int maxSize = (std::numeric_limits<SHORT>::max)();
+        return { std::clamp(static_cast<int>(rc.right) / cellWidth, 2, maxSize),
+            std::clamp(static_cast<int>(rc.bottom) / cellHeight, 1, maxSize) };
+    }
+
+    void initialize()
+    {
+        if (ready || failed || terminating || !hwnd) return;
+        RECT rc{};
+        if (!GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+        updateFonts();
+
+        const auto [cols, rows] = dimensions(rc);
+        screen = std::make_unique<TerminalScreen>(cols, rows, dark,
+            [this](std::string bytes) { send(std::move(bytes)); });
+        interaction = std::make_unique<TerminalInteraction>(hwnd, *screen, copyOnSelect, middlePaste);
+        interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+        interaction->output();
+        reportSize();
+        if (terminating || failed) return;
+
+        ready = true;
+        if (diagnostics) diagnostics->ready.set(1);
+        if (const auto callback = events.ready) callback();
+        if (focused && hwnd && screen && !failed)
+        {
+            ScreenReply replyScope(replying);
+            screen->focus(true);
+        }
+        updateCaret();
+        invalidate();
+    }
+
+    void arrange()
+    {
+        if (!hwnd || failed || terminating) return;
+        RECT rc{};
+        if (!GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+        if (!ready)
+        {
+            scheduleInitialize();
+            return;
+        }
+        const bool fontsChanged = updateFonts();
+        const auto [cols, rows] = dimensions(rc);
+        if (!fontsChanged && cols == screen->cols() && rows == screen->rows()) return;
+        stopPrediction();
+        interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+        {
+            ScreenReply replyScope(replying);
+            if (cols != screen->cols() || rows != screen->rows()) screen->resize(cols, rows);
+        }
+        interaction->output();
+        reportSize();
+        updateCaret();
+        invalidate();
+    }
+
+    void reportSize()
+    {
+        const int cols = screen->cols();
+        const int rows = screen->rows();
+        if (cols == reportedCols && rows == reportedRows) return;
+        reportedCols = cols;
+        reportedRows = rows;
+        if (diagnostics)
+        {
+            diagnostics->resizeCount.add(1);
+            diagnostics->lastResizeTick.tick();
+        }
+        if (const auto callback = events.resize) callback(cols, rows);
+    }
+
+    void changeFocus(bool active)
+    {
+        if (focused == active || terminating || failed) return;
+        focused = active;
+        if (diagnostics)
+        {
+            diagnostics->focused.set(focused);
+            diagnostics->focusTick.tick();
+        }
+        if (!focused)
+        {
+            stopPrediction();
+            destroyCaret();
+        }
+        if (focused)
+            if (const auto callback = events.focused) callback();
+
+        if (screen && ready && hwnd && !failed && !terminating)
+        {
+            ScreenReply replyScope(replying);
+            screen->focus(focused);
+        }
+        updateCaret();
+        invalidate();
+    }
+
+    void destroyCaret()
+    {
+        if (caretCreated) DestroyCaret();
+        caretCreated = caretShown = false;
+    }
+
+    int firstRow() const
+    {
+        return std::clamp(interaction->firstRow(), 0, screen->history());
+    }
+
+    int predictedCells() const
+    {
+        // The predictor accepts only single-cell ASCII input.
+        return static_cast<int>(prediction.text().size());
+    }
+
+    void updateCaret()
+    {
+        if (terminating || !focused || !showing() || !ready || !screen || !interaction || failed ||
+            !screen->cursorVisible() ||
+            firstRow() != screen->history())
+        {
+            if (caretShown && hwnd) HideCaret(hwnd);
+            caretShown = false;
+            return;
+        }
+        if (!caretCreated) caretCreated = CreateCaret(hwnd, nullptr, cellWidth, cellHeight) != FALSE;
+        if (!caretCreated) return;
+        const auto cursor = screen->cursor();
+        const int col = std::clamp(static_cast<int>(cursor.x) + predictedCells(), 0, screen->cols() - 1);
+        const int row = std::clamp(static_cast<int>(cursor.y), 0, screen->rows() - 1);
+        SetCaretPos(col * cellWidth, row * cellHeight);
+        if (!caretShown) caretShown = ShowCaret(hwnd) != FALSE;
+    }
+
+    void show(bool visible)
+    {
+        shown = visible;
+        if (!shown)
+        {
+            stopPrediction();
+            buffer.reset();
+        }
+        updateCaret();
+        invalidate();
+    }
+
+    void changeTheme(bool isDark)
+    {
+        if (dark == isDark) return;
+        dark = isDark;
+        if (screen && interaction)
+        {
+            screen->theme(dark);
+            interaction->layout(cellWidth, cellHeight, 0, 0, font(), dark);
+        }
+        invalidate();
+    }
+
+    void invalidate()
+    {
+        if (showing()) InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void stopPrediction()
+    {
+        if (hwnd) KillTimer(hwnd, predictionTimer);
+        if (!ssh) return;
+        const bool changed = !prediction.text().empty();
+        prediction.stop();
+        if (changed)
+        {
+            updateCaret();
+            invalidate();
+        }
+    }
+
+    void send(std::string bytes)
+    {
+        if (bytes.empty() || !ready || failed || terminating) return;
+        if (replying)
+        {
+            if (const auto callback = events.reply) callback(std::move(bytes));
+            return;
+        }
+
+        if (diagnostics)
+        {
+            diagnostics->inputBytes.add(static_cast<LONG64>(bytes.size()));
+            diagnostics->lastInputTick.tick();
+        }
+        if (ssh && showing() && focused && !processing && queued.empty() &&
+            interaction && !screen->alternate() && firstRow() == screen->history())
+        {
+            prediction.input(*screen, bytes);
+            if (prediction.pending())
+            {
+                if (!SetTimer(hwnd, predictionTimer, predictionTimeout, nullptr)) prediction.stop();
+            }
+            else
+                KillTimer(hwnd, predictionTimer);
+            updateCaret();
+            invalidate();
+        }
+        else
+            stopPrediction();
+
+        if (const auto callback = events.input) callback(std::move(bytes));
+    }
+
+    void queue(std::string_view bytes)
+    {
+        if (bytes.empty() || terminating || failed) return;
+        if (!ready || !hwnd || processing || !queued.empty())
+        {
+            fail();
+            return;
+        }
+        queued.assign(bytes);
+        if (!PostMessageW(hwnd, outputMessage, 0, 0))
+        {
+            fail(GetLastError());
+            return;
+        }
+        if (diagnostics)
+        {
+            diagnostics->sentBatches.add(1);
+            diagnostics->sentBytes.add(static_cast<LONG64>(bytes.size()));
+            diagnostics->lastSendTick.tick();
+            diagnostics->outstanding.set(1);
+        }
+    }
+
+    void processOutput()
+    {
+        if (!ready || !screen || !interaction || queued.empty() || failed || terminating) return;
+
+        processing = true;
+        const auto bytes = std::exchange(queued, {});
+        {
+            ScreenReply replyScope(replying);
+            screen->write(bytes);
+        }
+        if (terminating || failed || !hwnd) return;
+        if (ssh)
+        {
+            if (screen->alternate())
+                stopPrediction();
+            else
+                prediction.output(*screen);
+        }
+
+        interaction->output();
+        updateCaret();
+        invalidate();
+        if (showing() && GetTickCount64() - lastPaint >= paintInterval &&
+            !HIWORD(GetQueueStatus(QS_INPUT)))
+            UpdateWindow(hwnd);
+        if (terminating || failed || !hwnd) return;
+
+        processing = false;
+        if (diagnostics)
+        {
+            diagnostics->ackedBatches.add(1);
+            diagnostics->lastAckTick.tick();
+            diagnostics->outstanding.set(0);
+        }
+        if (const auto callback = events.drained) callback();
+    }
+
+    bool translate(MSG& message)
+    {
+        if (!interaction || failed || terminating) return false;
+        if (message.hwnd == hwnd && message.wParam == 'F' && GetKeyState(VK_CONTROL) < 0 &&
+            GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_SHIFT) >= 0)
+            stopPrediction();
+        try
+        {
+            const bool handled = interaction->translate(message);
+            updateCaret();
+            return handled;
+        }
+        catch (...)
+        {
+            fail();
+            return true;
+        }
+    }
+
+    PaintStyle style(const VTermScreenCell& cell, bool selected) const
+    {
+        COLORREF fg = screen->color(cell.fg);
+        COLORREF bg = screen->color(cell.bg);
+        if (cell.attrs.reverse) std::swap(fg, bg);
+        if (selected)
+        {
+            fg = dark ? RGB(255, 255, 255) : GetSysColor(COLOR_HIGHLIGHTTEXT);
+            bg = dark ? RGB(42, 72, 111) : GetSysColor(COLOR_HIGHLIGHT);
+        }
+        if (cell.attrs.conceal) fg = bg;
+        return {fg, bg, (cell.attrs.bold ? 1u : 0u) | (cell.attrs.italic ? 2u : 0u),
+            cell.attrs.underline, cell.attrs.strike != 0};
+    }
+
+    void drawText(HDC dc, RECT rect, const PaintStyle& paint, const wchar_t* text,
+        UINT count, const int* spacing = nullptr) const
+    {
+        SelectObject(dc, font(paint.font));
+        SetTextColor(dc, paint.fg);
+        SetBkColor(dc, paint.bg);
+        ExtTextOutW(dc, rect.left, rect.top, ETO_CLIPPED | ETO_OPAQUE, &rect, text, count, spacing);
+        if (paint.underline)
+        {
+            fill(dc, {rect.left, rect.bottom - 2, rect.right, rect.bottom - 1}, paint.fg);
+            if (paint.underline == 2)
+                fill(dc, {rect.left, rect.bottom - 4, rect.right, rect.bottom - 3}, paint.fg);
+        }
+        if (paint.strike)
+        {
+            const LONG middle = (rect.top + rect.bottom) / 2;
+            fill(dc, {rect.left, middle, rect.right, middle + 1}, paint.fg);
+        }
+    }
+
+    void paintRow(HDC dc, int row, int y, const RECT& dirty) const
+    {
+        std::array<wchar_t, 256> run{};
+        UINT count = 0;
+        int runStart = 0;
+        PaintStyle runStyle{};
+        const auto flush = [&] {
+            if (!count) return;
+            drawText(dc, {runStart * cellWidth, y, (runStart + static_cast<int>(count)) * cellWidth,
+                y + cellHeight}, runStyle, run.data(), count, advances.data());
+            count = 0;
+        };
+
+        const int cols = screen->cols();
+        int col = (std::max)(0, static_cast<int>(dirty.left) / cellWidth - 1);
+        const int end = (std::min)(cols, static_cast<int>(dirty.right) / cellWidth + 1);
+        while (col < end)
+        {
+            const auto cell = screen->cell(row, col);
+            if (!cell.width)
+            {
+                flush();
+                ++col;
+                continue;
+            }
+            const int width = std::clamp(static_cast<int>(cell.width), 1, cols - col);
+            const bool selected = interaction->selected(row, col) ||
+                (width > 1 && interaction->selected(row, col + 1));
+            const auto paint = style(cell, selected);
+            if (width == 1 && cell.chars[0] < 0x7f && cell.chars[1] == 0)
+            {
+                if (count && (!(paint == runStyle) || count == run.size())) flush();
+                if (!count)
+                {
+                    runStart = col;
+                    runStyle = paint;
+                }
+                run[count++] = cell.chars[0] < 0x20 ? L' ' : static_cast<wchar_t>(cell.chars[0]);
+            }
+            else
+            {
+                flush();
+                wchar_t text[VTERM_MAX_CHARS_PER_CELL * 2]{};
+                size_t length = 0;
+                for (auto cp : cell.chars)
+                {
+                    if (!cp) break;
+                    length += appendGlyph(cp, text + length);
+                }
+                drawText(dc, {col * cellWidth, y, (col + width) * cellWidth, y + cellHeight},
+                    paint, text, static_cast<UINT>(length));
+            }
+            col += width;
+        }
+        flush();
+    }
+
+    void paintScreen(HDC dc, const RECT& dirty, const RECT& client)
+    {
+        if (!ready || !screen || !interaction || failed)
+        {
+            fill(dc, dirty, dark ? RGB(30, 30, 30) : RGB(255, 255, 255));
+            if (failed)
+            {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, dark ? RGB(225, 225, 225) : RGB(35, 35, 35));
+                SelectObject(dc, font());
+                RECT status = client;
+                InflateRect(&status, -12, -12);
+                DrawTextW(dc, L"Could not display this terminal. Close the tab and open a new one.",
+                    -1, &status, DT_NOPREFIX | DT_WORDBREAK);
+            }
+            return;
+        }
+
+        VTermColor defaultBackground{};
+        defaultBackground.type = VTERM_COLOR_DEFAULT_BG;
+        fill(dc, dirty, screen->color(defaultBackground));
+        const int topRow = firstRow();
+        const int first = (std::max)(0, static_cast<int>(dirty.top) / cellHeight);
+        const int last = (std::min)(screen->rows(), static_cast<int>(dirty.bottom) / cellHeight + 1);
+        for (int row = first; row < last; ++row)
+            paintRow(dc, topRow + row, row * cellHeight, dirty);
+
+        if (ssh && focused && topRow == screen->history() && !prediction.text().empty())
+        {
+            const auto cursor = screen->cursor();
+            const int col = static_cast<int>(cursor.x);
+            if (col >= 0 && col < screen->cols() && cursor.y >= 0 && cursor.y < screen->rows())
+            {
+                const auto text = prediction.text();
+                const int count = (std::min)({static_cast<int>(text.size()), screen->cols() - col,
+                    static_cast<int>(advances.size())});
+                const auto cell = screen->cell(topRow + static_cast<int>(cursor.y), col);
+                auto paint = style(cell, false);
+                paint.fg = RGB((GetRValue(paint.fg) + GetRValue(paint.bg)) / 2,
+                    (GetGValue(paint.fg) + GetGValue(paint.bg)) / 2,
+                    (GetBValue(paint.fg) + GetBValue(paint.bg)) / 2);
+                paint.underline = 0;
+                paint.strike = false;
+                drawText(dc, {col * cellWidth, cursor.y * cellHeight, (col + count) * cellWidth,
+                    (cursor.y + 1) * cellHeight}, paint, text.data(), static_cast<UINT>(count), advances.data());
+            }
+        }
+        if (!focused && topRow == screen->history() && screen->cursorVisible())
+        {
+            const auto cursor = screen->cursor();
+            if (cursor.x >= 0 && cursor.x < screen->cols() && cursor.y >= 0 && cursor.y < screen->rows())
+            {
+                RECT outline{cursor.x * cellWidth, cursor.y * cellHeight,
+                    (cursor.x + 1) * cellWidth, (cursor.y + 1) * cellHeight};
+                VTermColor foreground{};
+                foreground.type = VTERM_COLOR_DEFAULT_FG;
+                SetDCBrushColor(dc, screen->color(foreground));
+                FrameRect(dc, &outline, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        }
+    }
+
+    void paint(HWND window)
+    {
+        PAINTSTRUCT ps{};
+        const HDC target = BeginPaint(window, &ps);
+        if (!target) return;
+        struct End
+        {
+            HWND window;
+            PAINTSTRUCT& ps;
+            ~End() { EndPaint(window, &ps); }
+        } end{window, ps};
+        RECT client{};
+        if (!showing() || IsRectEmpty(&ps.rcPaint) || !GetClientRect(window, &client)) return;
+
+        const bool buffered = buffer.prepare(target, static_cast<int>(client.right), static_cast<int>(client.bottom));
+        const HDC render = buffered ? buffer.dc : target;
+        {
+            const int saved = SaveDC(render);
+            struct Restore
+            {
+                HDC dc;
+                int saved;
+                ~Restore() { if (saved) RestoreDC(dc, saved); }
+            } restore{render, saved};
+            if (saved) IntersectClipRect(render, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+            paintScreen(render, ps.rcPaint, client);
+        }
+        if (buffered && !BitBlt(target, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+            ps.rcPaint.bottom - ps.rcPaint.top, render, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY))
+            return;
+
+        lastPaint = GetTickCount64();
+        if (diagnostics && ready && !failed)
+        {
+            diagnostics->paintCount.add(1);
+            diagnostics->lastPaintTick.tick();
+        }
+    }
+
+    void fail(DWORD error = 0) noexcept
+    {
+        if (std::exchange(failed, true) || terminating) return;
+        ready = false;
+        processing = false;
+        queued.clear();
+        stopPrediction();
+        destroyCaret();
+        if (hwnd) KillTimer(hwnd, outputTimer);
+        if (diagnostics)
+        {
+            if (error) diagnostics->postError.set(error);
+            diagnostics->ready.set(0);
+            diagnostics->focused.set(0);
+            diagnostics->outstanding.set(0);
+            diagnostics->failed.set(1);
+        }
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        try
+        {
+            if (auto callback = std::move(events.failed)) callback();
+        }
+        catch (...) {}
+    }
+
+    void teardown()
+    {
+        terminating = true;
+        events = {};
+        diagnostics.reset();
+        stopPrediction();
+        if (hwnd) KillTimer(hwnd, outputTimer);
+        destroyCaret();
+        queued.clear();
+        buffer.reset();
+    }
+
+    void shutdown()
+    {
+        teardown();
+        if (hwnd) DestroyWindow(hwnd);
+    }
+};
+
+TerminalView::TerminalView(HWND parent, bool dark, bool ssh, bool copyOnSelect, bool middlePaste,
+    ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics) :
+    _state(std::make_shared<State>(dark, ssh, copyOnSelect, middlePaste, std::move(events), std::move(diagnostics)))
+{
+    _state->create(parent);
+}
+
+TerminalView::~TerminalView()
+{
+    _state->shutdown();
+}
+
+HWND TerminalView::window() const
+{
+    return _state->hwnd;
+}
+
+void TerminalView::focus()
+{
+    const auto state = _state;
+    if (state->showing()) SetFocus(state->hwnd);
+}
+
+void TerminalView::visible(bool show)
+{
+    const auto state = _state;
+    state->show(show);
+}
+
+void TerminalView::theme(bool dark)
+{
+    const auto state = _state;
+    state->changeTheme(dark);
+}
+
+void TerminalView::write(std::string_view utf8)
+{
+    const auto state = _state;
+    try
+    {
+        state->queue(utf8);
+    }
+    catch (...)
+    {
+        state->fail();
+    }
+}
+
+bool TerminalView::translate(MSG& message)
+{
+    const auto state = _state;
+    return state->translate(message);
+}
+}
