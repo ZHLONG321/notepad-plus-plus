@@ -70,7 +70,7 @@
       <AdditionalIncludeDirectories>..\src\Terminal;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Link>
-      <AdditionalDependencies>gdi32.lib;imm32.lib;comdlg32.lib;comctl32.lib;oleaut32.lib;version.lib;advapi32.lib;ole32.lib;shell32.lib;shlwapi.lib;uuid.lib;uxtheme.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>usp10.lib;gdi32.lib;imm32.lib;comdlg32.lib;comctl32.lib;oleaut32.lib;version.lib;advapi32.lib;ole32.lib;shell32.lib;shlwapi.lib;uuid.lib;uxtheme.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <SubSystem>Windows</SubSystem>
       <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>

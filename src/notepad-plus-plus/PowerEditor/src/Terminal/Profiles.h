@@ -8,6 +8,14 @@
 
 namespace terminal
 {
+	struct TerminalFontSettings
+	{
+		std::wstring font;
+		std::wstring fallback;
+		int size100 = 1200;
+		bool ligatures = true;
+	};
+
 	struct Profile
 	{
 		std::wstring id;
@@ -29,7 +37,8 @@ namespace terminal
 		std::vector<Profile> list() const;
 		Profile defaultLocal() const;
 		std::optional<Profile> newSsh(HWND owner);
-		void settings(HWND owner, bool ssh);
+		TerminalFontSettings fontSettings() const;
+		bool settings(HWND owner, bool ssh);
 
 	private:
 		HINSTANCE _module;

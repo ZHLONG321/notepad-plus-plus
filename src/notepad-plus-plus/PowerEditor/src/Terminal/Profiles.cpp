@@ -12,8 +12,10 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <new>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace terminal
@@ -42,10 +44,19 @@ namespace terminal
 			bool middlePaste = false;
 		};
 
+		struct FontPreferences
+		{
+			std::optional<std::wstring> font;
+			std::optional<std::wstring> fallback;
+			int size100 = TerminalFontSettings{}.size100;
+			bool ligatures = true;
+		};
+
 		struct Settings
 		{
 			LocalSettings local;
 			std::vector<SshSettings> ssh;
+			FontPreferences fonts;
 		};
 
 		struct Shell
@@ -65,6 +76,92 @@ namespace terminal
 		{
 			return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
 				static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+		}
+
+		struct FontMatch
+		{
+			const wchar_t* requested;
+			const wchar_t* alias;
+			wchar_t face[LF_FACESIZE]{};
+		};
+
+		int CALLBACK matchFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD, LPARAM data)
+		{
+			auto& match = *reinterpret_cast<FontMatch*>(data);
+			if (!equalName(font->lfFaceName, match.requested) &&
+				(!match.alias || !equalName(font->lfFaceName, match.alias)))
+				return 1;
+			lstrcpynW(match.face, font->lfFaceName, LF_FACESIZE);
+			return 0;
+		}
+
+		void findFont(HDC dc, FontMatch& match)
+		{
+			LOGFONTW query{};
+			query.lfCharSet = DEFAULT_CHARSET;
+			lstrcpynW(query.lfFaceName, match.requested, LF_FACESIZE);
+			EnumFontFamiliesExW(dc, &query, matchFont, reinterpret_cast<LPARAM>(&match), 0);
+		}
+
+		TerminalFontSettings automaticFonts()
+		{
+			const auto dc = GetDC(nullptr);
+			if (!dc)
+				return {};
+
+			constexpr auto yaHei = L"Microsoft YaHei UI";
+			constexpr auto localizedYaHei = L"\u5fae\u8f6f\u96c5\u9ed1 UI";
+			FontMatch primary{L"JetBrains Mono", nullptr};
+			FontMatch fallback{yaHei, localizedYaHei};
+			findFont(dc, primary);
+			if (primary.face[0])
+			{
+				findFont(dc, fallback);
+				if (!fallback.face[0])
+				{
+					fallback.requested = localizedYaHei;
+					fallback.alias = yaHei;
+					findFont(dc, fallback);
+				}
+			}
+			ReleaseDC(nullptr, dc);
+			if (!primary.face[0] || !fallback.face[0])
+				return {};
+			return {primary.face, fallback.face};
+		}
+
+		int CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD, LPARAM data)
+		{
+			if (font->lfFaceName[0] && font->lfFaceName[0] != L'@')
+			{
+				try
+				{
+					reinterpret_cast<std::vector<std::wstring>*>(data)->emplace_back(font->lfFaceName);
+				}
+				catch (const std::bad_alloc&)
+				{
+					return 0;
+				}
+			}
+			return 1;
+		}
+
+		std::vector<std::wstring> installedFonts(HWND window)
+		{
+			std::vector<std::wstring> fonts;
+			if (const auto dc = GetDC(window))
+			{
+				LOGFONTW query{};
+				query.lfCharSet = DEFAULT_CHARSET;
+				EnumFontFamiliesExW(dc, &query, collectFont, reinterpret_cast<LPARAM>(&fonts), 0);
+				ReleaseDC(window, dc);
+			}
+			std::sort(fonts.begin(), fonts.end(), [](const auto& a, const auto& b)
+			{
+				return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+			});
+			fonts.erase(std::unique(fonts.begin(), fonts.end(), equalName), fonts.end());
+			return fonts;
 		}
 
 		std::wstring variable(const wchar_t* name)
@@ -431,6 +528,22 @@ namespace terminal
 				for (auto* env = local->FirstChildElement(L"Environment"); env; env = env->NextSiblingElement(L"Environment"))
 					result.local.environment.push_back(attribute(*env, L"entry"));
 			}
+			if (const auto* appearance = root->FirstChildElement(L"Appearance"))
+			{
+				// A missing name uses the automatic default. An empty name is an explicit choice.
+				if (const auto* face = appearance->Attribute(L"font"))
+					result.fonts.font = face;
+				if (const auto* face = appearance->Attribute(L"fallback"))
+					result.fonts.fallback = face;
+				const auto size = attribute(*appearance, L"size100");
+				if (!size.empty() && validDecimal(size, INT_MAX, false))
+				{
+					const auto size100 = std::stoi(size);
+					if (size100 >= 100)
+						result.fonts.size100 = size100;
+				}
+				result.fonts.ligatures = attribute(*appearance, L"ligatures") != L"no";
+			}
 			for (auto* node = root->FirstChildElement(L"SSH"); node; node = node->NextSiblingElement(L"SSH"))
 			{
 				const auto auth = attribute(*node, L"authentication");
@@ -476,6 +589,21 @@ namespace terminal
 				auto* env = new TiXmlElement(L"Environment");
 				local->LinkEndChild(env);
 				env->SetAttribute(L"entry", entry.c_str());
+			}
+			const auto& fonts = settings.fonts;
+			const int defaultSize = TerminalFontSettings{}.size100;
+			if (fonts.font || fonts.fallback || fonts.size100 != defaultSize || !fonts.ligatures)
+			{
+				auto* appearance = new TiXmlElement(L"Appearance");
+				root->LinkEndChild(appearance);
+				if (fonts.font)
+					appearance->SetAttribute(L"font", fonts.font->c_str());
+				if (fonts.fallback)
+					appearance->SetAttribute(L"fallback", fonts.fallback->c_str());
+				if (fonts.size100 != defaultSize)
+					appearance->SetAttribute(L"size100", fonts.size100);
+				if (!fonts.ligatures)
+					appearance->SetAttribute(L"ligatures", L"no");
 			}
 			for (const auto& entry : settings.ssh)
 			{
@@ -614,10 +742,96 @@ namespace terminal
 			return entries;
 		}
 
+		std::wstring fontSizeText(int size100)
+		{
+			auto text = std::to_wstring(size100 / 100);
+			const int fraction = size100 % 100;
+			if (fraction)
+			{
+				text += L'.';
+				text += static_cast<wchar_t>(L'0' + fraction / 10);
+				if (fraction % 10)
+					text += static_cast<wchar_t>(L'0' + fraction % 10);
+			}
+			return text;
+		}
+
+		std::optional<int> parseFontSize(const std::wstring& text)
+		{
+			const auto separator = text.find_first_of(L".,");
+			const auto whole = text.substr(0, separator);
+			if (whole.empty() || !validDecimal(whole, INT_MAX / 100, false))
+				return std::nullopt;
+
+			int size100 = std::stoi(whole) * 100;
+			if (separator != text.npos)
+			{
+				const auto fraction = text.substr(separator + 1);
+				if (fraction.empty() || fraction.size() > 2 || !validDecimal(fraction, 99, true))
+					return std::nullopt;
+				const int hundredths = std::stoi(fraction) * (fraction.size() == 1 ? 10 : 1);
+				if (size100 > INT_MAX - hundredths)
+					return std::nullopt;
+				size100 += hundredths;
+			}
+			return size100;
+		}
+
+		void showFontChoices(HWND window, int id, const std::vector<std::wstring>& fonts,
+			const std::optional<std::wstring>& chosen, const std::wstring& automatic, const wchar_t* empty)
+		{
+			const auto add = [=](const wchar_t* name)
+			{
+				return SendDlgItemMessageW(window, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+			};
+			const auto autoLabel = L"Automatic (" + automatic + L")";
+			add(autoLabel.c_str());
+			add(empty);
+			LRESULT selection = !chosen ? 0 : chosen->empty() ? 1 : CB_ERR;
+			for (const auto& font : fonts)
+			{
+				const auto index = add(font.c_str());
+				if (chosen && equalName(*chosen, font))
+					selection = index;
+			}
+			if (selection == CB_ERR && chosen)
+				selection = add(chosen->c_str()); // Keep a saved face if that font is now unavailable.
+			SendDlgItemMessageW(window, id, CB_SETCURSEL, selection, 0);
+		}
+
+		bool readFontChoice(HWND window, int id, std::optional<std::wstring>& choice)
+		{
+			const auto selected = SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0);
+			if (selected == CB_ERR)
+				return false;
+			if (selected == 0)
+			{
+				choice.reset();
+				return true;
+			}
+			if (selected == 1)
+			{
+				choice.emplace();
+				return true;
+			}
+			const auto length = SendDlgItemMessageW(window, id, CB_GETLBTEXTLEN, selected, 0);
+			if (length == CB_ERR)
+				return false;
+			std::wstring name(static_cast<size_t>(length) + 1, L'\0');
+			const auto read = SendDlgItemMessageW(window, id, CB_GETLBTEXT, selected,
+				reinterpret_cast<LPARAM>(name.data()));
+			if (read == CB_ERR)
+				return false;
+			name.resize(static_cast<size_t>(read));
+			choice = std::move(name);
+			return true;
+		}
+
 		struct LocalDialog
 		{
 			std::wstring file;
 			LocalSettings values;
+			FontPreferences fonts;
 			std::vector<Shell> shells;
 			std::vector<std::wstring> arguments;
 			int selected = -1;
@@ -661,6 +875,14 @@ namespace terminal
 				CheckDlgButton(window, IDC_TERM_CLOSE_ON_EXIT, dialog.values.closeOnExit ? BST_CHECKED : BST_UNCHECKED);
 				CheckDlgButton(window, IDC_TERM_COPY_ON_SELECT, dialog.values.copyOnSelect ? BST_CHECKED : BST_UNCHECKED);
 				CheckDlgButton(window, IDC_TERM_MIDDLE_PASTE, dialog.values.middlePaste ? BST_CHECKED : BST_UNCHECKED);
+				const auto faces = installedFonts(window);
+				const auto automatic = automaticFonts();
+				showFontChoices(window, IDC_TERM_FONT, faces, dialog.fonts.font,
+					automatic.font.empty() ? L"Notepad++ font" : automatic.font, L"Use Notepad++ font");
+				showFontChoices(window, IDC_TERM_FALLBACK_FONT, faces, dialog.fonts.fallback,
+					automatic.fallback.empty() ? L"none" : automatic.fallback, L"None");
+				SetDlgItemTextW(window, IDC_TERM_FONT_SIZE, fontSizeText(dialog.fonts.size100).c_str());
+				CheckDlgButton(window, IDC_TERM_LIGATURES, dialog.fonts.ligatures ? BST_CHECKED : BST_UNCHECKED);
 				return TRUE;
 			}
 			if (msg != WM_COMMAND)
@@ -730,7 +952,45 @@ namespace terminal
 			edited.closeOnExit = IsDlgButtonChecked(window, IDC_TERM_CLOSE_ON_EXIT) == BST_CHECKED;
 			edited.copyOnSelect = IsDlgButtonChecked(window, IDC_TERM_COPY_ON_SELECT) == BST_CHECKED;
 			edited.middlePaste = IsDlgButtonChecked(window, IDC_TERM_MIDDLE_PASTE) == BST_CHECKED;
-			if (!update(dialog->file, [&](auto& settings) { settings.local = edited; return true; }))
+			FontPreferences fonts;
+			if (!readFontChoice(window, IDC_TERM_FONT, fonts.font) ||
+				!readFontChoice(window, IDC_TERM_FALLBACK_FONT, fonts.fallback))
+			{
+				message(window, L"Choose a font and a fallback setting from the lists.");
+				return TRUE;
+			}
+			const auto size100 = parseFontSize(trim(controlText(window, IDC_TERM_FONT_SIZE)));
+			if (!size100)
+			{
+				message(window, L"Enter a font size of at least 1 with up to two decimal places.");
+				SetFocus(GetDlgItem(window, IDC_TERM_FONT_SIZE));
+				return TRUE;
+			}
+			fonts.size100 = *size100;
+			fonts.ligatures = IsDlgButtonChecked(window, IDC_TERM_LIGATURES) == BST_CHECKED;
+			const auto& previous = dialog->values;
+			const bool localChanged = std::tie(edited.shell, edited.executable, edited.arguments, edited.directory,
+				edited.environment, edited.closeOnExit, edited.copyOnSelect, edited.middlePaste) !=
+				std::tie(previous.shell, previous.executable, previous.arguments, previous.directory,
+					previous.environment, previous.closeOnExit, previous.copyOnSelect, previous.middlePaste);
+			const bool fontChanged = fonts.font != dialog->fonts.font;
+			const bool fallbackChanged = fonts.fallback != dialog->fonts.fallback;
+			const bool sizeChanged = fonts.size100 != dialog->fonts.size100;
+			const bool ligaturesChanged = fonts.ligatures != dialog->fonts.ligatures;
+			if (!localChanged && !fontChanged && !fallbackChanged && !sizeChanged && !ligaturesChanged)
+			{
+				EndDialog(window, IDCANCEL);
+				return TRUE;
+			}
+			if (!update(dialog->file, [&](auto& settings)
+			{
+				if (localChanged) settings.local = edited;
+				if (fontChanged) settings.fonts.font = fonts.font;
+				if (fallbackChanged) settings.fonts.fallback = fonts.fallback;
+				if (sizeChanged) settings.fonts.size100 = fonts.size100;
+				if (ligaturesChanged) settings.fonts.ligatures = fonts.ligatures;
+				return true;
+			}))
 			{
 				message(window, L"Terminal settings could not be saved. Check that the configuration directory is writable and try again.");
 				return TRUE;
@@ -1255,13 +1515,30 @@ namespace terminal
 		return sshProfile(value, data.local);
 	}
 
-	void Profiles::settings(HWND owner, bool ssh)
+	TerminalFontSettings Profiles::fontSettings() const
+	{
+		Settings data;
+		load(_file, data);
+		const auto& fonts = data.fonts;
+		TerminalFontSettings result;
+		if (!fonts.font || !fonts.fallback)
+			result = automaticFonts();
+		if (fonts.font)
+			result.font = *fonts.font;
+		if (fonts.fallback)
+			result.fallback = *fonts.fallback;
+		result.size100 = fonts.size100;
+		result.ligatures = fonts.ligatures;
+		return result;
+	}
+
+	bool Profiles::settings(HWND owner, bool ssh)
 	{
 		Settings data;
 		if (!load(_file, data))
 		{
 			message(owner, L"The terminal settings file could not be read.");
-			return;
+			return false;
 		}
 		INT_PTR result;
 		if (ssh)
@@ -1274,11 +1551,12 @@ namespace terminal
 		{
 			auto shells = detectedShells();
 			shells.push_back({L"local.custom", L"Custom Shell", {}, {}});
-			LocalDialog dialog{_file, std::move(data.local), std::move(shells), {}};
+			LocalDialog dialog{_file, std::move(data.local), std::move(data.fonts), std::move(shells), {}};
 			result = DialogBoxParamW(_module, MAKEINTRESOURCEW(IDD_TERMINAL_LOCAL_SETTINGS),
 				owner, localProc, reinterpret_cast<LPARAM>(&dialog));
 		}
 		if (result == -1)
 			message(owner, L"The terminal settings dialog could not be opened.");
+		return !ssh && result == IDOK;
 	}
 }

@@ -6,13 +6,17 @@
 #include "TerminalPrediction.h"
 #include "TerminalScreen.h"
 
+#include <usp10.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace terminal
 {
@@ -59,6 +63,146 @@ struct PaintStyle
     {
         return fg == other.fg && bg == other.bg && font == other.font &&
             underline == other.underline && strike == other.strike;
+    }
+};
+
+
+constexpr int textRunCapacity = 256;
+constexpr OPENTYPE_TAG openTypeTag(char a, char b, char c, char d)
+{
+    return static_cast<OPENTYPE_TAG>(a) | (static_cast<OPENTYPE_TAG>(b) << 8) |
+        (static_cast<OPENTYPE_TAG>(c) << 16) | (static_cast<OPENTYPE_TAG>(d) << 24);
+}
+
+constexpr OPENTYPE_TAG latinTag = openTypeTag('l', 'a', 't', 'n');
+constexpr OPENTYPE_TAG defaultTag = openTypeTag('D', 'F', 'L', 'T');
+constexpr OPENTYPE_TAG contextualAlternates = openTypeTag('c', 'a', 'l', 't');
+constexpr OPENTYPE_TAG standardLigatures = openTypeTag('l', 'i', 'g', 'a');
+
+struct TerminalFont
+{
+    HFONT handle = nullptr;
+    std::vector<WCRANGE> ranges;
+    mutable SCRIPT_CACHE scriptCache = nullptr;
+    SCRIPT_ANALYSIS analysis{};
+    OPENTYPE_TAG scriptTag = 0;
+    WORD missingGlyph = 0;
+    bool printableAscii = true;
+
+    ~TerminalFont() { reset(); }
+
+    void reset()
+    {
+        if (scriptCache) ScriptFreeCache(&scriptCache);
+        if (handle) DeleteObject(handle);
+        handle = nullptr;
+        scriptCache = nullptr;
+        ranges.clear();
+        printableAscii = true;
+        scriptTag = 0;
+    }
+
+    void readCoverage(HDC dc)
+    {
+        const DWORD bytes = GetFontUnicodeRanges(dc, nullptr);
+        if (!bytes) return;
+        std::vector<DWORD> storage((bytes + sizeof(DWORD) - 1) / sizeof(DWORD));
+        const auto set = reinterpret_cast<GLYPHSET*>(storage.data());
+        if (GetFontUnicodeRanges(dc, set))
+        {
+            ranges.assign(set->ranges, set->ranges + set->cRanges);
+            std::sort(ranges.begin(), ranges.end(), [](const WCRANGE& a, const WCRANGE& b) {
+                return a.wcLow < b.wcLow;
+            });
+        }
+    }
+
+    bool covers(uint32_t cp) const
+    {
+        if (cp > 0xffff) return false;
+        const auto next = std::upper_bound(ranges.begin(), ranges.end(), cp,
+            [](uint32_t ch, const WCRANGE& range) {
+                return ch < static_cast<uint32_t>(range.wcLow);
+            });
+        if (next == ranges.begin()) return false;
+        const auto& range = *(next - 1);
+        return cp - static_cast<uint32_t>(range.wcLow) < range.cGlyphs;
+    }
+
+    void enableLigatures(HDC dc)
+    {
+        // Printable terminal ASCII is left-to-right. Give punctuation-only runs
+        // the same Latin shaping engine as mixed runs such as a->b.
+        SCRIPT_ITEM items[3]{};
+        OPENTYPE_TAG tags[2]{};
+        int count = 0;
+        if (FAILED(ScriptItemizeOpenType(L"a", 1, 2, nullptr, nullptr, items, tags, &count)) || count != 1)
+            return;
+        analysis = items[0].a;
+        SCRIPT_FONTPROPERTIES properties{};
+        properties.cBytes = static_cast<int>(sizeof(properties));
+        if (FAILED(ScriptGetFontProperties(dc, &scriptCache, &properties))) return;
+        missingGlyph = properties.wgDefault;
+
+        for (const auto tag : {tags[0] ? tags[0] : latinTag, defaultTag})
+        {
+            OPENTYPE_TAG features[128];
+            int featureCount = 0;
+            const auto result = ScriptGetFontFeatureTags(dc, &scriptCache, &analysis, tag, 0,
+                static_cast<int>(std::size(features)), features, &featureCount);
+            if (result == E_OUTOFMEMORY || (SUCCEEDED(result) &&
+                std::any_of(features, features + std::clamp(featureCount, 0, static_cast<int>(std::size(features))), [](OPENTYPE_TAG feature) {
+                    return feature == contextualAlternates || feature == standardLigatures;
+                })))
+            {
+                scriptTag = tag;
+                return;
+            }
+        }
+    }
+
+    bool drawLigatures(HDC dc, const RECT& bounds, int baseline, const wchar_t* text, int count,
+        const int* cellAdvances) const
+    {
+        if (!scriptTag || count < 2 || count > textRunCapacity ||
+            std::all_of(text, text + count, [](wchar_t ch) { return ch == L' '; }))
+            return false;
+
+        constexpr int maxGlyphs = textRunCapacity * 3 / 2 + 16;
+        WORD clusters[textRunCapacity];
+        SCRIPT_CHARPROP characters[textRunCapacity];
+        WORD glyphs[maxGlyphs];
+        SCRIPT_GLYPHPROP props[maxGlyphs];
+        int countGlyphs = 0;
+        auto script = analysis;
+        int rangeLength = count;
+        OPENTYPE_FEATURE_RECORD features[]{{contextualAlternates, 1}, {standardLigatures, 1}};
+        TEXTRANGE_PROPERTIES range{features, static_cast<int>(std::size(features))};
+        TEXTRANGE_PROPERTIES* rangesToShape[]{&range};
+        if (FAILED(ScriptShapeOpenType(dc, &scriptCache, &script, scriptTag, 0, &rangeLength, rangesToShape, 1,
+            text, count, maxGlyphs, clusters, characters, glyphs, props, &countGlyphs)) ||
+            script.fNoGlyphIndex || countGlyphs <= 0 ||
+            std::find(glyphs, glyphs + countGlyphs, missingGlyph) != glyphs + countGlyphs)
+            return false;
+
+        int naturalAdvances[maxGlyphs];
+        GOFFSET offsets[maxGlyphs];
+        ABC boundsABC{};
+        if (FAILED(ScriptPlaceOpenType(dc, &scriptCache, &script, scriptTag, 0, &rangeLength, rangesToShape, 1,
+            text, clusters, characters, count, glyphs, props, countGlyphs, naturalAdvances, offsets, &boundsABC)))
+            return false;
+
+        // Apply the grid advances to the clusters produced by shaping. A single
+        // ligature glyph can still occupy several independently selectable cells.
+        SCRIPT_VISATTR attributes[maxGlyphs];
+        int gridAdvances[maxGlyphs];
+        for (int i = 0; i < countGlyphs; ++i) attributes[i] = props[i].sva;
+        if (FAILED(ScriptApplyLogicalWidth(cellAdvances, count, countGlyphs, clusters, attributes,
+            naturalAdvances, &script, nullptr, gridAdvances)))
+            return false;
+
+        return SUCCEEDED(ScriptTextOut(dc, &scriptCache, bounds.left, baseline, ETO_CLIPPED | ETO_OPAQUE,
+            &bounds, &script, nullptr, 0, glyphs, countGlyphs, naturalAdvances, gridAdvances, offsets));
     }
 };
 
@@ -122,8 +266,6 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     {
         interaction.reset();
         screen.reset();
-        for (const auto font : fonts)
-            if (font) DeleteObject(font);
     }
 
     ViewEvents events;
@@ -134,13 +276,16 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     std::unique_ptr<TerminalInteraction> interaction;
     TerminalPrediction prediction;
     BackBuffer buffer;
-    std::array<HFONT, 4> fonts{};
-    std::array<int, 256> advances{};
+    std::array<TerminalFont, 4> fonts;
+    std::array<TerminalFont, 4> fallbackFonts;
+    std::array<int, textRunCapacity> advances{};
     std::string queued;
     ULONGLONG lastPaint = 0;
     UINT dpi = 0;
     int cellWidth = 1;
     int cellHeight = 1;
+    int baseline = 1;
+    bool ligatureRuns = false;
     int reportedCols = 0;
     int reportedRows = 0;
     bool ssh;
@@ -288,11 +433,15 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     bool showing() const { return shown && hwnd && IsWindowVisible(hwnd); }
 
+    const TerminalFont& primaryFont(unsigned style) const
+    {
+        return fonts[style].handle ? fonts[style] : fonts[0];
+    }
+
     HFONT font(unsigned style = 0) const
     {
-        if (fonts[style]) return fonts[style];
-        if (fonts[0]) return fonts[0];
-        return static_cast<HFONT>(GetStockObject(SYSTEM_FIXED_FONT));
+        const auto handle = primaryFont(style).handle;
+        return handle ? handle : static_cast<HFONT>(GetStockObject(SYSTEM_FIXED_FONT));
     }
 
     bool updateFonts()
@@ -301,58 +450,111 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         if (!newDpi) newDpi = USER_DEFAULT_SCREEN_DPI;
         if (dpi == newDpi) return false;
 
+        const HDC dc = GetDC(hwnd);
+        if (!dc) return false;
+        struct ReleaseWindowDC
+        {
+            HWND window;
+            HDC context;
+            ~ReleaseWindowDC() { ReleaseDC(window, context); }
+        } release{hwnd, dc};
+
         dpi = newDpi;
         destroyCaret();
         const auto face = appearance.font.empty() ? L"Consolas" : appearance.font.c_str();
-        const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 7200));
-        for (unsigned style = 0; style < fonts.size(); ++style)
-        {
-            if (fonts[style]) DeleteObject(fonts[style]);
+        // Like the IDE, size 12 means 12 logical pixels at 100% display scaling.
+        const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 9600));
+        const auto create = [&](const wchar_t* name, unsigned style, int width = 0) {
             const bool bold = appearance.bold || (style & 1) != 0;
             const bool italic = appearance.italic || (style & 2) != 0;
-            fonts[style] = CreateFontW(height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
+            return CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, appearance.quality,
-                DEFAULT_PITCH | FF_DONTCARE, face);
+                DEFAULT_PITCH | FF_DONTCARE, name);
+        };
+
+        cellWidth = 1;
+        baseline = 1;
+        int belowBaseline = 0;
+        bool anyLigatures = false;
+        const auto includeHeight = [&](const TEXTMETRICW& fontMetrics) {
+            baseline = (std::max)(baseline, static_cast<int>(fontMetrics.tmAscent));
+            belowBaseline = (std::max)(belowBaseline,
+                static_cast<int>(fontMetrics.tmDescent + fontMetrics.tmExternalLeading));
+        };
+        constexpr UINT first = 0x20;
+        constexpr UINT last = 0x7e;
+        for (unsigned style = 0; style < fonts.size(); ++style)
+        {
+            auto& primary = fonts[style];
+            primary.reset();
+            primary.handle = create(face, style);
+            if (style && !primary.handle) continue;
+            const auto previous = SelectObject(dc, font(style));
+            primary.readCoverage(dc);
+            if (!primary.ranges.empty())
+            {
+                for (UINT cp = first; cp <= last; ++cp)
+                    primary.printableAscii &= primary.covers(cp);
+            }
+            if (appearance.ligatures) primary.enableLigatures(dc);
+            anyLigatures |= primary.scriptTag != 0;
+            TEXTMETRICW fontMetrics{};
+            if (GetTextMetricsW(dc, &fontMetrics))
+            {
+                cellWidth = (std::max)(cellWidth, static_cast<int>(fontMetrics.tmAveCharWidth));
+                includeHeight(fontMetrics);
+            }
+            std::array<ABCFLOAT, last - first + 1> widths{};
+            if (GetCharABCWidthsFloatW(dc, first, last, widths.data()))
+            {
+                for (const auto& width : widths)
+                    cellWidth = (std::max)(cellWidth,
+                        static_cast<int>(std::ceil(width.abcfA + width.abcfB + width.abcfC)));
+            }
+            if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
         }
 
-        const HDC dc = GetDC(hwnd);
-        if (dc)
+        for (unsigned style = 0; style < fallbackFonts.size(); ++style)
         {
-            // Keep the chosen face, even when it is proportional. Use one advance for the grid.
-            cellWidth = 1;
-            cellHeight = 1;
-            constexpr UINT first = 0x20;
-            constexpr UINT last = 0x7e;
-            constexpr wchar_t wideGlyph = L'\u754c';
-            for (unsigned style = 0; style < fonts.size(); ++style)
+            auto& fallback = fallbackFonts[style];
+            fallback.reset();
+            if (appearance.fallback.empty() || appearance.fallback == appearance.font) continue;
+            fallback.handle = create(appearance.fallback.c_str(), style);
+            if (!fallback.handle) continue;
+            const auto previous = SelectObject(dc, fallback.handle);
+            fallback.readCoverage(dc);
+
+            // Keep the primary grid. Fit CJK fallback ink into a wide cell when
+            // the chosen primary face is narrower than the CJK face expects.
+            TEXTMETRICW fontMetrics{};
+            constexpr wchar_t sample = L'\u754c';
+            SIZE sampleSize{};
+            if (GetTextMetricsW(dc, &fontMetrics) && fallback.covers(sample) &&
+                GetTextExtentPoint32W(dc, &sample, 1, &sampleSize) && sampleSize.cx > 2 * cellWidth)
             {
-                if (style && !fonts[style]) continue;
-                const auto previous = SelectObject(dc, font(style));
-                TEXTMETRICW metrics{};
-                if (GetTextMetricsW(dc, &metrics))
+                const int width = (std::max)(1, MulDiv(static_cast<int>(fontMetrics.tmAveCharWidth),
+                    2 * cellWidth, static_cast<int>(sampleSize.cx)));
+                if (const auto fitted = create(appearance.fallback.c_str(), style, width))
                 {
-                    cellWidth = (std::max)(cellWidth, static_cast<int>(metrics.tmAveCharWidth));
-                    cellHeight = (std::max)(cellHeight,
-                        static_cast<int>(metrics.tmHeight + metrics.tmExternalLeading));
+                    const auto original = SelectObject(dc, fitted);
+                    if (original && original != HGDI_ERROR)
+                    {
+                        DeleteObject(fallback.handle);
+                        fallback.handle = fitted;
+                        fallback.ranges.clear();
+                        fallback.readCoverage(dc);
+                    }
+                    else
+                    {
+                        DeleteObject(fitted);
+                    }
                 }
-                std::array<ABCFLOAT, last - first + 1> widths{};
-                if (GetCharABCWidthsFloatW(dc, first, last, widths.data()))
-                {
-                    for (const auto& width : widths)
-                        cellWidth = (std::max)(cellWidth,
-                            static_cast<int>(std::ceil(width.abcfA + width.abcfB + width.abcfC)));
-                }
-                WORD glyph = 0;
-                SIZE extent{};
-                if (GetGlyphIndicesW(dc, &wideGlyph, 1, &glyph, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR &&
-                    glyph != 0xffff && GetTextExtentPoint32W(dc, &wideGlyph, 1, &extent))
-                {
-                    cellWidth = (std::max)(cellWidth, (static_cast<int>(extent.cx) + 1) / 2);
-                }
-                if (previous) SelectObject(dc, previous);
             }
-            ReleaseDC(hwnd, dc);
+            if (GetTextMetricsW(dc, &fontMetrics)) includeHeight(fontMetrics);
+            if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
         }
+        cellHeight = baseline + belowBaseline;
+        ligatureRuns = anyLigatures;
         advances.fill(cellWidth);
         return true;
     }
@@ -509,6 +711,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     void changeTheme(const TerminalAppearance& settings)
     {
         const bool fontChanged = appearance.font != settings.font || appearance.size100 != settings.size100 ||
+            appearance.fallback != settings.fallback || appearance.ligatures != settings.ligatures ||
             appearance.bold != settings.bold || appearance.italic != settings.italic ||
             appearance.quality != settings.quality;
         const bool colorsChanged = appearance.foreground != settings.foreground ||
@@ -676,12 +879,14 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     }
 
     void drawText(HDC dc, RECT rect, const PaintStyle& paint, const wchar_t* text,
-        UINT count, const int* spacing = nullptr) const
+        UINT count, const int* spacing = nullptr, HFONT fallback = nullptr) const
     {
-        SelectObject(dc, font(paint.font));
+        SelectObject(dc, fallback ? fallback : font(paint.font));
         SetTextColor(dc, paint.fg);
         SetBkColor(dc, paint.bg);
-        ExtTextOutW(dc, rect.left, rect.top, ETO_CLIPPED | ETO_OPAQUE, &rect, text, count, spacing);
+        const int y = rect.top + baseline;
+        if (!spacing || !primaryFont(paint.font).drawLigatures(dc, rect, y, text, static_cast<int>(count), spacing))
+            ExtTextOutW(dc, rect.left, y, ETO_CLIPPED | ETO_OPAQUE, &rect, text, count, spacing);
         if (paint.underline)
         {
             fill(dc, {rect.left, rect.bottom - 2, rect.right, rect.bottom - 1}, paint.fg);
@@ -697,7 +902,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     void paintRow(HDC dc, int row, int y, const RECT& dirty) const
     {
-        std::array<wchar_t, 256> run{};
+        std::array<wchar_t, textRunCapacity> run{};
         UINT count = 0;
         int runStart = 0;
         PaintStyle runStyle{};
@@ -710,9 +915,17 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
         const int cols = screen->cols();
         int col = (std::max)(0, static_cast<int>(dirty.left) / cellWidth - 1);
-        const int end = (std::min)(cols, static_cast<int>(dirty.right) / cellWidth + 1);
+        int end = (std::min)(cols, static_cast<int>(dirty.right) / cellWidth + 1);
+        if (ligatureRuns)
+        {
+            // Start/end at the same columns on partial and full repaints so
+            // contextual substitutions do not flicker at a dirty rectangle.
+            col = col / textRunCapacity * textRunCapacity;
+            end = (std::min)(cols, (end + textRunCapacity - 1) / textRunCapacity * textRunCapacity);
+        }
         while (col < end)
         {
+            if (ligatureRuns && col % textRunCapacity == 0) flush();
             const auto cell = screen->cell(row, col);
             if (!cell.width)
             {
@@ -724,7 +937,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             const bool selected = interaction->selected(row, col) ||
                 (width > 1 && interaction->selected(row, col + 1));
             const auto paint = style(cell, selected);
-            if (width == 1 && cell.chars[0] < 0x7f && cell.chars[1] == 0)
+            const uint32_t base = cell.chars[0];
+            const auto& primary = primaryFont(paint.font);
+            if (width == 1 && base < 0x7f && cell.chars[1] == 0 &&
+                (base < 0x20 || primary.printableAscii || primary.covers(base)))
             {
                 if (count && (!(paint == runStyle) || count == run.size())) flush();
                 if (!count)
@@ -744,8 +960,12 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                     if (!cp) break;
                     length += appendGlyph(cp, text + length);
                 }
+                const auto& fallback = fallbackFonts[paint.font].handle ?
+                    fallbackFonts[paint.font] : fallbackFonts[0];
+                const auto alternate = fallback.handle && !primary.covers(base) &&
+                    fallback.covers(base) ? fallback.handle : nullptr;
                 drawText(dc, {col * cellWidth, y, (col + width) * cellWidth, y + cellHeight},
-                    paint, text, static_cast<UINT>(length));
+                    paint, text, static_cast<UINT>(length), nullptr, alternate);
             }
             col += width;
         }
@@ -770,6 +990,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             return;
         }
 
+        SetTextAlign(dc, TA_LEFT | TA_BASELINE | TA_NOUPDATECP);
         VTermColor defaultBackground{};
         defaultBackground.type = VTERM_COLOR_DEFAULT_BG;
         fill(dc, dirty, screen->color(defaultBackground));

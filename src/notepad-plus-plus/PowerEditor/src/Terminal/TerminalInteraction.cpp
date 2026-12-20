@@ -444,6 +444,45 @@ struct TerminalInteraction::Impl
     }
 
 
+    void contextMenu(POINT point)
+    {
+        const auto menu = CreatePopupMenu();
+        if (!menu)
+            return;
+        enum : UINT { copy = 1, pasteText, selectAll, findText };
+        AppendMenuW(menu, MF_STRING | (activeSelection() ? MF_ENABLED : MF_GRAYED), copy, L"&Copy\tCtrl+Shift+C");
+        AppendMenuW(menu, MF_STRING | (IsClipboardFormatAvailable(CF_UNICODETEXT) ? MF_ENABLED : MF_GRAYED),
+            pasteText, L"&Paste\tCtrl+Shift+V");
+        AppendMenuW(menu, MF_STRING, selectAll, L"Select &All");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, findText, L"&Find...\tCtrl+F");
+
+        const auto owner = GetWindowLongPtrW(window, GWLP_USERDATA);
+        const auto command = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x, point.y, window, nullptr);
+        DestroyMenu(menu);
+        // A process can exit and close its tab while the menu pumps messages.
+        if (!command || !IsWindowVisible(window) || GetWindowLongPtrW(window, GWLP_USERDATA) != owner)
+            return;
+        switch (command)
+        {
+        case copy:
+            copyText(window, selectedText());
+            break;
+        case pasteText:
+            paste();
+            break;
+        case selectAll:
+            match.reset();
+            selection = Selection{{0, 0}, {totalRows() - 1, screen.cols()}};
+            repaint();
+            break;
+        case findText:
+            openSearch();
+            break;
+        }
+    }
+
     void reportPosition(POINT point)
     {
         const auto position = glyph(point, false);
@@ -494,13 +533,13 @@ struct TerminalInteraction::Impl
         }
 
         const bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
-            msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+            msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDOWN;
         int button = 0;
         if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP)
             button = 1;
         else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
             button = 2;
-        else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)
+        else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_RBUTTONUP)
             button = 3;
         if (!button)
             return false;
@@ -536,6 +575,12 @@ struct TerminalInteraction::Impl
         }
         if (button == 1 && press)
             startSelection(point, down(VK_SHIFT));
+        else if (button == 3 && !press && !selecting)
+        {
+            POINT location = point;
+            ClientToScreen(window, &location);
+            contextMenu(location);
+        }
         return true;
     }
 

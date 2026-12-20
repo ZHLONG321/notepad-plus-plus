@@ -39,34 +39,45 @@ HWND currentEditor()
 	return side == 1 ? npp._scintillaSecondHandle : npp._scintillaMainHandle;
 }
 
+Profiles profiles();
+
+// Load once on the first terminal and again only when settings are saved.
+// Keep the editor face dynamic for users who choose the inherited font.
+TerminalFontSettings& terminalFont()
+{
+	static TerminalFontSettings font = profiles().fontSettings();
+	return font;
+}
+
+wstring editorFace(HWND editor)
+{
+	const auto length = SendMessageW(editor,SCI_STYLEGETFONT,STYLE_DEFAULT,0);
+	if (length<=0) return {};
+	std::string utf8(static_cast<size_t>(length)+1, '\0');
+	SendMessageW(editor,SCI_STYLEGETFONT,STYLE_DEFAULT,reinterpret_cast<LPARAM>(utf8.data()));
+	wstring face(static_cast<size_t>(length), L'\0');
+	const auto count = MultiByteToWideChar(CP_UTF8,0,utf8.data(),static_cast<int>(length),
+		face.data(),static_cast<int>(face.size()));
+	face.resize(count);
+	return face;
+}
+
 TerminalAppearance editorAppearance(HWND editor)
 {
-	const auto style = [editor](UINT msg) {
-		return SendMessageW(editor,msg,STYLE_DEFAULT,0);
-	};
-	const auto length = style(SCI_STYLEGETFONT);
-	wstring face;
-	if (length > 0) {
-		std::string utf8(static_cast<size_t>(length)+1, '\0');
-		SendMessageW(editor,SCI_STYLEGETFONT,STYLE_DEFAULT,reinterpret_cast<LPARAM>(utf8.data()));
-		face.resize(static_cast<size_t>(length));
-		const auto count = MultiByteToWideChar(CP_UTF8,0,utf8.data(),static_cast<int>(length),
-			face.data(),static_cast<int>(face.size()));
-		face.resize(count);
-	}
+	const auto& font = terminalFont();
+	const bool inherit = font.font.empty();
 	BYTE quality = DEFAULT_QUALITY;
 	switch (SendMessageW(editor,SCI_GETFONTQUALITY,0,0)) {
 	case SC_EFF_QUALITY_NON_ANTIALIASED: quality = NONANTIALIASED_QUALITY; break;
 	case SC_EFF_QUALITY_ANTIALIASED: quality = ANTIALIASED_QUALITY; break;
 	case SC_EFF_QUALITY_LCD_OPTIMIZED: quality = CLEARTYPE_QUALITY; break;
 	}
-	// Scintilla applies zoom in points and floors the result at two points.
-	const auto zoom = static_cast<int>(SendMessageW(editor,SCI_GETZOOM,0,0));
-	const auto size = static_cast<int>(style(SCI_STYLEGETSIZEFRACTIONAL)) + zoom * SC_FONT_SIZE_MULTIPLIER;
-	return {host->darkMode()!=FALSE,std::move(face),std::max(2*SC_FONT_SIZE_MULTIPLIER,size),
+	return {host->darkMode()!=FALSE,inherit ? editorFace(editor) : font.font,font.size100,
 		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTFOREGROUNDCOLOR,0,0)),
 		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR,0,0)),
-		quality,style(SCI_STYLEGETBOLD)!=0,style(SCI_STYLEGETITALIC)!=0};
+		quality,inherit && SendMessageW(editor,SCI_STYLEGETBOLD,STYLE_DEFAULT,0)!=0,
+		inherit && SendMessageW(editor,SCI_STYLEGETITALIC,STYLE_DEFAULT,0)!=0,
+		font.fallback,font.ligatures};
 }
 
 const wstring& configPath()
@@ -685,6 +696,16 @@ struct Popup
 	}
 };
 
+void editSettings(bool ssh)
+{
+	if (!profiles().settings(owner(),ssh)) return;
+	terminalFont() = profiles().fontSettings();
+	const auto pages = tabs;
+	for (const auto& ref : pages)
+		if (auto tab = ref.lock())
+			for (auto& pane : tab->panes) pane->applyAppearance();
+}
+
 void newSsh()
 {
 	if (auto profile = profiles().newSsh(owner())) launch(*profile);
@@ -730,7 +751,7 @@ void menu()
 	Popup::append(popup.menu,sshSettingsItem,L"SSH Configurations...");
 	const auto id = popup.choose();
 	if (id == terminalSettingsItem || id == sshSettingsItem)
-		profiles().settings(owner(),id == sshSettingsItem);
+		editSettings(id == sshSettingsItem);
 	else if (id == newSshItem) chooseProfile(all,0);
 	else if (id >= firstProfileItem) chooseProfile(all,id-firstProfileItem+1);
 }
@@ -944,8 +965,8 @@ FuncItem commands[] = {
 	}); }},
 	{L"Rename Current Terminal...", []{ command([]{ renameSession(active()); }); }},
 	{L"Switch to Another Terminal...", []{ command([]{ chooseTab(SwitchTab); }); }},
-	{L"Terminal Settings...", []{ command([]{ profiles().settings(owner(),false); }); }},
-	{L"SSH Configurations...", []{ command([]{ profiles().settings(owner(),true); }); }}
+	{L"Terminal Settings...", []{ command([]{ editSettings(false); }); }},
+	{L"SSH Configurations...", []{ command([]{ editSettings(true); }); }}
 };
 
 void updateTerminalMenu()
@@ -969,14 +990,6 @@ void trackTerminalMenu(const SCNotification& notification)
 {
 	if (!host || stopping) return;
 	switch (notification.nmhdr.code) {
-	case SCN_ZOOM:
-		for (const auto& ref : tabs) {
-			if (auto tab = ref.lock()) {
-				if (auto pane = tab->find(static_cast<HWND>(notification.nmhdr.hwndFrom)); pane && IsWindowVisible(pane->window))
-					pane->applyAppearance();
-			}
-		}
-		break;
 	case NPPN_READY:
 		attachProfiles(commands[profileCommandIndex]._cmdID);
 		[[fallthrough]];
