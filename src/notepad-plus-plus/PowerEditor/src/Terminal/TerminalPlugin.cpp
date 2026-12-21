@@ -1312,6 +1312,12 @@ extern "C" __declspec(dllexport) BOOL __cdecl isDocumentPageLoading(UINT version
 	auto pane = retain(token)->find(editor);
 	return pane && pane->resolving;
 }
+extern "C" __declspec(dllexport) UINT __cdecl getDocumentPageTabCommand(UINT version,void* token)
+{
+	if (version!=DOCUMENT_PAGE_API_VERSION || !token || !host || quitting || stopping) return 0;
+	const auto id = commands[profileCommandIndex]._cmdID;
+	return id>0 ? static_cast<UINT>(id) : 0;
+}
 extern "C" __declspec(dllexport) void __cdecl renameDocumentPage(UINT version,void* token,HWND)
 {
 	if (version==DOCUMENT_PAGE_API_VERSION && token) command([&]{ renameSession(retain(token)); });

@@ -35,6 +35,7 @@ public:
 	virtual std::wstring title() const = 0;
 	virtual bool canRename() const { return false; }
 	virtual void rename(HWND) {}
+	virtual UINT tabCommand() const { return 0; }
 	virtual std::wstring type() const = 0;
 	virtual std::wstring identity() const = 0;
 	virtual std::wstring containingDirectory(HWND) const { return {}; }

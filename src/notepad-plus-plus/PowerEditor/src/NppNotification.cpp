@@ -600,7 +600,25 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			_tabPopupMenu.enableItem(IDM_VIEW_GOTO_NEW_INSTANCE, !page && !(isDirty||isUntitled));
 			_tabPopupMenu.enableItem(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !page && !(isDirty||isUntitled));
 
+			// The tab menu is cached and also used by the document list. Borrow only
+			// the registered command and its current shortcut for this invocation.
+			const UINT tabCommand = notifyDocTab && page ? page->tabCommand() : 0;
+			const auto popup = _tabPopupMenu.getMenuHandle();
+			bool inserted = false;
+			if (tabCommand)
+			{
+				for (const auto& command : NppParameters::getInstance().getPluginCommandList())
+				{
+					if (command.getID() != tabCommand || command.isPageShortcut())
+						continue;
+					inserted = ::InsertMenuW(popup, IDM_FILE_CONTAININGFOLDERASWORKSPACE, MF_BYCOMMAND | MF_STRING,
+						tabCommand, command.toMenuItemString().c_str()) != FALSE;
+					break;
+				}
+			}
 			_tabPopupMenu.display(p);
+			if (inserted)
+				::RemoveMenu(popup, tabCommand, MF_BYCOMMAND);
 			return TRUE;
 		}
 

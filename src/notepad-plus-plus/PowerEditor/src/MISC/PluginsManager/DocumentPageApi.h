@@ -86,6 +86,8 @@ struct PageCloseRequest
 using GetDocumentPageTitle = BOOL (__cdecl *)(UINT, const wchar_t*, const wchar_t*, PageTextReceiver, void*);
 // Optional. Rename only this page label, never the backing file.
 using RenameDocumentPage = void (__cdecl *)(UINT version, void* token, HWND owner);
+// Optional. Return an existing plugin command ID for this tab's context menu, or zero.
+using GetDocumentPageTabCommand = UINT (__cdecl *)(UINT version, void* token);
 using IsDocumentPageLoading = BOOL (__cdecl *)(UINT, void*, HWND);
 
 struct PageOpenRequest

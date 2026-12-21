@@ -22,6 +22,7 @@ namespace
 		std::shared_ptr<SessionLoading> _cover;
 		IsDocumentPageLoading _loading = nullptr;
 		RenameDocumentPage _rename = nullptr;
+		GetDocumentPageTabCommand _tabCommand = nullptr;
 		HWND _coverEditor = nullptr;
 		std::wstring read(PageTextField field, HWND editor = nullptr) const
 		{
@@ -37,8 +38,12 @@ namespace
 			HMODULE module = nullptr;
 			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 				reinterpret_cast<LPCWSTR>(_provider), &module))
+			{
 				_rename = reinterpret_cast<RenameDocumentPage>(GetProcAddress(module, "renameDocumentPage"));
+				_tabCommand = reinterpret_cast<GetDocumentPageTabCommand>(GetProcAddress(module, "getDocumentPageTabCommand"));
+			}
 		}
+		UINT tabCommand() const override { return _tabCommand ? _tabCommand(DOCUMENT_PAGE_API_VERSION, _token) : 0; }
 		bool canRename() const override { return _rename != nullptr; }
 		void rename(HWND owner) override { if (_rename) _rename(DOCUMENT_PAGE_API_VERSION, _token, owner); }
 		~PluginPage() override { _cover.reset(); _provider->release(_token); }
