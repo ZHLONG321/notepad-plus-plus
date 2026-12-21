@@ -202,6 +202,8 @@ struct sessionFileInfo : public Position
 	FILETIME _originalFileLastModifTimestamp = {};
 
 	MapPosition _mapPos;
+	int _group = -1;
+	bool _groupSelected = false;
 };
 
 
@@ -218,6 +220,7 @@ struct Session
 	std::vector<sessionFileInfo> _mainViewFiles;
 	std::vector<sessionFileInfo> _subViewFiles;
 	std::vector<generic_string> _fileBrowserRoots;
+	std::wstring _splitLayout;
 };
 
 

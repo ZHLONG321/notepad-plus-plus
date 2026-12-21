@@ -19,6 +19,7 @@
 #include "VerticalFileSwitcher.h"
 #include "menuCmdID.h"
 #include "Parameters.h"
+#include "DocumentPageApi.h"
 #include "resource.h"
 
 int CALLBACK ListViewCompareProc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
@@ -237,20 +238,17 @@ INT_PTR CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam, 
 
 void VerticalFileSwitcher::activateDoc(TaskLstFnStatus *tlfs) const
 {
-	int view = tlfs->_iView;
-	BufferID bufferID = static_cast<BufferID>(tlfs->_bufID);
-	
-	auto currentView = ::SendMessage(_hParent, NPPM_GETCURRENTVIEW, 0, 0);
-	BufferID currentBufID = reinterpret_cast<BufferID>(::SendMessage(_hParent, NPPM_GETCURRENTBUFFERID, 0, 0));
-
-	if (bufferID == currentBufID && view == currentView)
+	DocumentViewRequest location{DocumentViewOp::Locate, tlfs->_bufID, tlfs->_iView};
+	if (!::SendMessage(_hParent, NPPM_DOCUMENTVIEW, DOCUMENT_PAGE_API_VERSION, reinterpret_cast<LPARAM>(&location)) ||
+		location.view < 0 || location.index < 0)
 		return;
-	
-	int docPosInfo = static_cast<int32_t>(::SendMessage(_hParent, NPPM_GETPOSFROMBUFFERID, reinterpret_cast<WPARAM>(bufferID), view));
-	int view2set = docPosInfo >> 30;
-	int index2Switch = (docPosInfo << 2) >> 2 ;
 
-	::SendMessage(_hParent, NPPM_ACTIVATEDOC, view2set, index2Switch);
+	DocumentViewRequest current{DocumentViewOp::Current};
+	if (::SendMessage(_hParent, NPPM_DOCUMENTVIEW, DOCUMENT_PAGE_API_VERSION, reinterpret_cast<LPARAM>(&current)) &&
+		location.buffer == current.buffer && location.view == current.view)
+		return;
+
+	::SendMessage(_hParent, NPPM_ACTIVATEDOC, static_cast<WPARAM>(location.view), location.index);
 }
 
 int VerticalFileSwitcher::setHeaderOrder(int columnIndex)

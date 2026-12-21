@@ -4,6 +4,7 @@
 #include "NppDarkMode.h"
 #include "StartupNoActivate.h"
 #include <algorithm>
+#include <limits>
 #include <shlwapi.h>
 #include "SessionLoading.h"
 #include "VerticalFileSwitcher.h"
@@ -147,15 +148,20 @@ bool Notepad_plus::closeDocumentPage(const PageCloseRequest& request)
 	const auto expectedPage = original->pageHandle();
 
 	bool closed = false;
-	for (const int view : {otherView(), currentView()}) {
+	auto views = visibleViews();
+	const auto active = std::find(views.begin(), views.end(), currentView());
+	if (active != views.end()) std::rotate(active, active + 1, views.end());
+	for (const int view : views) {
 		if (!IsWindowEnabled(owner) || _isAttemptingCloseOnQuit)
 			break;
+		if (!isViewKnown(view) || !viewVisible(view))
+			continue;
 		// Closing a view can notify plugins and detach the page. Resolve its
-		// identity afresh before closing a possible copy in the second view.
+		// identity afresh before closing another copy.
 		const auto buffer = PluginPage::find(request.provider, request.page);
 		if (!buffer || buffer->page() != expectedPage.lock().get())
 			break;
-		auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
+		auto& tabs = tabsForView(view);
 		if (tabs.getIndexByBuffer(buffer) >= 0) {
 			if (!fileClose(buffer, view))
 				break;
@@ -168,21 +174,27 @@ bool Notepad_plus::closeDocumentPage(const PageCloseRequest& request)
 
 BufferID Notepad_plus::openDocumentPage(const PageOpenRequest& request, HWND* selected)
 {
-	int view = request.editor ? (request.editor == _mainEditView.getHSelf() ? MAIN_VIEW : SUB_VIEW) : currentView();
+	int view = request.editor ? viewForWindow(request.editor) : currentView();
+	if (!isViewKnown(view)) return BUFFER_INVALID;
+
 	BufferID id = BUFFER_INVALID;
 	if (request.reuse) {
-		for (int candidateView : {view, otherFromView(view)}) {
-			if (candidateView != view && !request.searchOtherView) break;
-			auto& tabs = candidateView == MAIN_VIEW ? _mainDocTab : _subDocTab;
-			for (size_t index = 0; index < tabs.nbItem(); ++index) {
-				auto candidate = tabs.getBufferByIndex(index);
+		std::vector<int> candidates{view};
+		if (request.searchOtherView) {
+			for (const int candidate : visibleViews())
+				if (candidate != view) candidates.push_back(candidate);
+		}
+		for (const int candidateView : candidates) {
+			for (size_t index = 0; isViewKnown(candidateView) && index < tabsForView(candidateView).nbItem(); ++index) {
+				auto candidate = tabsForView(candidateView).getBufferByIndex(index);
 				auto keepAlive = candidate->pageHandle().lock();
 				auto page = dynamic_cast<PluginPage*>(keepAlive.get());
 				auto token = page ? page->token(request.provider) : nullptr;
 				if (!token) continue;
 				const int match = request.reuse(request.request, token);
 				if (match < 0) return BUFFER_INVALID;
-				if (match && tabs.getIndexByBuffer(candidate) >= 0) {
+				if (match && isViewKnown(candidateView) && tabsForView(candidateView).getIndexByBuffer(candidate) >= 0 &&
+					candidate->page() == page) {
 					id = candidate;
 					view = candidateView;
 					break;
@@ -191,33 +203,38 @@ BufferID Notepad_plus::openDocumentPage(const PageOpenRequest& request, HWND* se
 			if (id) break;
 		}
 	}
-	auto& editor = view == MAIN_VIEW ? _mainEditView : _subEditView;
+	if (!isViewKnown(view)) return BUFFER_INVALID;
+	const HWND editor = editorForView(view).getHSelf();
 	if (!id) {
-		auto token = request.create(request.request, editor.getHSelf());
+		auto token = request.create(request.request, editor);
 		if (!token) return BUFFER_INVALID;
 		auto page = std::make_shared<PluginPage>(request.provider, token);
+		if (!isViewKnown(view) || editorForView(view).getHSelf() != editor) return BUFFER_INVALID;
 		id = MainFileManager.newEmptyDocument();
 		if (!id) return BUFFER_INVALID;
 		id->setPage(std::move(page));
 		if (!_openingSessionPage || request.activate) loadBufferIntoView(id, view);
 	}
 	if (request.activate) {
+		if (!isViewKnown(view) || tabsForView(view).getIndexByBuffer(id) < 0) return BUFFER_INVALID;
 		showView(view);
 		switchEditViewTo(view);
-		activateBuffer(id, view);
-		if (request.focus) editor.getFocus();
+		if (!activateBuffer(id, view)) return BUFFER_INVALID;
+		if (request.focus && isViewKnown(view)) editorForView(view).getFocus();
 	}
 	if (selected) {
-		auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
-		if (tabs.getIndexByBuffer(id) < 0) return BUFFER_INVALID;
-		*selected = id->page()->window(editor.getHSelf(), _pPublicInterface->getHSelf(), _pPublicInterface->getHinst());
+		if (!isViewKnown(view) || tabsForView(view).getIndexByBuffer(id) < 0) return BUFFER_INVALID;
+		auto page = id->pageHandle().lock();
+		if (!page) return BUFFER_INVALID;
+		*selected = page->window(editor, _pPublicInterface->getHSelf(), _pPublicInterface->getHinst());
 	}
 	return id;
 }
 
 BufferID Notepad_plus::restoreDocumentPage(const sessionFileInfo& info, int view, bool snapshot)
 {
-	const auto editor = (view == MAIN_VIEW ? _mainEditView : _subEditView).getHSelf();
+	if (!isViewKnown(view)) return BUFFER_INVALID;
+	const auto editor = editorForView(view).getHSelf();
 	std::vector<PageSavedFile> files;
 	for (const auto& file : info._pageFiles)
 		files.push_back({file.path.c_str(), snapshot ? file.backup.c_str() : L"", file.encoding, file.readOnly, file.timestamp});
@@ -238,19 +255,25 @@ void Notepad_plus::restorePageFocus(const PageFocusTarget& target)
 {
 	auto page = target.page.lock();
 	if (!page || !IsWindowEnabled(_pPublicInterface->getHSelf())) return;
-	const int originView = target.editor == _subEditView.getHSelf() ? SUB_VIEW : MAIN_VIEW;
-	for (int view : {originView, otherFromView(originView)})
+	const int originView = viewForWindow(target.editor);
+	auto views = visibleViews();
+	if (const auto origin = std::find(views.begin(), views.end(), originView); origin != views.end())
+		std::rotate(views.begin(), origin, origin + 1);
+	else if (isViewKnown(originView))
+		views.insert(views.begin(), originView);
+	for (const int view : views)
 	{
-		auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
-		auto& editor = view == MAIN_VIEW ? _mainEditView : _subEditView;
+		if (!isViewKnown(view)) continue;
+		auto& tabs = tabsForView(view);
+		const HWND editor = editorForView(view).getHSelf();
 		for (size_t i = 0; i < tabs.nbItem(); ++i)
 		{
 			auto id = tabs.getBufferByIndex(i);
 			if (id->page() != page.get()) continue;
 			showView(view);
 			switchEditViewTo(view);
-			activateBuffer(id, view);
-			if (auto control = page->focusControl(editor.getHSelf(), target.controlId))
+			if (!activateBuffer(id, view) || !isViewKnown(view)) return;
+			if (auto control = page->focusControl(editor, target.controlId))
 			{
 				if (StartupNoActivate::permitsFocus()) SetFocus(control);
 			}
@@ -267,8 +290,8 @@ void Notepad_plus::notifyPageDocuments(Buffer* buffer, int mask)
 		if (!pageBuffer->page() || !pageBuffer->page()->documentView(buffer)) continue;
 		pageBuffer->page()->documentChanged(buffer, mask);
 		if (mask & (BufferChangeDirty | BufferChangeFilename | BufferChangeReadonly)) {
-			_mainDocTab.bufferUpdated(pageBuffer, BufferChangeDirty);
-			_subDocTab.bufferUpdated(pageBuffer, BufferChangeDirty);
+			for (const int view : visibleViews())
+				if (isViewKnown(view)) tabsForView(view).bufferUpdated(pageBuffer, BufferChangeDirty);
 		}
 	}
 	if (mask & (BufferChangeDirty | BufferChangeReadonly)) checkDocState();
@@ -280,7 +303,9 @@ bool Notepad_plus::confirmPageClose(BufferID id, bool snapshot, bool& noSaveToAl
 		if (noSaveToAll || !buffer->isDirty() || !checked.insert(buffer).second) continue;
 		// Ordinary file tabs already own the prompt and keep the shared
 		// document alive. Only documents held solely by pages need it here.
-		if (_mainDocTab.getIndexByBuffer(buffer) >= 0 || _subDocTab.getIndexByBuffer(buffer) >= 0) continue;
+		const auto views = visibleViews();
+		if (std::any_of(views.begin(), views.end(), [&](int view) { return tabsForView(view).getIndexByBuffer(buffer) >= 0; }))
+			continue;
 		if (snapshot && !buffer->getBackupFileName().empty() && PathFileExists(buffer->getBackupFileName().c_str())) continue;
 		int answer = saveToAll ? IDYES : doSaveOrNot(buffer->getFullPathName(), MainFileManager.getNbDirtyBuffers() > 1);
 		if (answer == IDCANCEL) return false;
@@ -293,24 +318,61 @@ bool Notepad_plus::confirmPageClose(BufferID id, bool snapshot, bool& noSaveToAl
 
 void Notepad_plus::closePagesForDocument(Buffer* buffer)
 {
-	std::vector<std::pair<BufferID, int>> pages;
-	for (int view : {otherView(), currentView()}) {
-		auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
+	struct OpenPage
+	{
+		BufferID buffer;
+		int view;
+		std::weak_ptr<DocumentPage> identity;
+	};
+	std::vector<OpenPage> pages;
+	auto views = visibleViews();
+	const auto active = std::find(views.begin(), views.end(), currentView());
+	if (active != views.end()) std::rotate(active, active + 1, views.end());
+	for (const int view : views) {
+		auto& tabs = tabsForView(view);
 		for (size_t i = 0; i < tabs.nbItem(); ++i) {
 			auto candidate = tabs.getBufferByIndex(i);
-			if (candidate->page() && candidate->page()->documentView(buffer)) pages.emplace_back(candidate, view);
+			if (auto page = candidate->pageHandle().lock(); page && page->documentView(buffer))
+				pages.push_back({candidate, view, page});
 		}
 	}
-	for (const auto& page : pages) doClose(page.first, page.second, NppParameters::getInstance().getNppGUI().isSnapshotMode());
+	const bool snapshot = NppParameters::getInstance().getNppGUI().isSnapshotMode();
+	for (const auto& [id, view, identity] : pages) {
+		if (auto page = identity.lock(); page && isViewKnown(view) && viewVisible(view) &&
+			tabsForView(view).getIndexByBuffer(id) >= 0 && id->page() == page.get() && page->documentView(buffer))
+			doClose(id, view, snapshot);
+	}
 }
 
 bool Notepad_plus::translatePageMessage(MSG& message) const
 {
-	// Search both visible contexts: focus can move into the other view before
-	// the host has updated its active-view pointers.
-	for (const ScintillaEditView* editor : {&_mainEditView, &_subEditView})
+	// Resolve user bindings before embedded controls consume their function keys.
+	// A page without a working directory can still toggle the local terminal.
+	if (_pEditView && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN))
 	{
-		Buffer* buffer = MainFileManager.getBufferByID(editor->getCurrentBufferID());
+		auto buffer = _pEditView->getCurrentBuffer();
+		auto page = buffer ? buffer->page() : nullptr;
+		const HWND editor = _pEditView->getHSelf();
+		if (message.hwnd == editor || (page && page->contains(editor,message.hwnd)))
+		{
+			const PageShortcutKey key{GetKeyState(VK_CONTROL)<0,GetKeyState(VK_MENU)<0,
+				GetKeyState(VK_SHIFT)<0,static_cast<UINT>(message.wParam)};
+			constexpr UINT commands[]{IDM_FILE_OPEN_CMD, IDM_VIEW_GOTO_ANOTHER_VIEW, IDM_VIEW_CLONE_TO_ANOTHER_VIEW};
+			if (key.control || key.alt || key.shift || key.key >= VK_F1)
+				if (auto id = pageShortcutApi().matchMenuShortcut(&key,commands,page ? 3 : 1))
+				{
+					if (!(message.lParam & (1L << 30)))
+						PostMessageW(_pPublicInterface->getHSelf(),WM_COMMAND,id,0);
+					return true;
+				}
+		}
+	}
+	// Search visible groups because focus can move before the active view is updated.
+	for (const int view : visibleViews())
+	{
+		if (!isViewKnown(view) || !viewVisible(view)) continue;
+		const auto& editor = editorForView(view);
+		Buffer* buffer = MainFileManager.getBufferByID(editor.getCurrentBufferID());
 		auto page = buffer ? buffer->pageHandle().lock() : nullptr;
 		if (page && page->translate(message)) return true;
 	}
@@ -322,11 +384,12 @@ bool Notepad_plus::translatePageMessage(MSG& message) const
 class Notepad_plus::SessionTab final : public DocumentPage
 {
 public:
-	SessionTab(const sessionFileInfo& info, int pane, size_t ordinal)
-		: saved(info), view(pane), index(ordinal) {}
+	SessionTab(const sessionFileInfo& info, int pane, int source, size_t ordinal)
+		: saved(info), view(pane), sessionView(source), index(ordinal) {}
 
 	sessionFileInfo saved;
 	int view;
+	int sessionView;
 	size_t index;
 	std::wstring label, path;
 	BufferID placeholder = BUFFER_INVALID;
@@ -366,16 +429,28 @@ public:
 bool Notepad_plus::prepareSessionTabs()
 {
 	const auto& session = NppParameters::getInstance().getSession();
-	for (int view : {MAIN_VIEW, SUB_VIEW})
+	const bool restoredLayout = !session._splitLayout.empty() && restoreSplitLayout(session);
+	struct PendingView
 	{
-		const auto& entries = view == MAIN_VIEW ? session._mainViewFiles : session._subViewFiles;
-		const size_t selected = view == MAIN_VIEW ? session._activeMainIndex : session._activeSubIndex;
+		int view;
 		BufferID active = BUFFER_INVALID;
-		bool shown = false;
+	};
+	std::vector<PendingView> pendingViews;
+
+	for (const int sessionView : {MAIN_VIEW, SUB_VIEW})
+	{
+		const auto& entries = sessionView == MAIN_VIEW ? session._mainViewFiles : session._subViewFiles;
+		const size_t selected = sessionView == MAIN_VIEW ? session._activeMainIndex : session._activeSubIndex;
 		for (size_t i = 0; i < entries.size(); ++i)
 		{
 			const auto& entry = entries[i];
-			auto tab = std::make_shared<SessionTab>(entry, view, i);
+			const bool extra = restoredLayout && entry._group > SUB_VIEW && isViewKnown(entry._group) && viewVisible(entry._group);
+			const int view = restoredLayout && viewVisible(entry._group) ? entry._group : sessionView;
+			auto tab = std::make_shared<SessionTab>(entry, view, sessionView, i);
+			if (!extra && entry._group > SUB_VIEW) {
+				tab->saved._group = -1;
+				tab->saved._groupSelected = false;
+			}
 			if (entry._pageType.empty())
 			{
 				const auto* path = entry._fileName.c_str();
@@ -410,27 +485,40 @@ bool Notepad_plus::prepareSessionTabs()
 					}
 				}
 				if (tab->label.empty()) {
-					_unopenedPages[view == MAIN_VIEW ? 0 : 1].emplace_back(i, entry);
+					_unopenedPages[sessionView].emplace_back(i, tab->saved);
 					continue;
 				}
 			}
-			if (!shown) {
+			auto group = std::find_if(pendingViews.begin(), pendingViews.end(),
+				[view](const PendingView& candidate) { return candidate.view == view; });
+			if (group == pendingViews.end()) {
 				showView(view);
-				shown = true;
+				pendingViews.push_back({view});
+				group = pendingViews.end() - 1;
 			}
 			tab->placeholder = MainFileManager.newEmptyDocument();
 			tab->placeholder->setPage(tab);
 			_sessionTabs.push_back(tab);
 			loadBufferIntoView(tab->placeholder, view);
-			if (i <= selected || !active) active = tab->placeholder;
+			if (!group->active || (restoredLayout ? entry._groupSelected : i <= selected))
+				group->active = tab->placeholder;
 		}
-		if (active) activateBuffer(active, view);
 	}
+	for (const auto& group : pendingViews)
+		if (group.active && isViewKnown(group.view)) activateBuffer(group.active, group.view);
+
 	// Process recovery copies last, including in sessions with split views.
 	std::stable_partition(_sessionTabs.begin(), _sessionTabs.end(), [](const auto& tab) { return !tab->saved._pageDocument; });
-	switchEditViewTo(session._activeView == SUB_VIEW && viewVisible(SUB_VIEW) ? SUB_VIEW : MAIN_VIEW);
-	if (canHideView(otherView())) hideView(otherView());
-	else if (canHideView(currentView())) hideView(currentView());
+	const auto views = visibleViews();
+	const int savedView = session._activeView <= static_cast<size_t>((std::numeric_limits<int>::max)())
+		? static_cast<int>(session._activeView) : MAIN_VIEW;
+	const bool useSaved = (restoredLayout || savedView <= SUB_VIEW) && isViewKnown(savedView) && viewVisible(savedView);
+	const int fallbackView = viewVisible(MAIN_VIEW) || views.empty() ? MAIN_VIEW : views.front();
+	switchEditViewTo(useSaved ? savedView : fallbackView);
+	if (!restoredLayout) {
+		if (canHideView(otherView())) hideView(otherView());
+		else if (canHideView(currentView())) hideView(currentView());
+	}
 	startupTrace("session.tabs.prepared");
 	return true;
 }
@@ -462,13 +550,15 @@ bool Notepad_plus::restoreNextTab(bool wait)
 		return true;
 	}
 
-	// Re-evaluate both selections after every yield. An outstanding worker
-	// finishes once, even if its tab is no longer the user's first choice.
+	// Re-evaluate visible selections after each yield, current group first.
+	// An outstanding worker finishes even if the selection has changed.
 	auto tab = _sessionRead;
 	if (!tab) {
-		for (auto* editor : {_pEditView, _pNonEditView}) {
-			if (!editor) continue;
-			auto id = editor->getCurrentBufferID();
+		auto views = visibleViews();
+		if (const auto active = std::find(views.begin(), views.end(), currentView()); active != views.end())
+			std::rotate(views.begin(), active, active + 1);
+		for (const int view : views) {
+			auto id = editorForView(view).getCurrentBufferID();
 			if (id && id->page() && id->page()->pendingSession()) {
 				tab = std::dynamic_pointer_cast<SessionTab>(id->pageHandle().lock());
 				if (tab && std::find(_sessionTabs.begin(), _sessionTabs.end(), tab) != _sessionTabs.end()) break;
@@ -477,10 +567,10 @@ bool Notepad_plus::restoreNextTab(bool wait)
 		}
 	}
 	if (!tab) tab = _sessionTabs.front();
-	auto& tabs = tab->view == MAIN_VIEW ? _mainDocTab : _subDocTab;
 	auto& saved = tab->saved;
 	const bool snapshot = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-	if (tab->placeholder && (tabs.getIndexByBuffer(tab->placeholder) < 0 || tab->placeholder->page() != tab.get()))
+	if (!isViewKnown(tab->view) || (tab->placeholder && (tabsForView(tab->view).getIndexByBuffer(tab->placeholder) < 0 ||
+		tab->placeholder->page() != tab.get())))
 	{
 		if (_sessionRead) {
 			MainFileManager.discardSessionRead();
@@ -548,15 +638,15 @@ bool Notepad_plus::restoreNextTab(bool wait)
 void Notepad_plus::finishSessionTab(const std::shared_ptr<SessionTab>& tab, BufferID actual, bool newlyRead)
 {
 	const int view = tab->view;
-	auto& editor = view == MAIN_VIEW ? _mainEditView : _subEditView;
-	auto& tabs = view == MAIN_VIEW ? _mainDocTab : _subDocTab;
+	auto& editor = editorForView(view);
+	auto& tabs = tabsForView(view);
 	const auto& saved = tab->saved;
 	_sessionTabs.erase(std::find(_sessionTabs.begin(), _sessionTabs.end(), tab));
 	SCNotification notification{};
 	notification.nmhdr.hwndFrom = _pPublicInterface->getHSelf();
 	if (!actual) {
 		if (!saved._pageType.empty()) {
-			auto& unopened = _unopenedPages[view == MAIN_VIEW ? 0 : 1];
+			auto& unopened = _unopenedPages[tab->sessionView];
 			auto pos = std::lower_bound(unopened.begin(), unopened.end(), tab->index,
 				[](const auto& item, size_t index) { return item.first < index; });
 			unopened.emplace(pos, tab->index, saved);

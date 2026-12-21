@@ -59,17 +59,20 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 		}
 		return TRUE;
 	}
-	//Important, keep track of which element generated the message
-	bool isFromPrimary = (_mainEditView.getHSelf() == notification->nmhdr.hwndFrom || _mainDocTab.getHSelf() == notification->nmhdr.hwndFrom);
-	bool isFromSecondary = !isFromPrimary && (_subEditView.getHSelf() == notification->nmhdr.hwndFrom || _subDocTab.getHSelf() == notification->nmhdr.hwndFrom);
-	
-	ScintillaEditView * notifyView = nullptr;
-	if (isFromPrimary)
-		notifyView = &_mainEditView;
-	else if (isFromSecondary)
-		notifyView = &_subEditView;
-
-	DocTabView *notifyDocTab = isFromPrimary?&_mainDocTab:&_subDocTab;
+	const HWND sourceWindow = static_cast<HWND>(notification->nmhdr.hwndFrom);
+	const int sourceView = viewForWindow(sourceWindow);
+	ScintillaEditView* notifyView = nullptr;
+	DocTabView* notifyDocTab = nullptr;
+	if (sourceView >= 0)
+	{
+		auto& editor = editorForView(sourceView);
+		auto& tabs = tabsForView(sourceView);
+		if (sourceWindow == tabs.getHSelf())
+			notifyDocTab = &tabs;
+		if (notifyDocTab || sourceWindow == editor.getHSelf())
+			notifyView = &editor;
+	}
+	const bool fromEditor = notifyView && !notifyDocTab;
 	TBHDR * tabNotification = (TBHDR*) notification;
 	switch (notification->nmhdr.code)
 	{
@@ -117,16 +120,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 		case SCN_SAVEPOINTREACHED:
 		case SCN_SAVEPOINTLEFT:
 		{
-			Buffer * buf = 0;
-			if (isFromPrimary)
-			{
-				buf = _mainEditView.getCurrentBuffer();
-			}
-			else if (isFromSecondary)
-			{
-				buf = _subEditView.getCurrentBuffer();
-			}
-			else
+			Buffer* buf = fromEditor ? notifyView->getCurrentBuffer() : nullptr;
+			if (!buf)
 			{
 				//Done by invisibleEditView?
 				BufferID id = BUFFER_INVALID;
@@ -178,20 +173,23 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			NppParameters& nppParam = NppParameters::getInstance();
 			bool doPeekOnTab = nppParam.getNppGUI()._isDocPeekOnTab;
 			bool doPeekOnMap = nppParam.getNppGUI()._isDocPeekOnMap;
+			const auto isSelected = [this](const Buffer* buffer)
+			{
+				for (const int view : visibleViews())
+					if (editorForView(view).getCurrentBuffer() == buffer) return true;
+				return false;
+			};
 
 			if (doPeekOnTab)
 			{
 				TBHDR *tbHdr = reinterpret_cast<TBHDR *>(notification);
-				DocTabView *pTabDocView = isFromPrimary ? &_mainDocTab : (isFromSecondary ? &_subDocTab : nullptr);
+				DocTabView* pTabDocView = notifyDocTab;
 
 				if (pTabDocView)
 				{
 					BufferID id = pTabDocView->getBufferByIndex(tbHdr->_tabOrigin);
 					Buffer *pBuf = MainFileManager.getBufferByID(id);
 					if (pBuf->page()) { _documentPeeker.display(false); break; }
-
-					Buffer *currentBufMain = _mainEditView.getCurrentBuffer();
-					Buffer *currentBufSub = _subEditView.getCurrentBuffer();
 
 					RECT rect;
 					TabCtrl_GetItemRect(pTabDocView->getHSelf(), tbHdr->_tabOrigin, &rect);
@@ -200,7 +198,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					p.y = rect.bottom;
 					::ClientToScreen(pTabDocView->getHSelf(), &p);
 
-					if (pBuf != currentBufMain && pBuf != currentBufSub) // if hover on other tab
+					if (!isSelected(pBuf))
 					{
 						_documentPeeker.doDialog(p, pBuf, *(const_cast<ScintillaEditView*>(pTabDocView->getScintillaEditView())));
 					}
@@ -214,17 +212,14 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			if (doPeekOnMap && _pDocMap && (!_pDocMap->isClosed()) && _pDocMap->isVisible())
 			{
 				TBHDR *tbHdr = reinterpret_cast<TBHDR *>(notification);
-				DocTabView *pTabDocView = isFromPrimary ? &_mainDocTab : (isFromSecondary ? &_subDocTab : nullptr);
+				DocTabView* pTabDocView = notifyDocTab;
 				if (pTabDocView)
 				{
 					BufferID id = pTabDocView->getBufferByIndex(tbHdr->_tabOrigin);
 					Buffer *pBuf = MainFileManager.getBufferByID(id);
 					if (pBuf->page()) { _documentPeeker.display(false); break; }
 
-					Buffer *currentBufMain = _mainEditView.getCurrentBuffer();
-					Buffer *currentBufSub = _subEditView.getCurrentBuffer();
-
-					if (pBuf != currentBufMain && pBuf != currentBufSub) // if hover on other tab
+					if (!isSelected(pBuf))
 					{
 						_pDocMap->showInMapTemporarily(pBuf, notifyView);
 						_pDocMap->setSyntaxHiliting();
@@ -262,19 +257,50 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			break;
 		}
 
+		case TCN_TABDRAGOVER:
 		case TCN_TABDROPPEDOUTSIDE:
 		case TCN_TABDROPPED:
 		{
-			TabBarPlus *sender = reinterpret_cast<TabBarPlus *>(notification->nmhdr.idFrom);
-			bool isInCtrlStat = (::GetKeyState(VK_LCONTROL) & 0x80000000) != 0;
-			if (notification->nmhdr.code == TCN_TABDROPPEDOUTSIDE)
+			if (!notifyDocTab) return FALSE;
+			const bool dragOver = notification->nmhdr.code == TCN_TABDRAGOVER;
+			const POINT p = notifyDocTab->getDraggingPoint();
+			if (!dragOver)
+				notifyDocTab->resetDraggingPoint();
+			if (dragOver || notification->nmhdr.code == TCN_TABDROPPEDOUTSIDE)
 			{
-				POINT p = sender->getDraggingPoint();
+				const HWND hWin = ::WindowFromPoint(p);
+				// The native group owns the drop area. A hosted page can cover its
+				// editor with multiple child windows or a transparent loading surface.
+				int targetView = -1;
+				bool overEditor = false;
+				POINT client = p;
+				const HWND frame = _pPublicInterface->getHSelf();
+				RECT frameRect{};
+				::ScreenToClient(frame,&client);
+				::GetClientRect(frame,&frameRect);
+				if (::PtInRect(&frameRect,client))
+				{
+					for (int view : visibleViews())
+					{
+						RECT area{};
+						const auto editor = editorForView(view).getHSelf();
+						const auto strip = tabsForView(view).getHSelf();
+						const bool body = ::GetWindowRect(editor,&area) && ::PtInRect(&area,p);
+						if (!body && !(::IsWindowVisible(strip) && ::GetWindowRect(strip,&area) && ::PtInRect(&area,p)))
+							continue;
+						targetView = view;
+						overEditor = view == sourceView && body;
+						break;
+					}
+				}
+				const bool overOtherView = targetView >= 0 && targetView != sourceView && viewVisible(targetView);
+				if (dragOver)
+					return overEditor || overOtherView;
 
-				//It's the coordinate of screen, so we can call
-				//"WindowFromPoint" function without converting the point
-				HWND hWin = ::WindowFromPoint(p);
-				if (hWin == _pEditView->getHSelf()) // In the same view group
+				if (currentView() != sourceView)
+					switchEditViewTo(sourceView);
+				const bool isInCtrlStat = ::GetKeyState(VK_LCONTROL) < 0;
+				if (overEditor)
 				{
 					if (!_tabPopupDropMenu.isCreated())
 					{
@@ -283,27 +309,24 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 						vector<MenuItemUnit> itemUnitArray;
 						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_GOTO_ANOTHER_VIEW, goToView));
 						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, cloneToView));
+						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_RIGHT, TEXT("Split Right")));
+						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_DOWN, TEXT("Split Down")));
 						_tabPopupDropMenu.create(_pPublicInterface->getHSelf(), itemUnitArray, _mainMenuHandle);
 						_nativeLangSpeaker.changeLangTabDrapContextMenu(_tabPopupDropMenu.getMenuHandle());
 					}
 					_tabPopupDropMenu.display(p);
 				}
-				else if ((hWin == _pNonDocTab->getHSelf()) ||
-						 (hWin == _pNonEditView->getHSelf())) // In the another view group
+				else if (overOtherView)
 				{
-					docGotoAnotherEditView(isInCtrlStat?TransferClone:TransferMove);
+					transferToView(targetView, isInCtrlStat ? TransferClone : TransferMove);
 				}
 				else
 				{
 					RECT nppZone;
 					::GetWindowRect(_pPublicInterface->getHSelf(), &nppZone);
 					bool isInNppZone = (((p.x >= nppZone.left) && (p.x <= nppZone.right)) && (p.y >= nppZone.top) && (p.y <= nppZone.bottom));
-					if (isInNppZone)
-					{
-						// Do nothing
+					if (isInNppZone || notifyView->getCurrentBuffer()->page())
 						return TRUE;
-					}
-					if (_pEditView->getCurrentBuffer()->page()) { sender->resetDraggingPoint(); return TRUE; }
 					generic_string quotFileName = TEXT("\"");
 					quotFileName += _pEditView->getCurrentBuffer()->getFullPathName();
 					quotFileName += TEXT("\"");
@@ -314,15 +337,14 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 					HWND hWinParent = ::GetParent(hWin);
 					const rsize_t classNameBufferSize = MAX_PATH;
-					TCHAR className[classNameBufferSize];
+					TCHAR className[classNameBufferSize]{};
 					::GetClassName(hWinParent,className, classNameBufferSize);
 					if (lstrcmp(className, _pPublicInterface->getClassName()) == 0 && hWinParent != _pPublicInterface->getHSelf()) // another Notepad++
 					{
-						int index = _pDocTab->getCurrentTabIndex();
+						const int index = notifyDocTab->getCurrentTabIndex();
 						BufferID bufferToClose = resolvePendingClose(notifyDocTab->getBufferByIndex(index));
-			if (!bufferToClose) return TRUE;
-						Buffer * buf = MainFileManager.getBufferByID(bufferToClose);
-						int iView = isFromPrimary?MAIN_VIEW:SUB_VIEW;
+						if (!bufferToClose) return TRUE;
+						Buffer* buf = MainFileManager.getBufferByID(bufferToClose);
 						if (buf->isDirty())
 						{
 							generic_string msg, title;
@@ -338,7 +360,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 							::SendMessage(hWinParent, WM_COPYDATA, reinterpret_cast<WPARAM>(_pPublicInterface->getHinst()), reinterpret_cast<LPARAM>(&fileNamesData));
 							if (!isInCtrlStat)
 							{
-								fileClose(bufferToClose, iView);
+								fileClose(bufferToClose, sourceView);
 								if (noOpenedDoc())
 									::SendMessage(_pPublicInterface->getHSelf(), WM_CLOSE, 0, 0);
 							}
@@ -350,24 +372,22 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					}
 				}
 			}
-			//break;
-			sender->resetDraggingPoint();
 			return TRUE;
 		}
 
 		case TCN_TABDELETE:
 		{
+			if (!notifyDocTab) return FALSE;
 			int index = tabNotification->_tabOrigin;
 			BufferID bufferToClose = resolvePendingClose(notifyDocTab->getBufferByIndex(index));
 			if (!bufferToClose) return TRUE;
 			Buffer * buf = MainFileManager.getBufferByID(bufferToClose);
-			int iView = isFromPrimary?MAIN_VIEW:SUB_VIEW;
 			if (buf->isDirty())
 			{
-				activateBuffer(bufferToClose, iView);
+				activateBuffer(bufferToClose, sourceView);
 			}
 
-			if (fileClose(bufferToClose, iView))
+			if (fileClose(bufferToClose, sourceView))
 				checkDocState();
 
 			break;
@@ -375,27 +395,17 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case TCN_SELCHANGE:
 		{
-			int iView = -1;
-			if (notification->nmhdr.hwndFrom == _mainDocTab.getHSelf())
-			{
-				iView = MAIN_VIEW;
-			}
-			else if (notification->nmhdr.hwndFrom == _subDocTab.getHSelf())
-			{
-				iView = SUB_VIEW;
-			}
-			else
-				break;
+			if (!notifyDocTab) break;
 
 			// save map position before switch to a new document
 			_documentPeeker.saveCurrentSnapshot(*_pEditView);
 
-			switchEditViewTo(iView);
-			BufferID bufid = _pDocTab->getBufferByIndex(_pDocTab->getCurrentTabIndex());
+			switchEditViewTo(sourceView);
+			BufferID bufid = notifyDocTab->getBufferByIndex(notifyDocTab->getCurrentTabIndex());
 			if (bufid != BUFFER_INVALID)
 			{
 				_isFolding = true; // So we can ignore events while folding is taking place
-				activateBuffer(bufid, iView);
+				activateBuffer(bufid, sourceView);
 				_isFolding = false;
 			}
 			_documentPeeker.display(false);
@@ -414,27 +424,11 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					_statusBar.setText((_pEditView->execute(SCI_GETOVERTYPE))?TEXT("OVR"):TEXT("INS"), STATUSBAR_TYPING_MODE);
 				}
 			}
-			else if (notification->nmhdr.hwndFrom == _mainDocTab.getHSelf() && _activeView == SUB_VIEW)
+			else if (notifyDocTab && currentView() != sourceView)
 			{
-				bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-				if (isSnapshotMode)
-				{
-					// Before switching off, synchronize backup file
+				if (NppParameters::getInstance().getNppGUI().isSnapshotMode())
 					MainFileManager.backupCurrentBuffer();
-				}
-				// Switch off
-				switchEditViewTo(MAIN_VIEW);
-			}
-			else if (notification->nmhdr.hwndFrom == _subDocTab.getHSelf() && _activeView == MAIN_VIEW)
-			{
-				bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-				if (isSnapshotMode)
-				{
-					// Before switching off, synchronize backup file
-					MainFileManager.backupCurrentBuffer();
-				}
-				// Switch off
-				switchEditViewTo(SUB_VIEW);
+				switchEditViewTo(sourceView);
 			}
 
 			break;
@@ -485,13 +479,9 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			POINT p;
 			::GetCursorPos(&p);
 
-			if (notification->nmhdr.hwndFrom == _mainDocTab.getHSelf())
+			if (notifyDocTab)
 			{
-				switchEditViewTo(MAIN_VIEW);
-			}
-			else if (notification->nmhdr.hwndFrom == _subDocTab.getHSelf())
-			{
-				switchEditViewTo(SUB_VIEW);
+				switchEditViewTo(sourceView);
 			}
 			else if (notification->nmhdr.hwndFrom == _statusBar.getHSelf())  // From Status Bar
 			{
@@ -570,6 +560,9 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, TEXT("Clone to Other View")));
 				itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_GOTO_NEW_INSTANCE, TEXT("Move to New Instance")));
 				itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_LOAD_IN_NEW_INSTANCE, TEXT("Open in New Instance")));
+				itemUnitArray.push_back(MenuItemUnit(0, NULL));
+				itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_RIGHT, TEXT("Split Right")));
+				itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_DOWN, TEXT("Split Down")));
 				// IMPORTANT: If list above is modified, you have to change the value of tabContextMenuItemPos[] in localization.cpp file
 
 				_tabPopupMenu.create(_pPublicInterface->getHSelf(), itemUnitArray);
@@ -614,10 +607,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case SCN_MARGINCLICK:
 		{
-			if (notification->nmhdr.hwndFrom == _mainEditView.getHSelf())
-				switchEditViewTo(MAIN_VIEW);
-			else if (notification->nmhdr.hwndFrom == _subEditView.getHSelf())
-				switchEditViewTo(SUB_VIEW);
+			if (!fromEditor) break;
+			switchEditViewTo(sourceView);
 
 			int lineClick = int(_pEditView->execute(SCI_LINEFROMPOSITION, notification->position));
 
@@ -627,9 +618,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				if (_pDocMap)
 					_pDocMap->fold(lineClick, _pEditView->isFolded(lineClick));
 
-				ScintillaEditView * unfocusView = isFromPrimary ? &_subEditView : &_mainEditView;
-
-				_smartHighlighter.highlightView(_pEditView, unfocusView);
+				_smartHighlighter.highlightView(_pEditView, _pNonEditView);
 			}
 			else if ((notification->margin == ScintillaEditView::_SC_MARGE_SYBOLE) && !notification->modifiers)
 			{
@@ -646,10 +635,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				const auto line = notifyView->execute(SCI_LINEFROMPOSITION, notification->position);
 				if (buffer && buffer->pageMarginContextMenu(notifyView->getHSelf(), line)) return TRUE;
 			}
-			if (notification->nmhdr.hwndFrom == _mainEditView.getHSelf())
-				switchEditViewTo(MAIN_VIEW);
-			else if (notification->nmhdr.hwndFrom == _subEditView.getHSelf())
-				switchEditViewTo(SUB_VIEW);
+			if (!fromEditor) break;
+			switchEditViewTo(sourceView);
 
 			if ((notification->margin == ScintillaEditView::_SC_MARGE_SYBOLE) && !notification->modifiers)
 			{
@@ -671,7 +658,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case SCN_FOLDINGSTATECHANGED :
 		{
-			if ((notification->nmhdr.hwndFrom == _mainEditView.getHSelf()) || (notification->nmhdr.hwndFrom == _subEditView.getHSelf()))
+			if (fromEditor)
 			{
 				size_t lineClicked = notification->line;
 
@@ -690,7 +677,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 		{
 			// Preedit belongs to the IME until committed. Host edits and completion
 			// must not modify it; plugins have already received the original event.
-			if (notification->characterSource == SC_CHARACTERSOURCE_TENTATIVE_INPUT)
+			if (!fromEditor || notification->characterSource == SC_CHARACTERSOURCE_TENTATIVE_INPUT)
 				break;
 			if (!_recordingMacro && !_playingBackMacro) // No macro recording or playing back
 			{
@@ -699,11 +686,13 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				if (indentMaintain)
 					maintainIndentation(static_cast<TCHAR>(notification->ch));
 
-				AutoCompletion * autoC = isFromPrimary ? &_autoCompleteMain : &_autoCompleteSub;
-				bool isColumnMode = _pEditView->execute(SCI_GETSELECTIONS) > 1; // Multi-Selection || Column mode)
-				if (nppGui._matchedPairConf.hasAnyPairsPair() && !isColumnMode)
-					autoC->insertMatchedChars(notification->ch, nppGui._matchedPairConf);
-				autoC->update(notification->ch);
+				if (auto* completion = autoCompleteForView(sourceView))
+				{
+					const bool isColumnMode = notifyView->execute(SCI_GETSELECTIONS) > 1;
+					if (nppGui._matchedPairConf.hasAnyPairsPair() && !isColumnMode)
+						completion->insertMatchedChars(notification->ch, nppGui._matchedPairConf);
+					completion->update(notification->ch);
+				}
 			}
 			break;
 		}
@@ -906,7 +895,6 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 			if (notification->nmhdr.hwndFrom != _pEditView->getHSelf()) // notification come from unfocus view - both views ae visible
 			{
-				//ScintillaEditView * unfocusView = isFromPrimary ? &_subEditView : &_mainEditView;
 				if (nppGui._smartHiliteOnAnotherView)
 				{
 					TCHAR selectedText[1024];
@@ -935,8 +923,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					nppGui._disableSmartHiliteTmp = false;
 				else
 				{
-					ScintillaEditView * anbotherView = isFromPrimary ? &_subEditView : &_mainEditView;
-					_smartHighlighter.highlightView(notifyView, anbotherView);
+					_smartHighlighter.highlightView(notifyView, _pNonEditView);
 				}
 			}
 
@@ -951,8 +938,8 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 			if (_pFuncList && (!_pFuncList->isClosed()) && _pFuncList->isVisible())
 				_pFuncList->markEntry();
-			AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
-			autoC->update(0);
+			if (auto* completion = autoCompleteForView(sourceView))
+				completion->update(0);
 
 			break;
 		}
@@ -968,6 +955,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				::GetCursorPos(&p);
 				::MapWindowPoints(NULL, _pPublicInterface->getHSelf(), &p, 1);
 				HWND hWin = ::ChildWindowFromPointEx(_pPublicInterface->getHSelf(), p, CWP_SKIPINVISIBLE);
+				const int hoveredView = viewForWindow(hWin);
 				const int tipMaxLen = 1024;
 				static TCHAR docTip[tipMaxLen];
 				docTip[0] = '\0';
@@ -984,22 +972,11 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 					wcscpy_s(lpttt->szText, tipTmp.c_str());
 					return TRUE;
 				}
-				else if (hWin == _mainDocTab.getHSelf())
+				else if (hoveredView >= 0 && hWin == tabsForView(hoveredView).getHSelf())
 				{
-					BufferID idd = _mainDocTab.getBufferByIndex(id);
-					Buffer * buf = MainFileManager.getBufferByID(idd);
-					tipTmp = buf->getFullPathName();
-
-					if (tipTmp.length() >= tipMaxLen)
-						return FALSE;
-					wcscpy_s(docTip, tipTmp.c_str());
-					lpttt->lpszText = docTip;
-					return TRUE;
-				}
-				else if (hWin == _subDocTab.getHSelf())
-				{
-					BufferID idd = _subDocTab.getBufferByIndex(id);
-					Buffer * buf = MainFileManager.getBufferByID(idd);
+					BufferID idd = tabsForView(hoveredView).getBufferByIndex(id);
+					Buffer* buf = MainFileManager.getBufferByID(idd);
+					if (!buf) return FALSE;
 					tipTmp = buf->getFullPathName();
 
 					if (tipTmp.length() >= tipMaxLen)
@@ -1024,8 +1001,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			if (!notifyView)
 				return FALSE;
 
-			ScintillaEditView * unfocusView = isFromPrimary ? &_subEditView : &_mainEditView;
-			_smartHighlighter.highlightView(notifyView, unfocusView);
+			_smartHighlighter.highlightView(notifyView, notifyView == _pEditView ? _pNonEditView : _pEditView);
 			break;
 		}
 
@@ -1057,21 +1033,13 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 			// Check if a restore position is needed. 
 			// Restoring a position must done after SCN_PAINTED notification so that it works in every circumstances (including wrapped large file)
-			_mainEditView.restoreCurrentPosPostStep();
-			_subEditView.restoreCurrentPosPostStep();
+			notifyView->restoreCurrentPosPostStep();
 
-			// ViewMoveAtWrappingDisableFix: Disable wrapping messes up visible lines.
-			// Therefore save view position before in IDM_VIEW_WRAP and restore after SCN_PAINTED, as doc. says
-			if (_mainEditView.isWrapRestoreNeeded())
+			// Restore this editor's scroll position after a change in wrapping.
+			if (notifyView->isWrapRestoreNeeded())
 			{
-				_mainEditView.restoreCurrentPosPreStep();
-				_mainEditView.setWrapRestoreNeeded(false);
-			}
-
-			if (_subEditView.isWrapRestoreNeeded())
-			{
-				_subEditView.restoreCurrentPosPreStep();
-				_subEditView.setWrapRestoreNeeded(false);
+				notifyView->restoreCurrentPosPreStep();
+				notifyView->setWrapRestoreNeeded(false);
 			}
 
 			notifyView->updateLineNumberWidth();
@@ -1103,8 +1071,11 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 
 		case SCN_CALLTIPCLICK:
 		{
-			AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
-			autoC->callTipClick(notification->position);
+			if (fromEditor)
+			{
+				if (auto* completion = autoCompleteForView(sourceView))
+					completion->callTipClick(notification->position);
+			}
 			break;
 		}
 

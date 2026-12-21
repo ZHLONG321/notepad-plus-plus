@@ -227,102 +227,71 @@ void Notepad_plus::configureEditViews()
 {
 	StartupTraceScope trace(L"views.configure");
 	const auto& svp = NppParameters::getInstance().getSVP();
-	_mainEditView.showIndentGuideLine(svp._indentGuideLineShow);
-	_subEditView.showIndentGuideLine(svp._indentGuideLineShow);
+	configureGroupEditor(_mainEditView,svp._zoom);
+	configureGroupEditor(_subEditView,svp._zoom2);
+	for (auto message : {NPPM_INTERNAL_SETCARETWIDTH, NPPM_INTERNAL_SETCARETBLINKRATE,
+		NPPM_INTERNAL_EDGEMULTISETSIZE, NPPM_INTERNAL_SETMULTISELCTION})
+		::SendMessage(_pPublicInterface->getHSelf(),message,0,0);
+}
 
-	::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_SETCARETWIDTH, 0, 0);
-	::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_SETCARETBLINKRATE, 0, 0);
+void Notepad_plus::configureGroupEditor(ScintillaEditView& editor, int zoom)
+{
+	const auto& svp = NppParameters::getInstance().getSVP();
+	editor.showIndentGuideLine(svp._indentGuideLineShow);
 
-
-	startupTrace("views.caretAndIndent.ready");
 	//Marker Margin config
-	_mainEditView.setMakerStyle(svp._folderStyle);
-	_subEditView.setMakerStyle(svp._folderStyle);
-	startupTrace("views.markers.ready");
-	_mainEditView.defineDocType(_mainEditView.getCurrentBuffer()->getLangType());
-	startupTrace("views.main.doctype.ready");
-	_subEditView.defineDocType(_subEditView.getCurrentBuffer()->getLangType());
-	startupTrace("views.doctype.ready");
+	editor.setMakerStyle(svp._folderStyle);
+	editor.defineDocType(editor.getCurrentBuffer()->getLangType());
 
 	//Line wrap method
-	_mainEditView.setWrapMode(svp._lineWrapMethod);
-	_subEditView.setWrapMode(svp._lineWrapMethod);
+	editor.setWrapMode(svp._lineWrapMethod);
 
-	_mainEditView.execute(SCI_SETCARETLINEVISIBLE, svp._currentLineHilitingShow);
-	_subEditView.execute(SCI_SETCARETLINEVISIBLE, svp._currentLineHilitingShow);
+	editor.execute(SCI_SETCARETLINEVISIBLE, svp._currentLineHilitingShow);
 
-	_mainEditView.execute(SCI_SETENDATLASTLINE, !svp._scrollBeyondLastLine);
-	_subEditView.execute(SCI_SETENDATLASTLINE, !svp._scrollBeyondLastLine);
+	editor.execute(SCI_SETENDATLASTLINE, !svp._scrollBeyondLastLine);
 
 	if (svp._doSmoothFont)
 	{
-		_mainEditView.execute(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED);
-		_subEditView.execute(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED);
+		editor.execute(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED);
 	}
 
-	_mainEditView.setBorderEdge(svp._showBorderEdge);
-	_subEditView.setBorderEdge(svp._showBorderEdge);
+	editor.setBorderEdge(svp._showBorderEdge);
 
-	_mainEditView.execute(SCI_SETCARETLINEVISIBLEALWAYS, true);
-	_subEditView.execute(SCI_SETCARETLINEVISIBLEALWAYS, true);
+	editor.execute(SCI_SETCARETLINEVISIBLEALWAYS, true);
 
-	_mainEditView.wrap(svp._doWrap);
-	_subEditView.wrap(svp._doWrap);
+	editor.wrap(svp._doWrap);
 
-	::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_EDGEMULTISETSIZE, 0, 0);
+	editor.showEOL(svp._eolShow);
 
-	_mainEditView.showEOL(svp._eolShow);
-	_subEditView.showEOL(svp._eolShow);
+	editor.showWSAndTab(svp._whiteSpaceShow);
 
-	_mainEditView.showWSAndTab(svp._whiteSpaceShow);
-	_subEditView.showWSAndTab(svp._whiteSpaceShow);
+	editor.showWrapSymbol(svp._wrapSymbolShow);
 
-	_mainEditView.showWrapSymbol(svp._wrapSymbolShow);
-	_subEditView.showWrapSymbol(svp._wrapSymbolShow);
+	editor.performGlobalStyles();
 
-	startupTrace("views.wrapAndDisplay.ready");
-	_mainEditView.performGlobalStyles();
-	startupTrace("views.main.styles.ready");
-	_subEditView.performGlobalStyles();
-	startupTrace("views.styles.ready");
-
-	_mainEditView.execute(SCI_SETZOOM, svp._zoom);
-	_subEditView.execute(SCI_SETZOOM, svp._zoom2);
-	startupTrace("views.zoom.ready");
+	editor.execute(SCI_SETZOOM, zoom);
 	// Margin width depends on the selected font and zoom, not the initial style.
-	_mainEditView.showMargin(ScintillaEditView::_SC_MARGE_LINENUMBER, svp._lineNumberMarginShow);
-	_subEditView.showMargin(ScintillaEditView::_SC_MARGE_LINENUMBER, svp._lineNumberMarginShow);
-	_mainEditView.showMargin(ScintillaEditView::_SC_MARGE_SYBOLE, svp._bookMarkMarginShow);
-	_subEditView.showMargin(ScintillaEditView::_SC_MARGE_SYBOLE, svp._bookMarkMarginShow);
-
-	startupTrace("views.margins.ready");
-	::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_SETMULTISELCTION, 0, 0);
+	editor.showMargin(ScintillaEditView::_SC_MARGE_LINENUMBER, svp._lineNumberMarginShow);
+	editor.showMargin(ScintillaEditView::_SC_MARGE_SYBOLE, svp._bookMarkMarginShow);
 
 	// Make backspace or delete work with multiple selections
-	_mainEditView.execute(SCI_SETADDITIONALSELECTIONTYPING, true);
-	_subEditView.execute(SCI_SETADDITIONALSELECTIONTYPING, true);
+	editor.execute(SCI_SETADDITIONALSELECTIONTYPING, true);
 
 	// Turn virtual space on
-	_mainEditView.execute(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
-	_subEditView.execute(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
+	editor.execute(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
 
 	// Turn multi-paste on
-	_mainEditView.execute(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
-	_subEditView.execute(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
+	editor.execute(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
 
 	// allow user to start selecting as a stream block, then switch to a column block by adding Alt keypress
-	_mainEditView.execute(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
-	_subEditView.execute(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
+	editor.execute(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
 
 	// Let Scintilla deal with some of the folding functionality
-	_mainEditView.execute(SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_SHOW);
-	_subEditView.execute(SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_SHOW);
+	editor.execute(SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_SHOW);
 
 	// Set padding info
-	_mainEditView.execute(SCI_SETMARGINLEFT, 0, svp._paddingLeft);
-	_mainEditView.execute(SCI_SETMARGINRIGHT, 0, svp._paddingRight);
-	_subEditView.execute(SCI_SETMARGINLEFT, 0, svp._paddingLeft);
-	_subEditView.execute(SCI_SETMARGINRIGHT, 0, svp._paddingRight);
+	editor.execute(SCI_SETMARGINLEFT, 0, svp._paddingLeft);
+	editor.execute(SCI_SETMARGINRIGHT, 0, svp._paddingRight);
 
 }
 
@@ -431,11 +400,7 @@ LRESULT Notepad_plus::init(HWND hwnd, bool incremental)
 	drawTabbarColoursFromStylerArray();
 
 	//--Splitter Section--//
-	bool isVertical = (nppGUI._splitterPos == POS_VERTICAL);
-
-	int splitterSizeDyn = nppParam._dpiManager.scaleX(splitterSize);
-	_subSplitter.init(_pPublicInterface->getHinst(), hwnd);
-	_subSplitter.create(&_mainDocTab, &_subDocTab, splitterSizeDyn, SplitterMode::DYNAMIC, 50, isVertical);
+	_groupRoot = _pDocTab;
 	startupTrace("views.splitter.ready");
 
 	//--Status Bar Section--//
@@ -448,7 +413,7 @@ LRESULT Notepad_plus::init(HWND hwnd, bool incremental)
 	_statusBar.setPartWidth(STATUSBAR_TYPING_MODE, nppParam._dpiManager.scaleX(30));
 	_statusBar.display(willBeShown && !_startupEditorOnly && !nppGUI._simpleMode);
 
-	_pMainWindow = &_mainDocTab;
+	_pMainWindow = _groupRoot;
 
 	_dockingManager.init(_pPublicInterface->getHinst(), hwnd, &_pMainWindow);
 	startupTrace("views.docking.ready");
@@ -864,7 +829,11 @@ void Notepad_plus::killAllChildren()
     _subEditView.destroy();
 	_invisibleEditView.destroy();
 
-    _subSplitter.destroy();
+	for (auto& split : _splits) split->destroy();
+	for (auto& item : _extraGroups) {
+		item.second->tabs.destroy();
+		item.second->editor.destroy();
+	}
     _statusBar.destroy();
 
 	_scintillaCtrls4Plugins.destroy();
@@ -889,7 +858,8 @@ bool Notepad_plus::saveGUIParams()
 						(nppGUI._tabStatus & TAB_HIDE) | \
 						(nppGUI._tabStatus & TAB_QUITONEMPTY) | \
 						(nppGUI._tabStatus & TAB_ALTICONS);
-	nppGUI._splitterPos = _subSplitter.isVertical()?POS_VERTICAL:POS_HORIZOTAL;
+	if (auto root = dynamic_cast<SplitterContainer*>(_groupRoot))
+		nppGUI._splitterPos = root->isVertical()?POS_VERTICAL:POS_HORIZOTAL;
 	UserDefineDialog *udd = _pEditView->getUserDefineDlg();
 	bool b = udd->isDocked();
 	nppGUI._userDefineDlgStatus = (b?UDD_DOCKED:0) | (udd->isVisible()?UDD_SHOW:0);
@@ -4014,90 +3984,6 @@ void Notepad_plus::getMainClientRect(RECT &rc) const
 	rc.bottom -= rc.top + _rebarBottom.getHeight() + _statusBar.getHeight();
 }
 
-void Notepad_plus::showView(int whichOne)
-{
-	if (viewVisible(whichOne))	//no use making visible view visible
-		return;
-
-	if (_mainWindowStatus & WindowUserActive)
-	{
-		 _pMainSplitter->setWin0(&_subSplitter);
-		 _pMainWindow = _pMainSplitter;
-	}
-	else
-	{
-		_pMainWindow = &_subSplitter;
-	}
-
-	if (whichOne == MAIN_VIEW)
-	{
-		_mainEditView.display(true);
-		_mainDocTab.display(true);
-	}
-	else if (whichOne == SUB_VIEW)
-	{
-		_subEditView.display(true);
-		_subDocTab.display(true);
-	}
-	_pMainWindow->display(true);
-
-	_mainWindowStatus |= (whichOne==MAIN_VIEW)?WindowMainActive:WindowSubActive;
-
-	//Send sizing info to make windows fit
-	::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
-	auto& tabs = whichOne == MAIN_VIEW ? _mainDocTab : _subDocTab;
-	if (tabs.getScintillaEditView()->getCurrentBuffer()->page())
-		tabs.syncPage(true);
-}
-
-bool Notepad_plus::viewVisible(int whichOne)
-{
-	int viewToCheck = (whichOne == SUB_VIEW?WindowSubActive:WindowMainActive);
-	return (_mainWindowStatus & viewToCheck) != 0;
-}
-
-void Notepad_plus::hideCurrentView()
-{
-	hideView(currentView());
-}
-
-void Notepad_plus::hideView(int whichOne)
-{
-	if (!(bothActive()))	//cannot close if not both views visible
-		return;
-
-	Window * windowToSet = (whichOne == MAIN_VIEW)?&_subDocTab:&_mainDocTab;
-	if (_mainWindowStatus & WindowUserActive)
-	{
-		_pMainSplitter->setWin0(windowToSet);
-	}
-	else
-	{
-		// otherwise the main window is the spltter container that we just created
-		_pMainWindow = windowToSet;
-	}
-
-	_subSplitter.display(false);	//hide splitter
-	//hide scintilla and doctab
-	if (whichOne == MAIN_VIEW)
-	{
-		_mainEditView.display(false);
-		_mainDocTab.display(false);
-	}
-	else if (whichOne == SUB_VIEW)
-	{
-		_subEditView.display(false);
-		_subDocTab.display(false);
-	}
-
-	// resize the main window
-	::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
-
-	switchEditViewTo(otherFromView(whichOne));
-	int viewToDisable = (whichOne == SUB_VIEW?WindowSubActive:WindowMainActive);
-	_mainWindowStatus &= ~viewToDisable;
-}
-
 bool Notepad_plus::loadStyles()
 {
 	NppParameters& nppParam = NppParameters::getInstance();
@@ -4110,7 +3996,7 @@ bool Notepad_plus::canHideView(int whichOne)
 		return false;	//cannot hide hidden view
 	if (!bothActive())
 		return false;	//cannot hide only window
-	DocTabView * tabToCheck = (whichOne == MAIN_VIEW)?&_mainDocTab:&_subDocTab;
+	DocTabView * tabToCheck = &tabsForView(whichOne);
 	Buffer * buf = MainFileManager.getBufferByID(tabToCheck->getBufferByIndex(0));
 	bool canHide = ((tabToCheck->nbItem() == 1) && !buf->page() && !buf->isDirty() && buf->isUntitled() && buf != _startupDocument);
 	return canHide;
@@ -4120,7 +4006,7 @@ bool Notepad_plus::isEmpty()
 {
 	if (bothActive()) return false;
 
-	DocTabView * tabToCheck = (_mainWindowStatus & WindowMainActive) ? &_mainDocTab : &_subDocTab;
+	DocTabView * tabToCheck = _pDocTab;
 	
 	Buffer * buf = MainFileManager.getBufferByID(tabToCheck->getBufferByIndex(0));
 	bool isEmpty = ((tabToCheck->nbItem() == 1) && !buf->page() && !buf->isDirty() && buf->isUntitled());
@@ -4136,8 +4022,8 @@ void Notepad_plus::commitStartupLayout()
 
 void Notepad_plus::loadBufferIntoView(BufferID id, int whichOne, bool dontClose)
 {
-	DocTabView * tabToOpen = (whichOne == MAIN_VIEW)?&_mainDocTab:&_subDocTab;
-	ScintillaEditView * viewToOpen = (whichOne == MAIN_VIEW)?&_mainEditView:&_subEditView;
+	DocTabView * tabToOpen = &tabsForView(whichOne);
+	ScintillaEditView * viewToOpen = &editorForView(whichOne);
 
 	//check if buffer exists
 	int index = tabToOpen->getIndexByBuffer(id);
@@ -4175,8 +4061,8 @@ void Notepad_plus::loadBufferIntoView(BufferID id, int whichOne, bool dontClose)
 
 bool Notepad_plus::removeBufferFromView(BufferID id, int whichOne)
 {
-	DocTabView * tabToClose = (whichOne == MAIN_VIEW) ? &_mainDocTab : &_subDocTab;
-	ScintillaEditView * viewToClose = (whichOne == MAIN_VIEW) ? &_mainEditView : &_subEditView;
+	DocTabView * tabToClose = &tabsForView(whichOne);
+	ScintillaEditView * viewToClose = &editorForView(whichOne);
 
 	//check if buffer exists
 	int index = tabToClose->getIndexByBuffer(id);
@@ -4269,12 +4155,11 @@ int Notepad_plus::switchEditViewTo(int gid)
 		return currentView();	//cannot activate invisible view
 
 	int oldView = currentView();
-	int newView = otherView();
-
-	_activeView = newView;
-	//Good old switcheroo
-	std::swap(_pDocTab, _pNonDocTab);
-	std::swap(_pEditView, _pNonEditView);
+	_activeView = gid;
+	_pDocTab = &tabsForView(gid);
+	_pEditView = &editorForView(gid);
+	_pNonDocTab = &tabsForView(otherView());
+	_pNonEditView = &editorForView(otherView());
 
 	_pEditView->beSwitched();
 	if (focusView)
@@ -4303,8 +4188,8 @@ void Notepad_plus::dockUserDlg()
 		_pMainSplitter->init(_pPublicInterface->getHinst(), _pPublicInterface->getHSelf());
 
         Window *pWindow;
-		if (_mainWindowStatus & (WindowMainActive | WindowSubActive))
-            pWindow = &_subSplitter;
+		if (bothActive())
+            pWindow = _groupRoot;
         else
             pWindow = _pDocTab;
 		int splitterSizeDyn = NppParameters::getInstance()._dpiManager.scaleX(splitterSize);
@@ -4312,7 +4197,7 @@ void Notepad_plus::dockUserDlg()
     }
 
     if (bothActive())
-        _pMainSplitter->setWin0(&_subSplitter);
+        _pMainSplitter->setWin0(_groupRoot);
     else
         _pMainSplitter->setWin0(_pDocTab);
 
@@ -4330,7 +4215,7 @@ void Notepad_plus::undockUserDlg()
     ::ShowWindow(_pMainSplitter->getHSelf(), SW_HIDE);
 
     if (bothActive())
-        _pMainWindow = &_subSplitter;
+        _pMainWindow = _groupRoot;
     else
         _pMainWindow = _pDocTab;
 
@@ -4399,66 +4284,29 @@ void Notepad_plus::docOpenInNewInstance(FileTransferMode mode, int x, int y)
 
 void Notepad_plus::docGotoAnotherEditView(FileTransferMode mode)
 {
-	// Test if it's only doc to transfer on the hidden view
-	// If so then do nothing
-	if (mode == TransferMove)
-	{
-		if (_pDocTab->nbItem() == 1)
-		{
-			ScintillaEditView *pOtherView = NULL;
-			if (_pEditView == &_mainEditView)
-			{
-				pOtherView = &_subEditView;
-			}
-			else if (_pEditView == &_subEditView)
-			{
-				pOtherView = &_mainEditView;
-			}
-			else
-				return;
+	const int target = otherView();
+	if (mode == TransferMove && _pDocTab->nbItem() == 1 && !viewVisible(target)) return;
+	transferToView(target,mode);
+}
 
-			if (!pOtherView->isVisible())
-				return;
-		}
-	}
-
-	//First put the doc in the other view if not present (if it is, activate it).
-	//Then if needed close in the original tab
+void Notepad_plus::transferToView(int viewToGo, FileTransferMode mode)
+{
+	const auto source = currentView();
+	if (viewToGo == source || !isViewKnown(viewToGo)) return;
 	BufferID current = resolvePendingClose(_pEditView->getCurrentBufferID());
 	if (!current || current != _pEditView->getCurrentBufferID()) return;
-	int viewToGo = otherView();
-	int indexFound = _pNonDocTab->getIndexByBuffer(current);
-	if (indexFound != -1)	//activate it
+	auto& dest = editorForView(viewToGo);
+	if (tabsForView(viewToGo).getIndexByBuffer(current) < 0)
 	{
-		activateBuffer(current, otherView());
+		if (viewVisible(viewToGo)) dest.saveCurrentPos();
+		_pEditView->saveCurrentPos();
+		loadBufferIntoView(current,viewToGo);
+		auto buf = MainFileManager.getBufferByID(current);
+		buf->setPosition(buf->getPosition(&editorForView(source)),&dest);
+		dest.restoreCurrentPosPreStep();
 	}
-	else	//open the document, also copying the position
-	{
-		// If both the views are visible then first save the position of non-edit view
-		// So that moving document between views does not lose caret position
-		// How it works =>
-		//		non-edit view becomes edit view as document from edit view is sent to non edit view
-		//		restoreCurrentPos is called on non-edit view, which will restore the position of
-		//		active document/tab on non-edit view  (whatever position we set in below if condition)
-		if (_pEditView->isVisible() && _pNonEditView->isVisible())
-		{
-			_pNonEditView->saveCurrentPos();
-		}
-
-		loadBufferIntoView(current, viewToGo);
-		Buffer *buf = MainFileManager.getBufferByID(current);
-		_pEditView->saveCurrentPos();	//allow copying of position
-		buf->setPosition(buf->getPosition(_pEditView), _pNonEditView);
-		_pNonEditView->restoreCurrentPosPreStep();	//set position
-		activateBuffer(current, viewToGo);
-	}
-
-	//Open the view if it was hidden
-	int viewToOpen = (viewToGo == SUB_VIEW?WindowSubActive:WindowMainActive);
-	if (!(_mainWindowStatus & viewToOpen))
-	{
-		showView(viewToGo);
-	}
+	if (!activateBuffer(current,viewToGo)) return;
+	if (!viewVisible(viewToGo)) showView(viewToGo);
 
 	bool monitoringWasOn = false;
 
@@ -4469,7 +4317,7 @@ void Notepad_plus::docGotoAnotherEditView(FileTransferMode mode)
 		monitoringWasOn = buf->isMonitoringOn();
 
 		//just close the activate document, since thats the one we moved (no search)
-		doClose(_pEditView->getCurrentBufferID(), currentView());
+		doClose(current,source);
 	} // else it was cone, so leave it
 
 	//Activate the other view since thats where the document went
@@ -4484,8 +4332,8 @@ void Notepad_plus::docGotoAnotherEditView(FileTransferMode mode)
 bool Notepad_plus::activateBuffer(BufferID id, int whichOne)
 {
 	StartupTraceScope trace(L"document.activateBuffer");
-	ScintillaEditView& pageView = whichOne == MAIN_VIEW ? _mainEditView : _subEditView;
-	DocTabView& pageTabs = whichOne == MAIN_VIEW ? _mainDocTab : _subDocTab;
+	ScintillaEditView& pageView = editorForView(whichOne);
+	DocTabView& pageTabs = tabsForView(whichOne);
 	HWND oldFocus = ::GetFocus();
 	DocumentPage* oldPage = pageView.getCurrentBuffer()->page();
 	bool focusInView = oldFocus == pageView.getHSelf() || oldFocus == pageTabs.getHSelf() ||
@@ -4504,28 +4352,10 @@ bool Notepad_plus::activateBuffer(BufferID id, int whichOne)
 		MainFileManager.reloadBuffer(id);
 		pBuf->setNeedReload(false);
 	}
-	if (whichOne == MAIN_VIEW)
-	{
-		if (_mainDocTab.activateBuffer(id))	//only activate if possible
-		{
-			_isFolding = true;
-			_mainEditView.activateBuffer(id);
-			_isFolding = false;
-		}
-		else
-			return false;
-	}
-	else
-	{
-		if (_subDocTab.activateBuffer(id))
-		{
-			_isFolding = true;
-			_subEditView.activateBuffer(id);
-			_isFolding = false;
-		}
-		else
-			return false;
-	}
+	if (!pageTabs.activateBuffer(id)) return false;
+	_isFolding = true;
+	pageView.activateBuffer(id);
+	_isFolding = false;
 
 	if (reload)
 	{
@@ -4562,16 +4392,8 @@ void Notepad_plus::performPostReload(int whichOne)
 	bool toEnd = (nppGUI._fileAutoDetection & cdGo2end) ? true : false;
 	if (!toEnd)
 		return;
-	if (whichOne == MAIN_VIEW)
-	{
-		_mainEditView.setPositionRestoreNeeded(false);
-		_mainEditView.execute(SCI_DOCUMENTEND);
-	}
-	else
-	{
-		_subEditView.setPositionRestoreNeeded(false);
-		_subEditView.execute(SCI_DOCUMENTEND);
-	}
+	editorForView(whichOne).setPositionRestoreNeeded(false);
+	editorForView(whichOne).execute(SCI_DOCUMENTEND);
 }
 
 void Notepad_plus::bookmarkNext(bool forwardScan)
@@ -4713,29 +4535,25 @@ void Notepad_plus::checkUnicodeMenuItems() const
 
 void Notepad_plus::showAutoComp()
 {
-	bool isFromPrimary = _pEditView == &_mainEditView;
-	AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
+	AutoCompletion * autoC = autoCompleteForView(currentView());
 	autoC->showApiComplete();
 }
 
 void Notepad_plus::showPathCompletion()
 {
-	bool isFromPrimary = _pEditView == &_mainEditView;
-	AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
+	AutoCompletion * autoC = autoCompleteForView(currentView());
 	autoC->showPathCompletion();
 }
 
 void Notepad_plus::autoCompFromCurrentFile(bool autoInsert)
 {
-	bool isFromPrimary = _pEditView == &_mainEditView;
-	AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
+	AutoCompletion * autoC = autoCompleteForView(currentView());
 	autoC->showWordComplete(autoInsert);
 }
 
 void Notepad_plus::showFunctionComp()
 {
-	bool isFromPrimary = _pEditView == &_mainEditView;
-	AutoCompletion * autoC = isFromPrimary?&_autoCompleteMain:&_autoCompleteSub;
+	AutoCompletion * autoC = autoCompleteForView(currentView());
 	autoC->showFunctionComplete();
 }
 
@@ -5220,60 +5038,38 @@ void Notepad_plus::changeToolBarIcons()
 
 bool Notepad_plus::switchToFile(BufferID id)
 {
-	int i = 0;
-	int iView = currentView();
-	if (id == BUFFER_INVALID)
-		return false;
-
-	if ((i = _pDocTab->getIndexByBuffer(id)) != -1)
+	if (!id) return false;
+	auto groups = visibleViews();
+	groups.insert(groups.begin(),currentView());
+	for (int view : groups)
 	{
-		iView = currentView();
+		if (tabsForView(view).getIndexByBuffer(id) < 0) continue;
+		switchEditViewTo(view);
+		return activateBuffer(id,view);
 	}
-	else if ((i = _pNonDocTab->getIndexByBuffer(id)) != -1)
-	{
-		iView = otherView();
-	}
-	else if (id->hasPageDocumentReferences())
-	{
-		loadBufferIntoView(id, currentView());
-		i = _pDocTab->getIndexByBuffer(id);
-	}
-
-	if (i != -1)
-	{
-		switchEditViewTo(iView);
-		activateBuffer(id, currentView());
-		return true;
-	}
-	return false;
+	if (!id->hasPageDocumentReferences()) return false;
+	loadBufferIntoView(id,currentView());
+	return activateBuffer(id,currentView());
 }
 
 void Notepad_plus::getTaskListInfo(TaskListInfo *tli)
 {
-	int currentNbDoc = static_cast<int32_t>(_pDocTab->nbItem());
-	int nonCurrentNbDoc = static_cast<int32_t>(_pNonDocTab->nbItem());
-
 	tli->_currentIndex = 0;
-
-	if (!viewVisible(otherView()))
-		nonCurrentNbDoc = 0;
-
-	for (int i = 0 ; i < currentNbDoc ; ++i)
+	auto groups = visibleViews();
+	auto active = std::find(groups.begin(),groups.end(),currentView());
+	if (active != groups.end()) std::rotate(groups.begin(),active,groups.end());
+	for (int view : groups)
 	{
-		BufferID bufID = _pDocTab->getBufferByIndex(i);
-		Buffer * b = MainFileManager.getBufferByID(bufID);
-		int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
-		tli->_tlfsLst.push_back(TaskLstFnStatus(currentView(), i, b->getFullPathName(), status, (void *)bufID));
-	}
-	for (int i = 0 ; i < nonCurrentNbDoc ; ++i)
-	{
-		BufferID bufID = _pNonDocTab->getBufferByIndex(i);
-		Buffer * b = MainFileManager.getBufferByID(bufID);
-		int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
-		tli->_tlfsLst.push_back(TaskLstFnStatus(otherView(), i, b->getFullPathName(), status, (void *)bufID));
+		auto& tabs = tabsForView(view);
+		for (size_t i = 0; i < tabs.nbItem(); ++i)
+		{
+			BufferID id = tabs.getBufferByIndex(i);
+			auto b = MainFileManager.getBufferByID(id);
+			int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
+			tli->_tlfsLst.push_back(TaskLstFnStatus(view,static_cast<int>(i),b->getFullPathName(),status,id));
+		}
 	}
 }
-
 
 bool Notepad_plus::goToPreviousIndicator(int indicID2Search, bool isWrap) const
 {
@@ -5850,33 +5646,35 @@ bool Notepad_plus::getIntegralDockingData(tTbData & dockData, int & iCont, bool 
 
 void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledDoc)
 {
-	_mainEditView.saveCurrentPos();	//save position so itll be correct in the session
-	_subEditView.saveCurrentPos();	//both views
+	for (int id : visibleViews()) editorForView(id).saveCurrentPos();
+	session._splitLayout = splitLayout();
 	session._activeView = currentView();
 	session._activeMainIndex = _mainDocTab.getCurrentTabIndex();
 	session._activeSubIndex = _subDocTab.getCurrentTabIndex();
 
 	//Use _invisibleEditView to temporarily open documents to retrieve markers
 	Document oldDoc = _invisibleEditView.execute(SCI_GETDOCPOINTER);
-	const int nbElem = 2;
-	DocTabView *docTab[nbElem];
-	docTab[0] = &_mainDocTab;
-	docTab[1] = &_subDocTab;
-	for (size_t k = 0; k < nbElem; ++k)
+	for (int k : visibleViews())
 	{
-		for (size_t i = 0, len = docTab[k]->nbItem(); i < len ; ++i)
+		auto& tabs = tabsForView(k);
+		for (size_t i = 0, len = tabs.nbItem(); i < len ; ++i)
 		{
-			BufferID bufID = docTab[k]->getBufferByIndex(i);
-			ScintillaEditView *editView = k == 0?&_mainEditView:&_subEditView;
-			size_t activeIndex = k == 0 ? session._activeMainIndex : session._activeSubIndex;
-			vector<sessionFileInfo> *viewFiles = (vector<sessionFileInfo> *)(k == 0?&(session._mainViewFiles):&(session._subViewFiles));
+			BufferID bufID = tabs.getBufferByIndex(i);
+			ScintillaEditView *editView = &editorForView(k);
+			size_t activeIndex = tabs.getCurrentTabIndex();
+			auto& files = k == 0 ? session._mainViewFiles : session._subViewFiles;
+			const auto append = [&](const sessionFileInfo& entry) {
+				files.push_back(entry);
+				files.back()._group = session._splitLayout.empty() ? -1 : k;
+				files.back()._groupSelected = !session._splitLayout.empty() && i == activeIndex;
+			};
 
 			Buffer * buf = MainFileManager.getBufferByID(bufID);
 
 			if (buf->page())
 			{
 				if (auto saved = buf->page()->pendingSession()) {
-					viewFiles->push_back(*saved);
+					append(*saved);
 					continue;
 				}
 				sessionFileInfo pageInfo(buf->page()->identity());
@@ -5885,7 +5683,7 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 					pageInfo._pageFiles.push_back({document->getFullPathName(), document->getBackupFileName(),
 						document->getEncoding(), document->getUserReadOnly(), document->getLastModifiedTimestamp()});
 				}
-				viewFiles->push_back(pageInfo);
+				append(pageInfo);
 				continue;
 			}
 			if (buf->isUntitled() && buf->docLength() == 0)
@@ -5921,15 +5719,20 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 			{
 				sfi._foldStates = buf->getHeaderLineState(editView);
 			}
-			viewFiles->push_back(sfi);
+			append(sfi);
 		}
-		if (includUntitledDoc) {
+	}
+	if (includUntitledDoc) {
+		for (int k : {MAIN_VIEW,SUB_VIEW}) {
 			auto& files = k == 0 ? session._mainViewFiles : session._subViewFiles;
 			auto& active = k == 0 ? session._activeMainIndex : session._activeSubIndex;
 			for (const auto& pending : _unopenedPages[k]) {
 				const auto position = (std::min)(pending.first, files.size());
 				if (position <= active && active < files.size()) ++active;
-				files.insert(files.begin() + position, pending.second);
+				auto entry = pending.second;
+				if (!session._splitLayout.empty() && !viewVisible(entry._group))
+					entry._group = viewVisible(k) ? k : currentView();
+				files.insert(files.begin() + position, entry);
 			}
 		}
 	}
@@ -6007,7 +5810,7 @@ void Notepad_plus::prepareBufferChangedDialog(Buffer * buffer)
 	int index = _pDocTab->getIndexByBuffer(buffer->getID());
 	int iView = currentView();
 	if (index == -1)
-		iView = otherView();
+		for (int view : visibleViews()) if (tabsForView(view).getIndexByBuffer(buffer->getID()) >= 0) { iView = view; break; }
 	activateBuffer(buffer->getID(), iView);	//activate the buffer in the first view possible
 
 	// prevent flickering issue by "manually" clicking and activating the _pEditView
@@ -6036,6 +5839,10 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 	notifyPageDocuments(buffer, mask);
 	_mainDocTab.bufferUpdated(buffer, mask);
 	_subDocTab.bufferUpdated(buffer, mask);
+	for (auto& entry : _extraGroups) {
+		entry.second->editor.bufferUpdated(buffer,mask);
+		entry.second->tabs.bufferUpdated(buffer,mask);
+	}
 
 	bool mainActive = (_mainEditView.getCurrentBuffer() == buffer);
 	bool subActive = (_subEditView.getCurrentBuffer() == buffer);
@@ -6144,7 +5951,7 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 	if (_pDocumentListPanel)
 		_pDocumentListPanel->setItemIconStatus(buffer);
 
-	if (!mainActive && !subActive)
+	if (!mainActive && !subActive && (!_pEditView || _pEditView->getCurrentBuffer() != buffer))
 	{
 		return;
 	}
@@ -6160,7 +5967,7 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 	if ((currentView() == MAIN_VIEW) && !mainActive)
 		return;
 
-	if ((currentView() == SUB_VIEW) && !subActive)
+	if (!_pEditView || _pEditView->getCurrentBuffer() != buffer)
 		return;
 
 	if (mask & (BufferChangeDirty|BufferChangeFilename))
@@ -6178,10 +5985,7 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 	{
 		checkLangsMenu(-1);	//let N++ do search for the item
 		setLangStatus(buffer->getLangType());
-		if (_mainEditView.getCurrentBuffer() == buffer)
-			_autoCompleteMain.setLanguage(buffer->getLangType());
-		else if (_subEditView.getCurrentBuffer() == buffer)
-			_autoCompleteSub.setLanguage(buffer->getLangType());
+		autoCompleteForView(currentView())->setLanguage(buffer->getLangType());
 
 		SCNotification scnN;
 		scnN.nmhdr.code = NPPN_LANGCHANGED;
@@ -6207,14 +6011,7 @@ void Notepad_plus::notifyBufferActivated(BufferID bufid, int view)
 	buf->increaseRecentTag();
 
 	startupTrace("begin", L"activation.autocomplete");
-	if (view == MAIN_VIEW)
-	{
-		_autoCompleteMain.setLanguage(buf->getLangType());
-	}
-	else if (view == SUB_VIEW)
-	{
-		_autoCompleteSub.setLanguage(buf->getLangType());
-	}
+	autoCompleteForView(view)->setLanguage(buf->getLangType());
 	startupTrace("end", L"activation.autocomplete");
 
 	if (view != currentView())
@@ -6234,6 +6031,7 @@ void Notepad_plus::notifyBufferActivated(BufferID bufid, int view)
 	//Make sure the colors of the tab controls match
 	::InvalidateRect(_mainDocTab.getHSelf(), NULL, FALSE);
 	::InvalidateRect(_subDocTab.getHSelf(), NULL, FALSE);
+	for (auto& entry : _extraGroups) ::InvalidateRect(entry.second->tabs.getHSelf(),nullptr,FALSE);
 	startupTrace("end", L"activation.chrome");
 	if (buf->page() && buf->page()->pendingSession()) return;
 
@@ -6583,7 +6381,7 @@ Style * Notepad_plus::getStyleFromName(const TCHAR *styleName)
 
 bool Notepad_plus::noOpenedDoc() const
 {
-	if (_mainDocTab.isVisible() && _subDocTab.isVisible())
+	if (bothActive())
 		return false;
 	if (_pDocTab->nbItem() == 1)
 	{
@@ -7905,6 +7703,10 @@ void Notepad_plus::refreshDarkMode(bool resetStyle)
 
 	::SendMessage(_mainDocTab.getHSelf(), NPPM_INTERNAL_REFRESHDARKMODE, 0, 0);
 	::SendMessage(_subDocTab.getHSelf(), NPPM_INTERNAL_REFRESHDARKMODE, 0, 0);
+	for (auto& entry : _extraGroups) {
+		::SendMessage(entry.second->editor.getHSelf(),NPPM_INTERNAL_REFRESHDARKMODE,0,0);
+		::SendMessage(entry.second->tabs.getHSelf(),NPPM_INTERNAL_REFRESHDARKMODE,0,0);
+	}
 
 	SendMessage(_incrementFindDlg.getHSelf(), NPPM_INTERNAL_REFRESHDARKMODE, 0, 0);
 	RedrawWindow(_pPublicInterface->getHSelf(), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);

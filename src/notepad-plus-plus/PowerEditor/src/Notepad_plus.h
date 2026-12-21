@@ -46,6 +46,7 @@
 #include "md5Dlgs.h"
 #include <vector>
 #include <iso646.h>
+#include <map>
 
 
 #define MENU 0x01
@@ -341,7 +342,37 @@ private:
 	ScintillaEditView* _pNonEditView = nullptr;
 
     SplitterContainer* _pMainSplitter = nullptr;
-    SplitterContainer _subSplitter;
+	struct EditorGroup {
+		ScintillaEditView editor;
+		DocTabView tabs;
+		AutoCompletion completion{&editor};
+		bool visible = false;
+	};
+	std::map<int,std::unique_ptr<EditorGroup>> _extraGroups;
+	std::vector<std::unique_ptr<SplitterContainer>> _splits;
+	Window* _groupRoot = nullptr;
+	int _terminalGroup = -1;
+	DocTabView& tabsForView(int view);
+	ScintillaEditView& editorForView(int view);
+	const ScintillaEditView& editorForView(int view) const;
+	AutoCompletion* autoCompleteForView(int view);
+	std::vector<int> visibleViews() const;
+	bool isViewKnown(int view) const;
+	int viewForWindow(HWND window) const;
+	void ensureGroup(int view);
+	int availableGroup() const;
+	void setGroupVisible(int view,bool visible);
+	void layoutGroups();
+	SplitterContainer* parentSplit(Window* child) const;
+	SplitterContainer* createSplit(Window* first,Window* second,bool vertical,int ratio);
+	void insertGroup(int view,Window* target,bool vertical,int ratio);
+	void splitCurrentView(bool vertical);
+	void transferToView(int target,FileTransferMode mode);
+	void configureGroupEditor(ScintillaEditView& editor, int zoom);
+	std::wstring splitLayout() const;
+	bool restoreSplitLayout(const Session& session);
+	LRESULT documentViewRequest(WPARAM wp,LPARAM lp);
+	bool openDirectoryTerminal(const std::wstring& directory);
 
     ContextMenu _tabPopupMenu;
 	ContextMenu _tabPopupDropMenu;
@@ -478,24 +509,16 @@ private:
 
 	//View visibility
 	void showView(int whichOne);
-	bool viewVisible(int whichOne);
+	bool viewVisible(int whichOne) const;
 	void hideView(int whichOne);
 	void hideCurrentView();
-	bool bothActive() { return (_mainWindowStatus & WindowBothActive) == WindowBothActive; };
+	bool bothActive() const { return !_splits.empty(); }
 	bool reloadLang();
 	bool loadStyles();
 
-	int currentView() {
-		return _activeView;
-	}
-
-	int otherView() {
-		return (_activeView == MAIN_VIEW?SUB_VIEW:MAIN_VIEW);
-	}
-
-	int otherFromView(int whichOne) {
-		return (whichOne == MAIN_VIEW?SUB_VIEW:MAIN_VIEW);
-	}
+	int currentView() const { return _activeView; }
+	int otherView() const { return otherFromView(currentView()); }
+	int otherFromView(int view) const;
 
 	bool canHideView(int whichOne);	//true if view can safely be hidden (no open docs etc)
 

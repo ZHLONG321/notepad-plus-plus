@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <vector>
 #include "Window.h"
 
 //Notification message
@@ -35,11 +36,11 @@
 #define TCN_MOUSEHOVERING (TCN_FIRST - 13)
 #define TCN_MOUSELEAVING (TCN_FIRST - 14)
 #define TCN_MOUSEHOVERSWITCHING (TCN_FIRST - 15)
+#define TCN_TABDRAGOVER (TCN_FIRST - 16)
 
 #define WM_TABSETSTYLE	(WM_APP + 0x024)
 
 const int marge = 8;
-const int nbCtrlMax = 10;
 
 const TCHAR TABBAR_ACTIVEFOCUSEDINDCATOR[64] = TEXT("Active tab focused indicator");
 const TCHAR TABBAR_ACTIVEUNFOCUSEDINDCATOR[64] = TEXT("Active tab unfocused indicator");
@@ -107,8 +108,6 @@ protected:
 	HFONT _hLargeFont = nullptr;
 	HFONT _hVerticalFont = nullptr;
 	HFONT _hVerticalLargeFont = nullptr;
-
-	int _ctrlID = 0;
 
 	bool _isVertical = false;
 	bool _isMultiLine = false;
@@ -257,8 +256,7 @@ protected:
 	static COLORREF _inactiveTextColour;
 	static COLORREF _inactiveBgColour;
 
-	static int _nbCtrl;
-	static HWND _hwndArray[nbCtrlMax];
+	static std::vector<HWND> _tabControls;
 
 	void drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode = false);
 	void draggingCursor(POINT screenPoint);
@@ -284,6 +282,6 @@ protected:
 			    (screenPoint.y >= parentZone.top) && (screenPoint.y <= parentZone.bottom));
     }
 
-	void notify(int notifyCode, int tabIndex);
+	LRESULT notify(int notifyCode, int tabIndex);
 	void trackMouseEvent(DWORD event2check);
 };

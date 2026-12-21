@@ -33,11 +33,38 @@ bool stopping = false, quitting = false;
 const DocumentPageProvider& provider();
 
 HWND owner() { return npp._nppHandle; }
-HWND currentEditor()
+
+bool documentView(DocumentViewRequest& request)
 {
-	int side = 0;
-	SendMessageW(owner(), NPPM_GETCURRENTSCINTILLA, 0, reinterpret_cast<LPARAM>(&side));
-	return side == 1 ? npp._scintillaSecondHandle : npp._scintillaMainHandle;
+	return SendMessageW(owner(),NPPM_DOCUMENTVIEW,DOCUMENT_PAGE_API_VERSION,
+		reinterpret_cast<LPARAM>(&request)) != FALSE;
+}
+
+HWND legacyEditor(int view)
+{
+	return view == SUB_VIEW ? npp._scintillaSecondHandle : npp._scintillaMainHandle;
+}
+
+DocumentViewRequest currentDocumentView()
+{
+	DocumentViewRequest request{DocumentViewOp::Current};
+	if (!documentView(request)) {
+		int side = MAIN_VIEW;
+		SendMessageW(owner(),NPPM_GETCURRENTSCINTILLA,0,reinterpret_cast<LPARAM>(&side));
+		request.view = side == SUB_VIEW ? SUB_VIEW : MAIN_VIEW;
+		request.editor = legacyEditor(request.view);
+	}
+	return request;
+}
+
+HWND currentEditor() { return currentDocumentView().editor; }
+int currentView() { return currentDocumentView().view; }
+
+HWND otherEditor()
+{
+	DocumentViewRequest request{DocumentViewOp::Other};
+	if (documentView(request)) return request.editor;
+	return legacyEditor(currentView() == MAIN_VIEW ? SUB_VIEW : MAIN_VIEW);
 }
 
 Profiles profiles();
@@ -128,12 +155,41 @@ struct TerminalPageChange
 
 struct Saved
 {
-	wstring profile, title;
+	wstring profile, title, directory;
+	static constexpr wchar_t directoryIdentity[] = L"|1|";
+
+	wstring identity() const
+	{
+		if (directory.empty()) return profile + L"|" + title;
+		return directoryIdentity + std::to_wstring(directory.size()) + L"|" + directory + profile + L"|" + title;
+	}
+
 	static Saved parse(const wstring& identity)
 	{
-		const auto pos = identity.find(L'|');
-		if (pos == wstring::npos || !pos || pos + 1 >= identity.size()) return {};
-		return {identity.substr(0,pos), identity.substr(pos + 1)};
+		wstring directory;
+		size_t profileStart = 0;
+		constexpr size_t prefixSize = std::size(directoryIdentity) - 1;
+		if (identity.compare(0,prefixSize,directoryIdentity)==0) {
+			const auto lengthEnd = identity.find(L'|',prefixSize);
+			if (lengthEnd == wstring::npos || lengthEnd == prefixSize) return {};
+			const auto directoryStart = lengthEnd + 1;
+			const auto remaining = identity.size() - directoryStart;
+			size_t length = 0;
+			for (size_t i=prefixSize; i<lengthEnd; ++i) {
+				const auto ch = identity[i];
+				if (ch<L'0' || ch>L'9') return {};
+				const auto digit = static_cast<size_t>(ch - L'0');
+				if (length > remaining/10 || (length == remaining/10 && digit > remaining%10)) return {};
+				length = length*10 + digit;
+			}
+			if (!length || length >= remaining) return {};
+			directory = identity.substr(directoryStart,length);
+			profileStart = directoryStart + length;
+		}
+
+		const auto pos = identity.find(L'|',profileStart);
+		if (pos == wstring::npos || pos == profileStart || pos + 1 >= identity.size()) return {};
+		return {identity.substr(profileStart,pos-profileStart), identity.substr(pos + 1), std::move(directory)};
 	}
 };
 
@@ -430,6 +486,8 @@ void Pane::initialize()
 			InvalidateRect(window,nullptr,FALSE);
 			return;
 		}
+		if (!p->saved.directory.empty() && !p->profile->ssh)
+			p->profile->directory = p->saved.directory;
 	}
 	if (p->diagnostics) p->diagnostics->ssh.set(p->profile->ssh);
 	ViewEvents events;
@@ -555,11 +613,6 @@ void* currentBuffer()
 	return reinterpret_cast<void*>(SendMessageW(owner(),NPPM_GETCURRENTBUFFERID,0,0));
 }
 
-int currentView()
-{
-	return currentEditor() == npp._scintillaSecondHandle ? SUB_VIEW : MAIN_VIEW;
-}
-
 TabPtr terminalFor(void* buffer)
 {
 	if (!buffer) return {};
@@ -610,13 +663,15 @@ void* openTab(Saved saved,std::optional<Profile> profile,HWND editor=nullptr,boo
 	return tab->buffer;
 }
 
-void launch(const Profile& profile, HWND editor=nullptr)
+void* launch(Profile profile, HWND editor=nullptr, wstring directory={})
 {
 	wstring name = profile.name;
 	for (int n=2; std::any_of(tabs.begin(),tabs.end(),[&](const auto& weak) {
 		auto tab = weak.lock(); return tab && tab->saved.title == name;
 	}); ++n) name = profile.name + L" (" + std::to_wstring(n) + L")";
-	openTab({profile.id,name},profile,editor);
+	if (!directory.empty()) profile.directory = directory;
+	Saved saved{profile.id,std::move(name),std::move(directory)};
+	return openTab(std::move(saved),std::move(profile),editor);
 }
 
 void* restore(HWND editor,const wchar_t* type,const wchar_t* identity,const PageSavedFile*,size_t)
@@ -645,8 +700,11 @@ const DocumentPageProvider& provider()
 			switch (field) {
 			case PageTextField::type: receive(ctx,pageType); break;
 			case PageTextField::title: receive(ctx,saved.title.c_str()); break;
-			case PageTextField::identity: receive(ctx,(saved.profile+L"|"+saved.title).c_str()); break;
-			case PageTextField::directory: receive(ctx,page->profile && !page->profile->ssh ? page->profile->directory.c_str() : L""); break;
+			case PageTextField::identity: receive(ctx,saved.identity().c_str()); break;
+			case PageTextField::directory:
+				receive(ctx,!saved.directory.empty() ? saved.directory.c_str() :
+					page->profile && !page->profile->ssh ? page->profile->directory.c_str() : L"");
+				break;
 			}
 		},
 		[](void* token, HWND editor, HWND parent)->HWND {
@@ -743,20 +801,71 @@ struct Popup
 		AppendMenuW(target,MF_STRING | (checked ? MF_CHECKED : 0),id,label.c_str());
 	}
 
-	UINT choose()
+	UINT choose(UINT firstSessionId=0)
 	{
+		struct InitialSelection
+		{
+			HMENU menu;
+			UINT firstId;
+			bool pending = true;
+
+			void select(HWND popup)
+			{
+				// The native menu window supports selecting a position independently of activation.
+				constexpr UINT getMenu = 0x01E1; // MN_GETHMENU
+				constexpr UINT selectItem = 0x01E5; // MN_SELECTITEM
+				wchar_t name[8]{};
+				if (GetWindowThreadProcessId(popup,nullptr)!=GetCurrentThreadId() ||
+					!GetClassNameW(popup,name,static_cast<int>(std::size(name))) || wcscmp(name,L"#32768") ||
+					reinterpret_cast<HMENU>(SendMessageW(popup,getMenu,0,0))!=menu)
+					return;
+
+				pending = false;
+				int first = -1;
+				const int count = GetMenuItemCount(menu);
+				for (int pos=0; pos<count; ++pos) {
+					MENUITEMINFOW item{sizeof(item)};
+					item.fMask = MIIM_ID | MIIM_STATE | MIIM_FTYPE;
+					if (!GetMenuItemInfoW(menu,static_cast<UINT>(pos),TRUE,&item)) continue;
+					if (item.fState & MFS_HILITE) return; // Keep a selection the user has already made.
+					if (first<0 && item.wID>=firstId && !(item.fType & MFT_SEPARATOR) && !(item.fState & MFS_DISABLED))
+						first = pos;
+				}
+				if (first>=0) SendMessageW(popup,selectItem,static_cast<WPARAM>(first),0);
+			}
+
+			static LRESULT CALLBACK watch(HWND window,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data)
+			{
+				if (msg==WM_NCDESTROY) RemoveWindowSubclass(window,watch,id);
+				else if (msg==WM_ENTERIDLE && wp==MSGF_MENU && lp) {
+					auto& selection = *reinterpret_cast<InitialSelection*>(data);
+					if (selection.pending) selection.select(reinterpret_cast<HWND>(lp));
+				}
+				return DefSubclassProc(window,msg,wp,lp);
+			}
+		};
+
+		if (!menu) return 0;
+		const auto ownerWindow = owner();
 		HWND area = currentEditor();
 		if (auto tab = active()) if (auto pane = tab->find(area)) area = pane->window;
 		if (!IsWindowVisible(area)) {
 			auto focus = GetFocus();
-			area = focus && IsChild(owner(),focus) ? focus : owner();
+			area = focus && IsChild(ownerWindow,focus) ? focus : ownerWindow;
 		}
 		RECT rect{};
 		GetClientRect(area,&rect);
 		POINT center{rect.right/2,rect.bottom/2};
 		ClientToScreen(area,&center);
-		return TrackPopupMenuEx(menu,TPM_CENTERALIGN|TPM_VCENTERALIGN|TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,
-			center.x,center.y,owner(),nullptr);
+
+		InitialSelection selection{menu,firstSessionId};
+		const auto subclass = reinterpret_cast<UINT_PTR>(&selection);
+		const bool watching = firstSessionId &&
+			SetWindowSubclass(ownerWindow,InitialSelection::watch,subclass,subclass);
+		const UINT result = TrackPopupMenuEx(menu,TPM_CENTERALIGN|TPM_VCENTERALIGN|TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,
+			center.x,center.y,ownerWindow,nullptr);
+		if (watching) RemoveWindowSubclass(ownerWindow,InitialSelection::watch,subclass);
+		return result;
 	}
 };
 
@@ -810,7 +919,7 @@ void menu()
 	AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
 	Popup::append(popup.menu,terminalSettingsItem,L"Terminal Settings...");
 	Popup::append(popup.menu,sshSettingsItem,L"SSH Configurations...");
-	const auto id = popup.choose();
+	const auto id = popup.choose(firstProfileItem);
 	if (id == terminalSettingsItem || id == sshSettingsItem)
 		editSettings(id == sshSettingsItem);
 	else if (id == newSshItem) chooseProfile(all,0);
@@ -886,39 +995,46 @@ void attachProfiles(UINT commandId)
 	profileSubmenu.handle = std::exchange(popup.menu,nullptr);
 }
 
-int position(void* buffer,int preferredView)
+std::optional<DocumentViewRequest> position(void* buffer,int preferredView)
 {
-	if (!buffer) return -1;
-	return static_cast<int>(SendMessageW(owner(),NPPM_GETPOSFROMBUFFERID,reinterpret_cast<WPARAM>(buffer),preferredView));
-}
+	if (!buffer) return std::nullopt;
+	DocumentViewRequest request{DocumentViewOp::Locate,buffer,preferredView};
+	if (documentView(request)) return request;
 
-int position(const Tab& tab)
-{
-	return tab.token ? position(tab.buffer,currentView()) : -1;
+	DocumentViewRequest current{DocumentViewOp::Current};
+	if (documentView(current)) return std::nullopt;
+
+	const auto pos = static_cast<int>(SendMessageW(owner(),NPPM_GETPOSFROMBUFFERID,
+		reinterpret_cast<WPARAM>(buffer),preferredView));
+	if (pos < 0) return std::nullopt;
+	request.view = pos >> 30;
+	request.index = pos & 0x3fffffff;
+	request.editor = legacyEditor(request.view);
+	return request;
 }
 
 bool selectPage(void* buffer,int preferredView)
 {
-	int pos = position(buffer,preferredView);
-	if (pos < 0) return false;
-	const int view = pos >> 30;
+	auto pos = position(buffer,preferredView);
+	if (!pos) return false;
+	const int view = pos->view;
 	{
 		// Switching views can activate that view's old tab before the target.
 		TerminalPageChange selecting;
 		if (view != currentView()) {
-			host->editors->activateView(view == SUB_VIEW ? npp._scintillaSecondHandle : npp._scintillaMainHandle);
+			host->editors->activateView(pos->editor);
 			if (view != currentView()) return false;
 			// View activation can run plugin callbacks that change tab positions.
 			pos = position(buffer,view);
-			if (pos < 0 || (pos >> 30) != view) return false;
+			if (!pos || pos->view != view) return false;
 		}
-		SendMessageW(owner(),NPPM_ACTIVATEDOC,view,pos & 0x3fffffff);
+		SendMessageW(owner(),NPPM_ACTIVATEDOC,view,pos->index);
 	}
 	if (!changingTerminalPage) {
 		rememberCurrentPage();
 		updateTerminalMenu();
 	}
-	return currentBuffer() == buffer;
+	return currentBuffer() == buffer && currentView() == view;
 }
 
 void selectTab(const TabPtr& tab)
@@ -938,6 +1054,23 @@ bool selectRecentPage(bool terminal)
 
 bool selectOpenNonTerminalPage()
 {
+	DocumentViewRequest current{DocumentViewOp::Current};
+	if (documentView(current)) {
+		const auto selectInGroup = [](int view) {
+			for (int index=0;; ++index) {
+				DocumentViewRequest item{DocumentViewOp::AtIndex,nullptr,view,index};
+				if (!documentView(item) || !item.buffer) return false;
+				if (!terminalFor(item.buffer) && selectPage(item.buffer,item.view)) return true;
+			}
+		};
+		if (selectInGroup(current.view)) return true;
+		DocumentViewRequest next{DocumentViewOp::NextGroup};
+		while (documentView(next)) {
+			if (next.view != current.view && selectInGroup(next.view)) return true;
+		}
+		return false;
+	}
+
 	const int view = currentView();
 	for (const int candidateView : {view, view == MAIN_VIEW ? SUB_VIEW : MAIN_VIEW}) {
 		if (SendMessageW(owner(),NPPM_GETCURRENTDOCINDEX,0,candidateView) < 0) continue;
@@ -962,19 +1095,30 @@ void focusTerminal(const TabPtr& tab)
 
 void chooseTab(UINT action)
 {
-	auto current = active();
-	std::vector<TabPtr> list;
-	for (auto& weak : tabs) if (auto tab = weak.lock(); tab && position(*tab)>=0) list.push_back(tab);
+	const auto current = active();
+	const auto view = currentView();
+	struct LocatedTab { TabPtr tab; int view; int index; };
+	std::vector<LocatedTab> list;
+	for (auto& weak : tabs)
+		if (auto tab = weak.lock(); tab && tab->token)
+			if (const auto pos = position(tab->buffer,view))
+				list.push_back({std::move(tab),pos->view,pos->index});
 	if (list.size() < 2) return;
-	std::sort(list.begin(),list.end(),[](const TabPtr& a,const TabPtr& b){ return position(*a)<position(*b); });
+	std::sort(list.begin(),list.end(),[](const LocatedTab& a,const LocatedTab& b){
+		return a.view != b.view ? a.view < b.view : a.index < b.index;
+	});
 	const size_t count = list.size();
-	auto index = static_cast<size_t>(std::find(list.begin(),list.end(),current)-list.begin());
-	if (action==Next || action==Previous) selectTab(list[(index + (action==Next ? 1 : count-1)) % count]);
-	else {
+	const auto index = static_cast<size_t>(std::find_if(list.begin(),list.end(),
+		[&](const LocatedTab& item) { return item.tab == current; }) - list.begin());
+	if (action==Next || action==Previous) {
+		const auto destination = index==count ? (action==Next ? 0 : count-1) :
+			(index + (action==Next ? 1 : count-1)) % count;
+		selectTab(list[destination].tab);
+	} else {
 		Popup popup;
-		for (size_t i=0; i<count; ++i) Popup::append(popup.menu,static_cast<UINT>(i+1),list[i]->saved.title,index==i);
+		for (size_t i=0; i<count; ++i) Popup::append(popup.menu,static_cast<UINT>(i+1),list[i].tab->saved.title,index==i);
 		const UINT choice=popup.choose();
-		if (choice && choice<=count) selectTab(list[choice-1]);
+		if (choice && choice<=count) selectTab(list[choice-1].tab);
 	}
 }
 
@@ -1022,7 +1166,7 @@ FuncItem commands[] = {
 	{L"New Terminal from Profile...", []{ command(menu); }},
 	{L"New SSH Session...", []{ command(newSsh); }},
 	{L"New Local Terminal in Other View", []{ command([]{
-		launch(profiles().defaultLocal(),currentEditor()==npp._scintillaMainHandle ? npp._scintillaSecondHandle : npp._scintillaMainHandle);
+		if (const auto editor = otherEditor()) launch(profiles().defaultLocal(),editor);
 	}); }},
 	{L"Rename Current Terminal...", []{ command([]{ renameSession(active()); }); }},
 	{L"Switch to Another Terminal...", []{ command([]{ chooseTab(SwitchTab); }); }},
@@ -1037,7 +1181,7 @@ void updateTerminalMenu()
 	const int view = currentView();
 	size_t liveTabs = 0;
 	for (const auto& ref : tabs)
-		if (auto tab = ref.lock(); tab && tab->token && position(tab->buffer,view) >= 0 && ++liveTabs == 2)
+		if (auto tab = ref.lock(); tab && tab->token && position(tab->buffer,view) && ++liveTabs == 2)
 			break;
 	const auto enable = [menu](size_t index,bool enabled) {
 		if (const auto id = commands[index]._cmdID)
@@ -1062,7 +1206,7 @@ void trackTerminalMenu(const SCNotification& notification)
 		break;
 	case NPPN_FILECLOSED: {
 		auto buffer = reinterpret_cast<void*>(notification.nmhdr.idFrom);
-		if (position(buffer,currentView()) < 0) forgetPage(buffer);
+		if (!position(buffer,currentView())) forgetPage(buffer);
 		if (!changingTerminalPage) updateTerminalMenu();
 		break;
 	}
@@ -1071,8 +1215,19 @@ void trackTerminalMenu(const SCNotification& notification)
 
 bool route(Tab& tab,UINT key,bool ctrl,bool alt,bool shift)
 {
-	if (!host || stopping || (!ctrl && !alt && key<VK_F1) || (ctrl && alt && GetKeyState(VK_RMENU)<0)) return false;
+	if (!host || stopping || (ctrl && alt && GetKeyState(VK_RMENU)<0)) return false;
+	const bool requiresModifier = (key>='A' && key<='Z') || (key>='0' && key<='9') ||
+		key==VK_SPACE || key==VK_CAPITAL || key==VK_BACK || key==VK_RETURN;
+	if (!ctrl && !alt && requiresModifier) return false;
+
 	const PageShortcutKey chord{ctrl,alt,shift,key};
+	constexpr UINT viewCommands[]{IDM_VIEW_GOTO_ANOTHER_VIEW,IDM_VIEW_CLONE_TO_ANOTHER_VIEW,IDM_FILE_OPEN_CMD};
+	if (auto id=host->shortcuts->matchMenuShortcut(&chord,viewCommands,static_cast<UINT>(std::size(viewCommands)))) {
+		PostMessageW(owner(),WM_COMMAND,id,0);
+		return true;
+	}
+	if (!ctrl && !alt && key<VK_F1) return false;
+
 	static constexpr UINT ids[]{NewTab,SwitchTab,Next,Previous,Close};
 	auto i = host->shortcuts->matchPageShortcut(shortcutsGroup,&chord,ids,static_cast<UINT>(std::size(ids)));
 	if (i < std::size(ids)) {
@@ -1102,6 +1257,40 @@ bool route(Tab& tab,UINT key,bool ctrl,bool alt,bool shift)
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID)
 {
 	if (reason==DLL_PROCESS_ATTACH) module=instance;
+	return TRUE;
+}
+
+extern "C" __declspec(dllexport) BOOL __cdecl openDirectoryTerminal(UINT version,const wchar_t* directory)
+{
+	if (version!=DOCUMENT_PAGE_API_VERSION || !host || quitting || stopping) return FALSE;
+	if (!directory || !*directory) {
+		command(toggleTerminal);
+		return TRUE;
+	}
+
+	DocumentViewRequest current{DocumentViewOp::Current};
+	if (!documentView(current)) return FALSE;
+
+	command([&] {
+		const DWORD length = GetFullPathNameW(directory,0,nullptr,nullptr);
+		if (!length) throw std::runtime_error("Could not resolve the terminal start directory.");
+		wstring path(length,L'\0');
+		const DWORD used = GetFullPathNameW(directory,length,path.data(),nullptr);
+		if (!used || used>=length) throw std::runtime_error("Could not resolve the terminal start directory.");
+		path.resize(used);
+		const DWORD attributes = GetFileAttributesW(path.c_str());
+		if (attributes==INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+			throw std::runtime_error("The terminal start directory is unavailable.");
+
+		auto profile = profiles().defaultLocal();
+		if (profile.command.empty())
+			throw std::runtime_error("The default local terminal profile is unavailable.");
+		DocumentViewRequest bottom{DocumentViewOp::Bottom};
+		if (!documentView(bottom) || !bottom.editor)
+			throw std::runtime_error("Could not open the lower terminal group.");
+		if (!launch(std::move(profile),bottom.editor,std::move(path)))
+			throw std::runtime_error("Could not open the terminal tab.");
+	});
 	return TRUE;
 }
 

@@ -59,6 +59,10 @@ public :
 		_pWin1 = pWin;
 	}
 
+	Window* first() const { return _pWin0; }
+	Window* second() const { return _pWin1; }
+	int ratio() const { return _splitter.ratio(); }
+
 	bool isVertical() const
 	{
 		return ((_dwSplitterStyle & SV_VERTICAL) != 0);

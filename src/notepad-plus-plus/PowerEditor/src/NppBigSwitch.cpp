@@ -47,26 +47,6 @@ static void updateDocumentPageStyles()
 		if (auto page = MainFileManager.getBufferByIndex(i)->page()) page->themeChanged();
 }
 
-struct SortTaskListPred final
-{
-	DocTabView *_views[2];
-
-	SortTaskListPred(DocTabView &p, DocTabView &s)
-	{
-		_views[MAIN_VIEW] = &p;
-		_views[SUB_VIEW] = &s;
-	}
-
-	bool operator()(const TaskLstFnStatus &l, const TaskLstFnStatus &r) const {
-		BufferID lID = _views[l._iView]->getBufferByIndex(l._docIndex);
-		BufferID rID = _views[r._iView]->getBufferByIndex(r._docIndex);
-		Buffer * bufL = MainFileManager.getBufferByID(lID);
-		Buffer * bufR = MainFileManager.getBufferByID(rID);
-		return bufL->getRecentTag() > bufR->getRecentTag();
-	}
-};
-
-
 LRESULT CALLBACK Notepad_plus_Window::Notepad_plus_Proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	if (hwnd == NULL)
@@ -235,6 +215,8 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 	if (message == NPPM_CLOSEDOCUMENTPAGE)
 		return wParam == DOCUMENT_PAGE_CLOSE_VERSION && lParam &&
 			closeDocumentPage(*reinterpret_cast<const PageCloseRequest*>(lParam));
+	if (message == NPPM_DOCUMENTVIEW)
+		return documentViewRequest(wParam, lParam);
 	if (_startupEditorOnly)
 	{
 		// Scintilla's legacy change/focus notifications are control messages,
@@ -828,16 +810,10 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		{
 			if (HIWORD(wParam) == SCEN_SETFOCUS)
 			{
-				HWND hMain = _mainEditView.getHSelf(), hSec = _subEditView.getHSelf();
-				HWND hFocus = reinterpret_cast<HWND>(lParam);
-				if (hMain == hFocus)
-					switchEditViewTo(MAIN_VIEW);
-				else if (hSec == hFocus)
-					switchEditViewTo(SUB_VIEW);
-				else
-				{
-					//Other Scintilla, ignore
-				}
+				const HWND hFocus = reinterpret_cast<HWND>(lParam);
+				const int view = viewForWindow(hFocus);
+				if (view >= 0 && editorForView(view).getHSelf() == hFocus)
+					switchEditViewTo(view);
 				return TRUE;
 			}
 			else
@@ -1066,7 +1042,7 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			int *id = reinterpret_cast<int *>(lParam);
 			if (_pEditView == &_mainEditView)
 				*id = MAIN_VIEW;
-			else if (_pEditView == &_subEditView)
+			else if (_pEditView == &_subEditView || currentView() > SUB_VIEW)
 				*id = SUB_VIEW;
 			else
 				*id = -1;
@@ -1155,7 +1131,11 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			if (NppParameters::getInstance().getNppGUI()._styleMRU)
 			{
 				tli->_currentIndex = 0;
-				std::sort(tli->_tlfsLst.begin(),tli->_tlfsLst.end(),SortTaskListPred(_mainDocTab,_subDocTab));
+				std::sort(tli->_tlfsLst.begin(), tli->_tlfsLst.end(), [](const auto& left, const auto& right)
+				{
+					return static_cast<Buffer*>(left._bufID)->getRecentTag() >
+						static_cast<Buffer*>(right._bufID)->getRecentTag();
+				});
 			}
 			else
 			{
@@ -1192,8 +1172,9 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 				case APPCOMMAND_BROWSER_BACKWARD:
 				case APPCOMMAND_BROWSER_FORWARD:
 				{
-					size_t nbDoc = viewVisible(MAIN_VIEW) ? _mainDocTab.nbItem() : 0;
-					nbDoc += viewVisible(SUB_VIEW)?_subDocTab.nbItem():0;
+					size_t nbDoc = 0;
+					for (const int view : visibleViews())
+						nbDoc += tabsForView(view).nbItem();
 					if (nbDoc > 1)
 						activateNextDoc((GET_APPCOMMAND_LPARAM(lParam) == APPCOMMAND_BROWSER_FORWARD)?dirDown:dirUp);
 					_linkTriggered = true;
@@ -1311,7 +1292,8 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 		case NPPM_TRIGGERTABBARCONTEXTMENU:
 		{
 			// similar to NPPM_ACTIVEDOC
-			int whichView = ((wParam != MAIN_VIEW) && (wParam != SUB_VIEW)) ? currentView() : static_cast<int32_t>(wParam);
+			const int requestedView = static_cast<int>(wParam);
+			const int whichView = isViewKnown(requestedView) ? requestedView : currentView();
 			int index = static_cast<int32_t>(lParam);
 
 			switchEditViewTo(whichView);
@@ -1323,7 +1305,7 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 				NMHDR	nmhdr;
 				nmhdr.code = NM_RCLICK;
 
-				nmhdr.hwndFrom = (whichView == MAIN_VIEW)?_mainDocTab.getHSelf():_subDocTab.getHSelf();
+				nmhdr.hwndFrom = _pDocTab->getHSelf();
 
 				nmhdr.idFrom = ::GetDlgCtrlID(nmhdr.hwndFrom);
 				::SendMessage(hwnd, WM_NOTIFY, nmhdr.idFrom, reinterpret_cast<LPARAM>(&nmhdr));
@@ -1492,18 +1474,10 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 		case NPPM_GETCURRENTDOCINDEX:
 		{
-			if (lParam == SUB_VIEW)
-			{
-				if (!viewVisible(SUB_VIEW))
-					return -1;
-				return _subDocTab.getCurrentTabIndex();
-			}
-			else //MAIN_VIEW
-			{
-				if (!viewVisible(MAIN_VIEW))
-					return -1;
-				return _mainDocTab.getCurrentTabIndex();
-			}
+			const int view = static_cast<int>(lParam);
+			if (lParam != static_cast<LPARAM>(view) || !isViewKnown(view) || !viewVisible(view))
+				return -1;
+			return tabsForView(view).getCurrentTabIndex();
 		}
 
 		case NPPM_SETSTATUSBAR:
@@ -1719,12 +1693,11 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			}
 			else
 			{
-				if ((HWND(wParam) == _mainEditView.getHSelf()) || (HWND(wParam) == _subEditView.getHSelf()))
+				const HWND source = reinterpret_cast<HWND>(wParam);
+				const int view = viewForWindow(source);
+				if (view >= 0 && editorForView(view).getHSelf() == source)
 				{
-					if ((HWND(wParam) == _mainEditView.getHSelf()))
-						switchEditViewTo(MAIN_VIEW);
-					else
-						switchEditViewTo(SUB_VIEW);
+					switchEditViewTo(view);
 
 					POINT p;
 					::GetCursorPos(&p);
@@ -1763,6 +1736,8 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			}
 
 			SCNotification *notification = reinterpret_cast<SCNotification *>(lParam);
+			if (notification->nmhdr.code == TCN_TABDRAGOVER)
+				return notify(notification);
 
 			if (notification->nmhdr.code == SCN_UPDATEUI)
 			{
@@ -1911,6 +1886,15 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			_subEditView.defineDocType(_subEditView.getCurrentBuffer()->getLangType());
 			_subEditView.performGlobalStyles();
 			addHotSpot(& _subEditView);
+
+			for (const int view : visibleViews())
+			{
+				if (view == MAIN_VIEW || view == SUB_VIEW) continue;
+				auto& editor = editorForView(view);
+				editor.defineDocType(editor.getCurrentBuffer()->getLangType());
+				editor.performGlobalStyles();
+				addHotSpot(&editor);
+			}
 
 			_findReplaceDlg.updateFinderScintilla();
 
@@ -2514,13 +2498,13 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 		case NPPM_GETCURRENTVIEW:
 		{
-			return _activeView;
+			// The public API has only the two legacy view slots.
+			return currentView() == MAIN_VIEW ? MAIN_VIEW : SUB_VIEW;
 		}
 
 		case NPPM_INTERNAL_ISFOCUSEDTAB:
 		{
-			HWND hTabToTest = (currentView() == MAIN_VIEW)?_mainDocTab.getHSelf():_subDocTab.getHSelf();
-			return reinterpret_cast<HWND>(lParam) == hTabToTest;
+			return reinterpret_cast<HWND>(lParam) == _pDocTab->getHSelf();
 		}
 
 		case NPPM_INTERNAL_GETMENU:
@@ -2549,15 +2533,9 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 		case NPPM_INTERNAL_SWITCHVIEWFROMHWND:
 		{
-			HWND handle = reinterpret_cast<HWND>(lParam);
-			if (_mainEditView.getHSelf() == handle || _mainDocTab.getHSelf() == handle)
-			{
-				switchEditViewTo(MAIN_VIEW);
-			}
-			else if (_subEditView.getHSelf() == handle || _subDocTab.getHSelf() == handle)
-			{
-				switchEditViewTo(SUB_VIEW);
-			}
+			const int view = viewForWindow(reinterpret_cast<HWND>(lParam));
+			if (view >= 0)
+				switchEditViewTo(view);
 			return TRUE;
 		}
 

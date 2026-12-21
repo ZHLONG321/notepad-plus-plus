@@ -2141,12 +2141,25 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 		return false;
 
 	TiXmlElement *actView = sessionRoot->ToElement();
+	const auto* layout = actView->Attribute(TEXT("splitLayout"));
+	session._splitLayout = layout ? layout : TEXT("");
 	int index = 0;
 	const TCHAR *str = actView->Attribute(TEXT("activeView"), &index);
-	if (str)
-	{
+	if (str && index >= 0)
+		session._activeView = index < 2 || !session._splitLayout.empty() ? index : 1;
+	if (!session._splitLayout.empty() && actView->QueryIntAttribute(TEXT("activeGroup"), &index) == TIXML_SUCCESS && index >= 0)
 		session._activeView = index;
-	}
+
+	const auto readGroup = [&](const TiXmlElement& element, sessionFileInfo& entry)
+	{
+		int group = -1;
+		if (!session._splitLayout.empty() && element.QueryIntAttribute(TEXT("group"), &group) == TIXML_SUCCESS && group >= 0)
+		{
+			entry._group = group;
+			const auto* selected = element.Attribute(TEXT("groupSelected"));
+			entry._groupSelected = selected && lstrcmp(selected, TEXT("yes")) == 0;
+		}
+	};
 
 	const size_t nbView = 2;
 	TiXmlNode *viewRoots[nbView];
@@ -2179,6 +2192,7 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 					{
 						sessionFileInfo page(identity);
 						page._pageType = type;
+						readGroup(*childNode->ToElement(), page);
 						for (auto node = childNode->FirstChildElement(TEXT("Document")); node; node = node->NextSiblingElement(TEXT("Document"))) {
 							const auto filename = node->Attribute(TEXT("filename"));
 							if (!filename) continue;
@@ -2283,6 +2297,7 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 							sfi._foldStates.push_back(lineNumber);
 						}
 					}
+					readGroup(*childNode->ToElement(), sfi);
 					if (k == 0)
 						session._mainViewFiles.push_back(sfi);
 					else // k == 1
@@ -3292,7 +3307,23 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 	if (root)
 	{
 		TiXmlNode *sessionNode = root->InsertEndChild(TiXmlElement(TEXT("Session")));
-		(sessionNode->ToElement())->SetAttribute(TEXT("activeView"), static_cast<int32_t>(session._activeView));
+		auto* sessionElement = sessionNode->ToElement();
+		sessionElement->SetAttribute(TEXT("activeView"), session._activeView == 0 ? 0 : 1);
+		if (!session._splitLayout.empty())
+		{
+			sessionElement->SetAttribute(TEXT("splitLayout"), session._splitLayout.c_str());
+			if (session._activeView >= 2)
+				sessionElement->SetAttribute(TEXT("activeGroup"), static_cast<int32_t>(session._activeView));
+		}
+		const auto writeGroup = [&](TiXmlElement& element, const sessionFileInfo& entry)
+		{
+			if (!session._splitLayout.empty() && entry._group >= 0)
+			{
+				element.SetAttribute(TEXT("group"), entry._group);
+				if (entry._groupSelected)
+					element.SetAttribute(TEXT("groupSelected"), TEXT("yes"));
+			}
+		};
 
 		struct ViewElem {
 			TiXmlNode *viewNode;
@@ -3335,6 +3366,7 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 					auto page = viewElems[k].viewNode->InsertEndChild(TiXmlElement(TEXT("Page")))->ToElement();
 					page->SetAttribute(TEXT("type"), viewSessionFiles[i]._pageType.c_str());
 					page->SetAttribute(TEXT("identity"), viewSessionFiles[i]._fileName.c_str());
+					writeGroup(*page, viewSessionFiles[i]);
 					for (const auto& file : viewSessionFiles[i]._pageFiles) {
 						auto node = page->InsertEndChild(TiXmlElement(TEXT("Document")))->ToElement();
 						node->SetAttribute(TEXT("filename"), file.path.c_str());
@@ -3347,6 +3379,7 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 					continue;
 				}
 				TiXmlNode *fileNameNode = viewElems[k].viewNode->InsertEndChild(TiXmlElement(TEXT("File")));
+				writeGroup(*fileNameNode->ToElement(), viewSessionFiles[i]);
 
 				(fileNameNode->ToElement())->SetAttribute(TEXT("firstVisibleLine"), viewSessionFiles[i]._firstVisibleLine);
 				(fileNameNode->ToElement())->SetAttribute(TEXT("xOffset"), viewSessionFiles[i]._xOffset);
@@ -3407,6 +3440,8 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 					auto file = viewElems[view].viewNode->InsertEndChild(*document)->ToElement();
 					file->SetValue(TEXT("File"));
 					file->SetAttribute(TEXT("pageDocument"), TEXT("yes"));
+					if (const auto group = page->Attribute(TEXT("group")))
+						file->SetAttribute(TEXT("group"),group);
 				}
 			}
 		}

@@ -16,6 +16,18 @@ constexpr UINT DOCUMENT_PAGE_API_VERSION = 1;
 constexpr UINT NPPM_CLOSEDOCUMENTPAGE = WM_USER + 1281;
 constexpr UINT DOCUMENT_PAGE_CLOSE_VERSION = 1;
 
+// Native page plugins can address groups beyond the two legacy Scintilla handles.
+constexpr UINT NPPM_DOCUMENTVIEW = WM_USER + 1282;
+enum class DocumentViewOp : UINT { Current, Locate, Bottom, Other, AtIndex, NextGroup };
+struct DocumentViewRequest {
+	DocumentViewOp operation;
+	void* buffer = nullptr;
+	int view = -1;
+	int index = -1;
+	HWND editor = nullptr;
+};
+using OpenDirectoryTerminal = BOOL (__cdecl *)(UINT version, const wchar_t* directory);
+
 struct PageSavedFile
 {
 	const wchar_t* path;

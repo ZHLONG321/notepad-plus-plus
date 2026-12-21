@@ -338,8 +338,13 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
 		OrdinalIgnoreCaseCompareStrings(foundBufID->getBackupFileName().c_str(), backupFileName) == 0;
     if (foundBufID != BUFFER_INVALID && (!isSnapshotMode || samePageSnapshot))
     {
-		if (foundBufID->hasPageDocumentReferences() && _mainDocTab.getIndexByBuffer(foundBufID) < 0 && _subDocTab.getIndexByBuffer(foundBufID) < 0)
-			loadBufferIntoView(foundBufID, currentView());
+		if (foundBufID->hasPageDocumentReferences())
+		{
+			const auto views = visibleViews();
+			const auto inTabs = [&](int view) { return tabsForView(view).getIndexByBuffer(foundBufID) >= 0; };
+			if (std::none_of(views.begin(), views.end(), inTabs))
+				loadBufferIntoView(foundBufID, currentView());
+		}
         if (_pTrayIco)
         {
             if (_pTrayIco->isInTray())
@@ -607,40 +612,29 @@ bool Notepad_plus::doReload(BufferID id, bool alert)
 			return false;
 	}
 
-	//In order to prevent Scintilla from restyling the entire document,
-	//an empty Document is inserted during reload if needed.
-	bool mainVisisble = (_mainEditView.getCurrentBufferID() == id);
-	bool subVisisble = (_subEditView.getCurrentBufferID() == id);
-	if (mainVisisble)
+	// Detach the document from every view that displays it while it reloads.
+	std::vector<int> displaying;
+	for (int view : visibleViews())
 	{
-		_mainEditView.saveCurrentPos();
-		_mainEditView.execute(SCI_SETDOCPOINTER, 0, 0);
+		auto& editor = editorForView(view);
+		if (editor.getCurrentBufferID() != id) continue;
+		displaying.push_back(view);
+		editor.saveCurrentPos();
+		editor.execute(SCI_SETDOCPOINTER, 0, 0);
 	}
-
-	if (subVisisble)
-	{
-		_subEditView.saveCurrentPos();
-		_subEditView.execute(SCI_SETDOCPOINTER, 0, 0);
-	}
-
-	if (!mainVisisble && !subVisisble)
+	if (displaying.empty())
 	{
 		if (id->hasPageDocumentReferences()) return MainFileManager.reloadBuffer(id);
 		return MainFileManager.reloadBufferDeferred(id);
 	}
 
-	bool res = MainFileManager.reloadBuffer(id);
-	Buffer * pBuf = MainFileManager.getBufferByID(id);
-	if (mainVisisble)
+	const bool res = MainFileManager.reloadBuffer(id);
+	const auto document = MainFileManager.getBufferByID(id)->getDocument();
+	for (int view : displaying)
 	{
-		_mainEditView.execute(SCI_SETDOCPOINTER, 0, pBuf->getDocument());
-		_mainEditView.restoreCurrentPosPreStep();
-	}
-
-	if (subVisisble)
-	{
-		_subEditView.execute(SCI_SETDOCPOINTER, 0, pBuf->getDocument());
-		_subEditView.restoreCurrentPosPreStep();
+		auto& editor = editorForView(view);
+		editor.execute(SCI_SETDOCPOINTER, 0, document);
+		editor.restoreCurrentPosPreStep();
 	}
 
 	// Once reload is complete, activate buffer which will take care of
@@ -784,20 +778,25 @@ bool Notepad_plus::doSave(BufferID id, const TCHAR * filename, bool isCopy)
 
 void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 {
-	DocTabView *tabToClose = (whichOne == MAIN_VIEW)?&_mainDocTab:&_subDocTab;
-	int i = tabToClose->getIndexByBuffer(id);
-	if (i == -1)
+	if (!viewVisible(whichOne) || tabsForView(whichOne).getIndexByBuffer(id) < 0)
 		return;
 
-	size_t numInitialOpenBuffers =
-		((_mainWindowStatus & WindowMainActive) == WindowMainActive ? _mainDocTab.nbItem() : 0) +
-		((_mainWindowStatus & WindowSubActive) == WindowSubActive ? _subDocTab.nbItem() : 0);
+	const auto views = visibleViews();
+	size_t numInitialOpenBuffers = 0;
+	for (int view : views)
+		numInitialOpenBuffers += tabsForView(view).nbItem();
 
 	if (doDeleteBackup) {
-		if (!id->page() && !id->hasPageDocumentReferences()) MainFileManager.deleteBufferBackup(id);
+		if (!id->page() && !id->hasPageDocumentReferences()) {
+			const auto inOtherTabs = [&](int view) {
+				return view != whichOne && tabsForView(view).getIndexByBuffer(id) >= 0;
+			};
+			if (std::none_of(views.begin(), views.end(), inOtherTabs)) MainFileManager.deleteBufferBackup(id);
+		}
 		else if (id->page() && id->referenceCount() == 1) {
 			for (auto document : id->page()->documents()) {
-				if (_mainDocTab.getIndexByBuffer(document) >= 0 || _subDocTab.getIndexByBuffer(document) >= 0) continue;
+				const auto inTabs = [&](int view) { return tabsForView(view).getIndexByBuffer(document) >= 0; };
+				if (std::any_of(views.begin(), views.end(), inTabs)) continue;
 				bool shared = false;
 				for (size_t b = 0; b < MainFileManager.getNbBuffers(); ++b) {
 					auto other = MainFileManager.getBufferByIndex(b);
@@ -845,7 +844,7 @@ void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 		}
 	}
 
-	size_t nbDocs = whichOne==MAIN_VIEW?(_mainDocTab.nbItem()):(_subDocTab.nbItem());
+	const size_t nbDocs = tabsForView(whichOne).nbItem();
 
 	if (buf->isMonitoringOn())
 	{
@@ -857,12 +856,9 @@ void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 	bool isBufRemoved = removeBufferFromView(id, whichOne);
 	BufferID hiddenBufferID = BUFFER_INVALID;
 	if (nbDocs == 1 && canHideView(whichOne))
-	{	//close the view if both visible
+	{
+		hiddenBufferID = tabsForView(whichOne).getBufferByIndex(0);
 		hideView(whichOne);
-
-		// if the current activated buffer is in this view,
-		// then get buffer ID to remove the entry from File Switcher Pannel
-		hiddenBufferID = reinterpret_cast<BufferID>(::SendMessage(_pPublicInterface->getHSelf(), NPPM_GETBUFFERIDFROMPOS, 0, whichOne));
 		if (!isBufRemoved && hiddenBufferID != BUFFER_INVALID && _pDocumentListPanel)
 			_pDocumentListPanel->closeItem(hiddenBufferID, whichOne);
 	}
@@ -1046,7 +1042,7 @@ bool Notepad_plus::fileClose(BufferID id, int curView)
 		std::unordered_set<BufferID> checked;
 		if (!confirmPageClose(bufferID, false, noSave, saveAll, checked)) return false;
 		const int view = curView == -1 ? currentView() : curView;
-		auto& editor = view == MAIN_VIEW ? _mainEditView : _subEditView;
+		auto& editor = editorForView(view);
 		const auto focus = view == currentView() && editor.getCurrentBufferID() == bufferID
 			? buf->page()->closeFocusTarget() : PageFocusTarget{};
 		doClose(bufferID, view, NppParameters::getInstance().getNppGUI().isSnapshotMode());
@@ -1067,7 +1063,7 @@ bool Notepad_plus::fileClose(BufferID id, int curView)
 		res = doSaveOrNot(fileNamePath);
 		if (res == IDYES)
 		{
-			if (!fileSave(id)) // the cancel button of savedialog is pressed, aborts closing
+			if (!fileSave(bufferID)) // the cancel button of savedialog is pressed, aborts closing
 				return false;
 		}
 		else if (res == IDCANCEL)
@@ -1091,208 +1087,53 @@ bool Notepad_plus::fileClose(BufferID id, int curView)
 
 bool Notepad_plus::fileCloseAll(bool doDeleteBackup, bool isSnapshotMode)
 {
+	const int activeView = currentView();
+	const auto views = visibleViews();
+	std::unordered_set<BufferID> checkedBuffers;
 	std::unordered_set<BufferID> checkedPageDocuments;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
-
-	//closes all documents, makes the current view the only one visible
-
-	//first check if we need to save any file
-	//check in the both view
-	std::unordered_set<BufferID> uniqueBuffers;
-
-	for (size_t i = 0; i < _mainDocTab.nbItem() && !noSaveToAll; ++i)
+	for (int view : views)
 	{
-		BufferID id = _mainDocTab.getBufferByIndex(i);
-		Buffer * buf = MainFileManager.getBufferByID(id);
-		if (buf->page()) {
-			if (!confirmPageClose(id, isSnapshotMode, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
-			continue;
-		}
-
-		// Put all the BufferID from main vaiew to hash table
-		// hash table is used for fast searching
-		uniqueBuffers.insert(id);
-
-		if (buf->isUntitled() && buf->docLength() == 0)
+		for (size_t i = 0; !noSaveToAll && viewVisible(view) && i < tabsForView(view).nbItem(); ++i)
 		{
-			// Do nothing
-		}
-		else if (buf->isDirty())
-		{
-			if (isSnapshotMode)
-			{
-				if (buf->getBackupFileName() == TEXT("") || !::PathFileExists(buf->getBackupFileName().c_str())) //backup file has been deleted from outside
-				{
-					// warning user and save it if user want it.
-					activateBuffer(id, MAIN_VIEW);
-					if (!activateBuffer(id, SUB_VIEW))
-						switchEditViewTo(MAIN_VIEW);
-
-					int res = _nativeLangSpeaker.messageBox("NoBackupDoSaveFile",
-						_pPublicInterface->getHSelf(),
-						TEXT("Your backup file cannot be found (deleted from outside).\rSave it otherwise your data will be lost\rDo you want to save file \"$STR_REPLACE$\" ?"),
-						TEXT("Save"),
-						MB_YESNOCANCEL | MB_ICONQUESTION | MB_APPLMODAL,
-						0, // not used
-						buf->getFullPathName());
-
-					if (res == IDYES)
-					{
-						if (!fileSave(id))
-							return false;	//abort entire procedure
-					}
-					else if (res == IDCANCEL)
-					{
-						return false;
-					}
-				}
+			const auto id = tabsForView(view).getBufferByIndex(i);
+			if (!id || !checkedBuffers.insert(id).second) continue;
+			if (id->page()) {
+				if (!confirmPageClose(id, isSnapshotMode, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
+				continue;
 			}
-			else
-			{
-				activateBuffer(id, MAIN_VIEW);
-				if (!activateBuffer(id, SUB_VIEW))
-					switchEditViewTo(MAIN_VIEW);
+			if (!id->isDirty() || (id->isUntitled() && id->docLength() == 0)) continue;
+			if (isSnapshotMode && !id->getBackupFileName().empty() && PathFileExists(id->getBackupFileName().c_str()))
+				continue;
+			activateBuffer(id, view);
+			if (!viewVisible(view) || tabsForView(view).getIndexByBuffer(id) < 0) continue;
+			switchEditViewTo(view);
 
-				int res = -1;
-				if (saveToAll)
-				{
-					res = IDYES;
-				}
-				else
-				{
-					size_t nbDirtyFiles = MainFileManager.getNbDirtyBuffers();
-					res = doSaveOrNot(buf->getFullPathName(), nbDirtyFiles > 1);
-				}
-
-				if (res == IDYES)
-				{
-					if (!fileSave(id))
-						return false;	//abort entire procedure
-				}
-				else if (res == IDCANCEL)
-				{
-					return false;
-				}
-				else if (res == IDIGNORE)
-				{
-					noSaveToAll = true;
-				}
-				else if (res == IDRETRY)
-				{
-					if (!fileSave(id))
-						return false;	// Abort entire procedure.
-
-					saveToAll = true;
-				}
-			}
+			const int choice = isSnapshotMode
+				? _nativeLangSpeaker.messageBox("NoBackupDoSaveFile", _pPublicInterface->getHSelf(),
+					TEXT("Your backup file cannot be found (deleted from outside).\rSave it otherwise your data will be lost\rDo you want to save file \"$STR_REPLACE$\" ?"),
+					TEXT("Save"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_APPLMODAL, 0, id->getFullPathName())
+				: saveToAll ? IDYES : doSaveOrNot(id->getFullPathName(), MainFileManager.getNbDirtyBuffers() > 1);
+			if (choice == IDCANCEL || ((choice == IDYES || choice == IDRETRY) && !fileSave(id))) return false;
+			noSaveToAll |= choice == IDIGNORE;
+			saveToAll |= choice == IDRETRY;
 		}
 	}
 
-	for (size_t i = 0; i < _subDocTab.nbItem() && !noSaveToAll; ++i)
+	auto closeView = [&](int view)
 	{
-		BufferID id = _subDocTab.getBufferByIndex(i);
-		Buffer * buf = MainFileManager.getBufferByID(id);
-		if (buf->page()) {
-			if (!confirmPageClose(id, isSnapshotMode, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
-			continue;
-		}
-
-		// Is this buffer already included?
-		if (uniqueBuffers.find(id) != uniqueBuffers.end())
-			continue;
-
-		if (buf->isUntitled() && buf->docLength() == 0)
-		{
-			// Do nothing
-		}
-		else if (buf->isDirty())
-		{
-			if (isSnapshotMode)
-			{
-				if (buf->getBackupFileName() == TEXT("") || !::PathFileExists(buf->getBackupFileName().c_str())) //backup file has been deleted from outside
-				{
-					// warning user and save it if user want it.
-					activateBuffer(id, SUB_VIEW);
-					switchEditViewTo(SUB_VIEW);
-
-					int res = _nativeLangSpeaker.messageBox("NoBackupDoSaveFile",
-						_pPublicInterface->getHSelf(),
-						TEXT("Your backup file cannot be found (deleted from outside).\rSave it otherwise your data will be lost\rDo you want to save file \"$STR_REPLACE$\" ?"),
-						TEXT("Save"),
-						MB_YESNOCANCEL | MB_ICONQUESTION | MB_APPLMODAL,
-						0, // not used
-						buf->getFullPathName());
-
-					if (res == IDYES)
-					{
-						if (!fileSave(id))
-							return false;	//abort entire procedure
-					}
-					else if (res == IDCANCEL)
-					{
-						return false;
-					}
-				}
-			}
-			else
-			{
-				activateBuffer(id, SUB_VIEW);
-				switchEditViewTo(SUB_VIEW);
-
-				int res = -1;
-				if (saveToAll)
-				{
-					res = IDYES;
-				}
-				else
-				{
-					size_t nbDirtyFiles = MainFileManager.getNbDirtyBuffers();
-					res = doSaveOrNot(buf->getFullPathName(), nbDirtyFiles > 1);
-				}
-
-				if (res == IDYES)
-				{
-					if (!fileSave(id))
-						return false;	//abort entire procedure
-				}
-				else if (res == IDCANCEL)
-				{
-					return false;
-					//otherwise continue (IDNO)
-				}
-				else if (res == IDIGNORE)
-				{
-					noSaveToAll = true;
-				}
-				else if (res == IDRETRY)
-				{
-					if (!fileSave(id))
-						return false;	// Abort entire procedure.
-
-					saveToAll = true;
-				}
-			}
-		}
-	}
-
-	//Then start closing, inactive view first so the active is left open
-    if (bothActive())
-    {
-		//first close all docs in non-current view, which gets closed automatically
-		//Set active tab to the last one closed.
-		activateBuffer(_pNonDocTab->getBufferByIndex(0), otherView());
-		for (int32_t i = static_cast<int32_t>(_pNonDocTab->nbItem()) - 1; i >= 0; i--) //close all from right to left
-		{
-			doClose(_pNonDocTab->getBufferByIndex(i), otherView(), doDeleteBackup);
-		}
-    }
-
-	activateBuffer(_pDocTab->getBufferByIndex(0), currentView());
-	for (int32_t i = static_cast<int32_t>(_pDocTab->nbItem()) - 1; i >= 0; i--)
-	{	//close all from right to left
-		doClose(_pDocTab->getBufferByIndex(i), currentView(), doDeleteBackup);
-	}
+		if (!viewVisible(view)) return;
+		std::vector<BufferID> buffers;
+		for (size_t i = 0; i < tabsForView(view).nbItem(); ++i)
+			buffers.push_back(tabsForView(view).getBufferByIndex(i));
+		for (auto i = buffers.rbegin(); i != buffers.rend() && viewVisible(view); ++i)
+			doClose(*i, view, doDeleteBackup);
+	};
+	if (viewVisible(activeView)) switchEditViewTo(activeView);
+	for (int view : views)
+		if (view != activeView) closeView(view);
+	closeView(activeView);
 	return true;
 }
 
@@ -1303,47 +1144,39 @@ bool Notepad_plus::fileCloseAllGiven(const std::vector<int>& krvecBufferIndexes)
 	std::unordered_set<BufferID> checkedPageDocuments;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
-	std::vector<int> bufferIndexesToClose;
+	const int view = currentView();
+	std::vector<BufferID> targets, buffersToClose;
 
-	// Count the number of dirty file
 	size_t nbDirtyFiles = 0;
-	for (const auto& index : krvecBufferIndexes)
+	for (const auto index : krvecBufferIndexes)
 	{
-		BufferID id = _pDocTab->getBufferByIndex(index);
-		Buffer* buf = MainFileManager.getBufferByID(id);
-
-		if (buf->isDirty())
-			++nbDirtyFiles;
+		const auto id = tabsForView(view).getBufferByIndex(index);
+		if (!id) continue;
+		targets.push_back(id);
+		if (id->isDirty()) ++nbDirtyFiles;
 	}
 
-	for (const auto& index : krvecBufferIndexes)
+	for (const auto id : targets)
 	{
-		BufferID id = _pDocTab->getBufferByIndex(index);
+		if (!viewVisible(view) || tabsForView(view).getIndexByBuffer(id) < 0) continue;
 		Buffer* buf = MainFileManager.getBufferByID(id);
 
 		if (buf->page()) {
 			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) break;
-			bufferIndexesToClose.push_back(index);
+			buffersToClose.push_back(id);
 			continue;
 		}
 		if ((buf->isUntitled() && buf->docLength() == 0) || noSaveToAll || !buf->isDirty())
 		{
 			// Do nothing, these documents are already ready to close
-			bufferIndexesToClose.push_back(index);
+			buffersToClose.push_back(id);
 		}
 		else if (buf->isDirty() && !noSaveToAll)
 		{
-			if (_activeView == MAIN_VIEW)
-			{
-				activateBuffer(id, MAIN_VIEW);
-				if (!activateBuffer(id, SUB_VIEW))
-					switchEditViewTo(MAIN_VIEW);
-			}
-			else
-			{
-				activateBuffer(id, SUB_VIEW);
-				switchEditViewTo(SUB_VIEW);
-			}
+			activateBuffer(id, view);
+			if (!viewVisible(view) || tabsForView(view).getIndexByBuffer(id) < 0)
+				continue;
+			switchEditViewTo(view);
 
 			/* Do you want to save
 			*	IDYES		: Yes
@@ -1360,14 +1193,14 @@ bool Notepad_plus::fileCloseAllGiven(const std::vector<int>& krvecBufferIndexes)
 				if (!fileSave(id))
 					break;	// Abort entire procedure, but close whatever processed so far
 
-				bufferIndexesToClose.push_back(index);
+				buffersToClose.push_back(id);
 
 				if (res == IDRETRY)
 					saveToAll = true;
 			}
 			else if (res == IDNO || res == IDIGNORE)
 			{
-				bufferIndexesToClose.push_back(index);
+				buffersToClose.push_back(id);
 
 				if (res == IDIGNORE)
 					noSaveToAll = true;
@@ -1381,9 +1214,9 @@ bool Notepad_plus::fileCloseAllGiven(const std::vector<int>& krvecBufferIndexes)
 
 	// Now we close.
 	bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-	for (const auto& index : bufferIndexesToClose)
+	for (const auto id : buffersToClose)
 	{
-		doClose(_pDocTab->getBufferByIndex(index), currentView(), isSnapshotMode);
+		if (viewVisible(view)) doClose(id, view, isSnapshotMode);
 	}
 
 	return true;
@@ -1435,214 +1268,55 @@ bool Notepad_plus::fileCloseAllUnchanged()
 
 bool Notepad_plus::fileCloseAllButCurrent()
 {
-	BufferID current = _pEditView->getCurrentBufferID();
-	const int activeViewID = currentView();
-	int active = _pDocTab->getCurrentTabIndex();
+	const BufferID current = _pEditView->getCurrentBufferID();
+	const int activeView = currentView();
+	const auto views = visibleViews();
+	const bool snapshot = NppParameters::getInstance().getNppGUI().isSnapshotMode();
+	std::unordered_set<BufferID> checkedBuffers;
 	std::unordered_set<BufferID> checkedPageDocuments;
+	std::vector<std::pair<int, BufferID>> approved;
 	bool noSaveToAll = false;
 	bool saveToAll = false;
-	std::vector<unsigned int> mainSaveOpIndex, subSaveOpIndex;
+	bool cancelled = false;
 
-	bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-
-	//closes all documents, makes the current view the only one visible
-
-	//first check if we need to save any file
-	for (size_t i = 0; i < _mainDocTab.nbItem() && !noSaveToAll; ++i)
+	// Preflight each unique document before removing any of its tab references.
+	for (int view : views)
 	{
-		BufferID id = _mainDocTab.getBufferByIndex(i);
-		if (id == current)
-			continue;
-
-		Buffer * buf = MainFileManager.getBufferByID(id);
-		if (buf->page()) {
-			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
-			continue;
-		}
-		if (buf->isUntitled() && buf->docLength() == 0)
+		if (cancelled) break;
+		for (size_t i = 0; viewVisible(view) && i < tabsForView(view).nbItem(); ++i)
 		{
-			// Do nothing
-		}
-		else if (buf->isDirty())
-		{
-			activateBuffer(id, MAIN_VIEW);
-			if (!activateBuffer(id, SUB_VIEW))
-				switchEditViewTo(MAIN_VIEW);
-
-			int res = -1;
-			if (saveToAll)
+			const BufferID id = tabsForView(view).getBufferByIndex(i);
+			if (!id || (id == current && view == activeView)) continue;
+			if (id != current && !noSaveToAll && checkedBuffers.insert(id).second)
 			{
-				res = IDYES;
-			}
-			else
-			{
-				size_t nbDirtyFiles = MainFileManager.getNbDirtyBuffers();
-
-				// if current file is dirty, if should be removed from dirty files to make nbDirtyFiles accurate
-				Buffer* currentBuf = MainFileManager.getBufferByID(current);
-				nbDirtyFiles -= currentBuf->isDirty() ? 1 : 0;
-
-				res = doSaveOrNot(buf->getFullPathName(), nbDirtyFiles > 1);
-			}
-
-			if (res == IDYES)
-			{
-				bool isSaved = fileSave(id);
-				if (isSaved)
-					mainSaveOpIndex.push_back((unsigned int)i);
-				else
-					res = IDCANCEL;	//about to abort entire procedure
-			}
-			else if (res == IDNO)
-			{
-				mainSaveOpIndex.push_back((unsigned int)i);
-			}
-			else if (res == IDIGNORE)
-			{
-				noSaveToAll = true;
-			}
-			else if (res == IDRETRY)
-			{
-				if (!fileSave(id))
-					return false;	// Abort entire procedure.
-
-				saveToAll = true;
-			}
-
-
-			if (res == IDCANCEL)
-			{
-				for (int32_t j = static_cast<int32_t>(mainSaveOpIndex.size()) - 1; j >= 0; j--) 	//close all from right to left
-				{
-					doClose(_mainDocTab.getBufferByIndex(mainSaveOpIndex[j]), MAIN_VIEW, isSnapshotMode);
+				if (id->page()) {
+					cancelled = !confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments);
 				}
-
-				return false;
-			}
-
-		}
-	}
-
-	for (size_t i = 0; i < _subDocTab.nbItem() && !noSaveToAll; ++i)
-	{
-		BufferID id = _subDocTab.getBufferByIndex(i);
-		Buffer * buf = MainFileManager.getBufferByID(id);
-		if (buf->page()) {
-			if (id == current) continue;
-			if (!confirmPageClose(id, false, noSaveToAll, saveToAll, checkedPageDocuments)) return false;
-			continue;
-		}
-		if (id == current)
-			continue;
-
-		if (buf->isUntitled() && buf->docLength() == 0)
-		{
-			// Do nothing
-		}
-		else if (buf->isDirty())
-		{
-			activateBuffer(id, SUB_VIEW);
-			switchEditViewTo(SUB_VIEW);
-
-			int res = -1;
-			if (saveToAll)
-			{
-				res = IDYES;
-			}
-			else
-			{
-				size_t nbDirtyFiles = MainFileManager.getNbDirtyBuffers();
-
-				// if current file is dirty, if should be removed from dirty files to make nbDirtyFiles accurate
-				Buffer* currentBuf = MainFileManager.getBufferByID(current);
-				nbDirtyFiles -= currentBuf->isDirty() ? 1 : 0;
-
-				res = doSaveOrNot(buf->getFullPathName(), nbDirtyFiles > 1);
-			}
-
-
-			if (res == IDYES)
-			{
-				bool isSaved = fileSave(id);
-				if (isSaved)
-					subSaveOpIndex.push_back((unsigned int)i);
-				else
-					res = IDCANCEL;	//about to abort entire procedure
-			}
-			else if (res == IDNO)
-			{
-				subSaveOpIndex.push_back((unsigned int)i);
-			}
-			else if (res == IDIGNORE)
-			{
-				noSaveToAll = true;
-			}
-			else if (res == IDRETRY)
-			{
-				if (!fileSave(id))
-					return false;	// Abort entire procedure.
-
-				saveToAll = true;
-			}
-
-			
-			if (res == IDCANCEL)
-			{
-				for (int32_t j = static_cast<int32_t>(mainSaveOpIndex.size()) - 1; j >= 0; j--) 	//close all from right to left
+				else if (id->isDirty() && !(id->isUntitled() && id->docLength() == 0))
 				{
-					doClose(_mainDocTab.getBufferByIndex(mainSaveOpIndex[j]), MAIN_VIEW, isSnapshotMode);
+					activateBuffer(id, view);
+					if (!viewVisible(view) || tabsForView(view).getIndexByBuffer(id) < 0) continue;
+					switchEditViewTo(view);
+					const size_t dirty = MainFileManager.getNbDirtyBuffers();
+					const int choice = saveToAll ? IDYES : doSaveOrNot(id->getFullPathName(), dirty > (current->isDirty() ? 2u : 1u));
+					cancelled = choice == IDCANCEL || ((choice == IDYES || choice == IDRETRY) && !fileSave(id));
+					noSaveToAll |= choice == IDIGNORE;
+					saveToAll |= choice == IDRETRY;
 				}
-
-				for (int32_t j = static_cast<int32_t>(subSaveOpIndex.size()) - 1; j >= 0; j--) 	//close all from right to left
-				{
-					doClose(_subDocTab.getBufferByIndex(subSaveOpIndex[j]), SUB_VIEW, isSnapshotMode);
-				}
-				return false;
 			}
-
+			if (cancelled) break;
+			approved.emplace_back(view, id);
 		}
 	}
-
-	// We may have to restore previous view after saving new files
-	switchEditViewTo(activeViewID);
-
-	//Then start closing, inactive view first so the active is left open
-    if (bothActive())
-    {
-		//first close all docs in non-current view, which gets closed automatically
-		//Set active tab to the last one closed.
-		const int viewNo = otherView();
-		activateBuffer(_pNonDocTab->getBufferByIndex(0), viewNo);
-
-		for (int32_t i = static_cast<int32_t>(_pNonDocTab->nbItem()) - 1; i >= 0; i--) 	//close all from right to left
-		{
-			doClose(_pNonDocTab->getBufferByIndex(i), viewNo, isSnapshotMode);
-		}
-    }
-
-	const int viewNo = currentView();
-	size_t nbItems = _pDocTab->nbItem();
-	activateBuffer(_pDocTab->getBufferByIndex(0), viewNo);
-	
-	// After activateBuffer() call, if file is deleteed, user will decide to keep or not the tab
-	// So here we check if the 1st tab is closed or not
-	size_t newNbItems = _pDocTab->nbItem();
-
-	if (nbItems > newNbItems) // the 1st tab has been removed
+	if (viewVisible(activeView)) switchEditViewTo(activeView);
+	for (auto i = approved.rbegin(); i != approved.rend(); ++i)
 	{
-		// active tab move 1 position forward
-		active -= 1;
+		if (i->first != activeView && viewVisible(i->first))
+			doClose(i->second, i->first, snapshot);
 	}
-
-	for (int32_t i = static_cast<int32_t>(newNbItems) - 1; i >= 0; i--)	//close all from right to left
-	{
-		if (i == active)	//dont close active index
-		{
-			continue;
-		}
-		doClose(_pDocTab->getBufferByIndex(i), viewNo, isSnapshotMode);
-	}
-	return true;
+	for (auto i = approved.rbegin(); i != approved.rend() && viewVisible(activeView); ++i)
+		if (i->first == activeView) doClose(i->second, activeView, snapshot);
+	return !cancelled;
 }
 
 bool Notepad_plus::fileSave(BufferID id)
@@ -1756,23 +1430,16 @@ bool Notepad_plus::fileSave(BufferID id)
 
 bool Notepad_plus::fileSaveSpecific(const generic_string& fileNameToSave)
 {
-	BufferID idToSave = _mainDocTab.findBufferByName(fileNameToSave.c_str());
-	if (idToSave == BUFFER_INVALID)
+	for (int view : visibleViews())
 	{
-		idToSave = _subDocTab.findBufferByName(fileNameToSave.c_str());
+		if (const auto id = tabsForView(view).findBufferByName(fileNameToSave.c_str()))
+		{
+			fileSave(id);
+			checkDocState();
+			return true;
+		}
 	}
-    //do not use else syntax, id might be taken from sub doc tab, 
-    //in which case fileSave needs to be executed also
-	if (idToSave != BUFFER_INVALID)
-	{
-		fileSave(idToSave);
-		checkDocState();
-		return true;
-	}
-	else
-	{
-		return false;
-	}
+	return false;
 }
 
 bool Notepad_plus::fileSaveAllConfirm()
@@ -1812,21 +1479,13 @@ bool Notepad_plus::fileSaveAll()
 {
 	if ( fileSaveAllConfirm() )
 	{
-		if (viewVisible(MAIN_VIEW))
+		std::unordered_set<BufferID> saved;
+		for (int view : visibleViews())
 		{
-			for (size_t i = 0; i < _mainDocTab.nbItem(); ++i)
+			for (size_t i = 0; viewVisible(view) && i < tabsForView(view).nbItem(); ++i)
 			{
-				BufferID idToSave = _mainDocTab.getBufferByIndex(i);
-				fileSave(idToSave);
-			}
-		}
-
-		if (viewVisible(SUB_VIEW))
-		{
-			for (size_t i = 0; i < _subDocTab.nbItem(); ++i)
-			{
-				BufferID idToSave = _subDocTab.getBufferByIndex(i);
-				fileSave(idToSave);
+				const auto id = tabsForView(view).getBufferByIndex(i);
+				if (id && saved.insert(id).second) fileSave(id);
 			}
 		}
 		checkDocState();
@@ -1877,11 +1536,11 @@ bool Notepad_plus::fileSaveAs(BufferID id, bool isSaveCopy)
 
 	if (!fn.empty())
 	{
-		BufferID other = _pDocTab->findBufferByName(fn.c_str());
-		if (other == BUFFER_INVALID)
-			other = _pNonDocTab->findBufferByName(fn.c_str());
+		BufferID other = BUFFER_INVALID;
+		for (int view : visibleViews())
+			if ((other = tabsForView(view).findBufferByName(fn.c_str())) != BUFFER_INVALID) break;
 
-		if (other == BUFFER_INVALID)	//can save, as both (same and other) view don't contain buffer
+		if (other == BUFFER_INVALID)
 		{
 			bool res = doSave(bufferID, fn.c_str(), isSaveCopy);
 			//buf->setNeedsLexing(true);	//commented to fix wrapping being removed after save as (due to SCI_CLEARSTYLE or something, seems to be Scintilla bug)
@@ -1960,11 +1619,9 @@ bool Notepad_plus::fileRename(BufferID id)
 		TCHAR *tabNewName = reinterpret_cast<TCHAR *>(strDlg.doDialog());
 		if (tabNewName)
 		{
-			BufferID sameNamedBufferId = _pDocTab->findBufferByName(tabNewName);
-			if (sameNamedBufferId == BUFFER_INVALID)
-			{
-				sameNamedBufferId = _pNonDocTab->findBufferByName(tabNewName);
-			}
+			BufferID sameNamedBufferId = BUFFER_INVALID;
+			for (int view : visibleViews())
+				if ((sameNamedBufferId = tabsForView(view).findBufferByName(tabNewName)) != BUFFER_INVALID) break;
 			
 			if (sameNamedBufferId != BUFFER_INVALID)
 			{
@@ -2044,8 +1701,8 @@ bool Notepad_plus::fileDelete(BufferID id)
 			return false;
 		}
 		bool isSnapshotMode = NppParameters::getInstance().getNppGUI().isSnapshotMode();
-		doClose(bufferID, MAIN_VIEW, isSnapshotMode);
-		doClose(bufferID, SUB_VIEW, isSnapshotMode);
+		for (int view : visibleViews())
+			doClose(bufferID, view, isSnapshotMode);
 
 		scnN.nmhdr.code = NPPN_FILEDELETED;
 		scnN.nmhdr.idFrom = (uptr_t)-1;
@@ -2175,6 +1832,14 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 {
 	SessionRestoreProgress synchronous;
 	auto& state = progress ? *progress : synchronous;
+	const bool restoreNestedLayout = !progress && !session._splitLayout.empty() && [&] {
+		const auto views = visibleViews();
+		if (views.size() != 1) return false;
+		auto& tabs = tabsForView(views.front());
+		if (tabs.nbItem() != 1) return false;
+		const auto buffer = tabs.getBufferByIndex(0);
+		return buffer && buffer->isUntitled() && !buffer->isDirty() && !buffer->page();
+	}();
 	if (!state.started)
 	{
 		startupTrace("session.restore.begin");
@@ -2561,7 +2226,47 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 	if (progress)
 		yieldToInput();
 
-	if (canHideView(otherView()))
+	// The legacy loader stages additional groups in the sub view. Move each
+	// restored file only after its destination exists and owns a reference.
+	const bool nestedLayoutApplied = restoreNestedLayout && restoreSplitLayout(session);
+	if (nestedLayoutApplied)
+	{
+		std::unordered_set<BufferID> keepInSub, moved;
+		std::vector<std::pair<int, BufferID>> selected;
+		for (size_t i = 0; i < session._subViewFiles.size() && i < subSessionBuffers.size(); ++i)
+		{
+			const auto& entry = session._subViewFiles[i];
+			const auto id = subSessionBuffers[i];
+			const int view = entry._group;
+			if (view <= SUB_VIEW || !viewVisible(view))
+			{
+				keepInSub.insert(id);
+				continue;
+			}
+			if (MainFileManager.getBufferIndexByID(id) < 0) continue;
+			loadBufferIntoView(id, view);
+			if (tabsForView(view).getIndexByBuffer(id) < 0)
+			{
+				keepInSub.insert(id);
+				continue;
+			}
+			moved.insert(id);
+			if (!id->page())
+			{
+				auto& editor = editorForView(view);
+				id->setPosition(entry, &editor);
+				if (!entry._foldStates.empty()) id->setHeaderLineState(entry._foldStates, &editor);
+			}
+			if (entry._groupSelected) selected.emplace_back(view, id);
+		}
+		for (const auto id : moved)
+			if (viewVisible(SUB_VIEW) && !keepInSub.count(id)) removeBufferFromView(id, SUB_VIEW);
+		for (const auto& entry : selected)
+			if (viewVisible(entry.first)) activateBuffer(entry.second, entry.first);
+		const int active = static_cast<int>(session._activeView);
+		if (viewVisible(active)) switchEditViewTo(active);
+	}
+	else if (canHideView(otherView()))
 		hideView(otherView());
 	else if (canHideView(currentView()))
 		hideView(currentView());
@@ -2610,13 +2315,13 @@ bool Notepad_plus::fileLoadSession(const TCHAR *fn)
 	const NppGUI & nppGUI = nppParam.getNppGUI();
 	if (!sessionFileName.empty())
 	{
-		bool isEmptyNpp = false;
-		if (_mainDocTab.nbItem() == 1 && _subDocTab.nbItem() == 1)
-		{
-			Buffer * buf1 = MainFileManager.getBufferByID(_mainDocTab.getBufferByIndex(0));
-			Buffer * buf2 = MainFileManager.getBufferByID(_subDocTab.getBufferByIndex(0));
-			isEmptyNpp = (!buf1->isDirty() && buf1->isUntitled() && !buf2->isDirty() && buf2->isUntitled());
-		}
+		const auto views = visibleViews();
+		const bool isEmptyNpp = std::all_of(views.begin(), views.end(), [&](int view) {
+			auto& tabs = tabsForView(view);
+			if (tabs.nbItem() != 1) return false;
+			const auto buffer = tabs.getBufferByIndex(0);
+			return buffer && buffer->isUntitled() && !buffer->isDirty();
+		});
 		if (!isEmptyNpp && (nppGUI._multiInstSetting == multiInstOnSession || nppGUI._multiInstSetting == multiInst))
 		{
 			TCHAR nppFullPath[MAX_PATH];
@@ -2642,7 +2347,7 @@ bool Notepad_plus::fileLoadSession(const TCHAR *fn)
 				isAllSuccessful = loadSession(session2Load, isSnapshotMode, shouldLoadFileBrowser);
 				result = true;
 			}
-			if (!isAllSuccessful && !session2Load._hasUnopenedPages)
+			if (!isAllSuccessful && !session2Load._hasUnopenedPages && session2Load._splitLayout.empty())
 				(NppParameters::getInstance()).writeSession(session2Load, sessionFileName.c_str());
 		}
 		if (result == false)

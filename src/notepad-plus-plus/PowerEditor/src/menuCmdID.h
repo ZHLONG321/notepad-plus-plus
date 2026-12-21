@@ -361,6 +361,8 @@
     #define    IDM_VIEW_SWITCHTO_DOCLIST          (IDM_VIEW + 109)
     #define    IDM_VIEW_SIMPLEMODE                (IDM_VIEW + 110)
 
+    #define    IDM_VIEW_SPLIT_RIGHT              10005
+    #define    IDM_VIEW_SPLIT_DOWN               10006
     #define    IDM_VIEW_GOTO_ANOTHER_VIEW        10001
     #define    IDM_VIEW_CLONE_TO_ANOTHER_VIEW    10002
     #define    IDM_VIEW_GOTO_NEW_INSTANCE        10003

@@ -18,6 +18,8 @@
 #include "TabBar.h"
 #include "Parameters.h"
 
+#include <algorithm>
+
 #define	IDC_DRAG_TAB     1404
 #define	IDC_DRAG_INTERDIT_TAB 1405
 #define	IDC_DRAG_PLUS_TAB 1406
@@ -38,8 +40,7 @@ COLORREF TabBarPlus::_activeTopBarUnfocusedColour = RGB(250, 210, 150);
 COLORREF TabBarPlus::_inactiveTextColour = grey;
 COLORREF TabBarPlus::_inactiveBgColour = RGB(192, 192, 192);
 
-HWND TabBarPlus::_hwndArray[nbCtrlMax] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-int TabBarPlus::_nbCtrl = 0;
+std::vector<HWND> TabBarPlus::_tabControls;
 
 void TabBar::init(HINSTANCE hInst, HWND parent, bool isVertical, bool isMultiLine)
 {
@@ -309,31 +310,19 @@ void TabBarPlus::init(HINSTANCE hInst, HWND parent, bool isVertical, bool isMult
 
 	::SendMessage(_hSelf, TCM_SETTOOLTIPS, reinterpret_cast<WPARAM>(_tooltips), 0);
 
-	if (!_hwndArray[_nbCtrl])
-	{
-		_hwndArray[_nbCtrl] = _hSelf;
-		_ctrlID = _nbCtrl;
-	}
-	else
-	{
-		int i = 0;
-		bool found = false;
-		for ( ; i < nbCtrlMax && !found ; ++i)
-			if (!_hwndArray[i])
-				found = true;
-		if (!found)
-		{
-			_ctrlID = -1;
-			destroy();
-			throw std::runtime_error("TabBarPlus::init : Tab Control error - Tab Control # is over its limit");
-		}
-		_hwndArray[i] = _hSelf;
-		_ctrlID = i;
-	}
-	++_nbCtrl;
-
 	::SetWindowLongPtr(_hSelf, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 	_tabBarDefaultProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtr(_hSelf, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TabBarPlus_Proc)));
+	try
+	{
+		_tabControls.push_back(_hSelf);
+	}
+	catch (...)
+	{
+		destroy();
+		throw;
+	}
+	const int padding = NppParameters::getInstance()._dpiManager.scaleX(_drawTabCloseButton ? 9 : 6);
+	::SendMessage(_hSelf, TCM_SETPADDING, 0, MAKELPARAM(padding, 0));
 
 	LOGFONT LogFont;
 
@@ -359,24 +348,19 @@ void TabBarPlus::init(HINSTANCE hInst, HWND parent, bool isVertical, bool isMult
 
 void TabBarPlus::doOwnerDrawTab()
 {
-	::SendMessage(_hwndArray[0], TCM_SETPADDING, 0, MAKELPARAM(6, 0));
-	for (int i = 0 ; i < _nbCtrl ; ++i)
+	const auto controls = _tabControls;
+	const int padding = NppParameters::getInstance()._dpiManager.scaleX(_drawTabCloseButton ? 9 : 6);
+	for (const HWND tab : controls)
 	{
-		if (_hwndArray[i])
-		{
-			LONG_PTR style = ::GetWindowLongPtr(_hwndArray[i], GWL_STYLE);
-			if (isOwnerDrawTab())
-				style |= TCS_OWNERDRAWFIXED;
-			else
-				style &= ~TCS_OWNERDRAWFIXED;
-
-			::SetWindowLongPtr(_hwndArray[i], GWL_STYLE, style);
-			::InvalidateRect(_hwndArray[i], NULL, TRUE);
-
-			const int paddingSizeDynamicW = NppParameters::getInstance()._dpiManager.scaleX(6);
-			const int paddingSizePlusClosebuttonDynamicW = NppParameters::getInstance()._dpiManager.scaleX(9);
-			::SendMessage(_hwndArray[i], TCM_SETPADDING, 0, MAKELPARAM(_drawTabCloseButton ? paddingSizePlusClosebuttonDynamicW : paddingSizeDynamicW, 0));
-		}
+		if (!::IsWindow(tab)) continue;
+		LONG_PTR style = ::GetWindowLongPtr(tab, GWL_STYLE);
+		if (isOwnerDrawTab())
+			style |= TCS_OWNERDRAWFIXED;
+		else
+			style &= ~TCS_OWNERDRAWFIXED;
+		::SetWindowLongPtr(tab, GWL_STYLE, style);
+		::InvalidateRect(tab, NULL, TRUE);
+		::SendMessage(tab, TCM_SETPADDING, 0, MAKELPARAM(padding, 0));
 	}
 }
 
@@ -409,31 +393,29 @@ void TabBarPlus::setColour(COLORREF colour2Set, tabColourIndex i)
 
 void TabBarPlus::doVertical()
 {
-	for (int i = 0 ; i < _nbCtrl ; ++i)
-	{
-		if (_hwndArray[i])
-			SendMessage(_hwndArray[i], WM_TABSETSTYLE, isVertical(), TCS_VERTICAL);
-	}
+	const auto controls = _tabControls;
+	for (const HWND tab : controls)
+		if (::IsWindow(tab))
+			::SendMessage(tab, WM_TABSETSTYLE, isVertical(), TCS_VERTICAL);
 }
 
 
 void TabBarPlus::doMultiLine()
 {
-	for (int i = 0 ; i < _nbCtrl ; ++i)
-	{
-		if (_hwndArray[i])
-			SendMessage(_hwndArray[i], WM_TABSETSTYLE, isMultiLine(), TCS_MULTILINE);
-	}
+	const auto controls = _tabControls;
+	for (const HWND tab : controls)
+		if (::IsWindow(tab))
+			::SendMessage(tab, WM_TABSETSTYLE, isMultiLine(), TCS_MULTILINE);
 }
 
-void TabBarPlus::notify(int notifyCode, int tabIndex)
+LRESULT TabBarPlus::notify(int notifyCode, int tabIndex)
 {
 	TBHDR nmhdr;
 	nmhdr._hdr.hwndFrom = _hSelf;
 	nmhdr._hdr.code = notifyCode;
 	nmhdr._hdr.idFrom = reinterpret_cast<UINT_PTR>(this);
 	nmhdr._tabOrigin = tabIndex;
-	::SendMessage(_hParent, WM_NOTIFY, 0, reinterpret_cast<LPARAM>(&nmhdr));
+	return ::SendMessage(_hParent, WM_NOTIFY, 0, reinterpret_cast<LPARAM>(&nmhdr));
 }
 
 void TabBarPlus::trackMouseEvent(DWORD event2check)
@@ -645,7 +627,7 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			if (_mightBeDragging && !_isDragging)
 			{
 				// Grrr! Who has stolen focus and eaten the WM_LBUTTONUP?!
-				if (GetKeyState(VK_LBUTTON) >= 0)
+				if (!(wParam & MK_LBUTTON))
 				{
 					_mightBeDragging = false;
 					_dragCount = 0;
@@ -670,16 +652,16 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			}
 
 			POINT p;
-			p.x = LOWORD(lParam);
-			p.y = HIWORD(lParam);
+			p.x = static_cast<short>(LOWORD(lParam));
+			p.y = static_cast<short>(HIWORD(lParam));
 
 			if (_isDragging)
 			{
 				exchangeItemData(p);
 
-				// Get cursor position of "Screen"
-				// For using the function "WindowFromPoint" afterward!!!
-				::GetCursorPos(&_draggingPoint);
+				// Use the captured event, even if the pointer has since moved.
+				_draggingPoint = p;
+				::ClientToScreen(hwnd,&_draggingPoint);
 				draggingCursor(_draggingPoint);
 				return TRUE;
 			}
@@ -780,8 +762,8 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			_mightBeDragging = false;
 			_dragCount = 0;
 
-			int xPos = LOWORD(lParam);
-			int yPos = HIWORD(lParam);
+			int xPos = static_cast<short>(LOWORD(lParam));
+			int yPos = static_cast<short>(HIWORD(lParam));
 			int currentTabOn = getTabIndexAt(xPos, yPos);
 			if (_isDragging)
 			{
@@ -794,7 +776,9 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 					_isDragging = false;
 				}
 
-				notify(_isDraggingInside?TCN_TABDROPPED:TCN_TABDROPPEDOUTSIDE, currentTabOn);
+				_draggingPoint = {xPos,yPos};
+				::ClientToScreen(hwnd,&_draggingPoint);
+				notify(currentTabOn >= 0 ? TCN_TABDROPPED : TCN_TABDROPPEDOUTSIDE, currentTabOn);
 				return TRUE;
 			}
 
@@ -802,8 +786,9 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			{
 				if ((_whichCloseClickDown == currentTabOn) && _closeButtonZone.isHit(xPos, yPos, _currentHoverTabRect, _isVertical))
 				{
-					notify(TCN_TABDELETE, currentTabOn);
 					_whichCloseClickDown = -1;
+					notify(TCN_TABDELETE, currentTabOn);
+					if (!::IsWindow(hwnd)) return TRUE;
 
 					// Get the next tab at same position
 					// If valid tab is found then
@@ -822,6 +807,10 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 			break;
 		}
+
+		case WM_NCDESTROY:
+			_tabControls.erase(std::remove(_tabControls.begin(), _tabControls.end(), hwnd), _tabControls.end());
+			break;
 
 		case WM_CAPTURECHANGED :
 		{
@@ -1255,16 +1244,18 @@ void TabBarPlus::draggingCursor(POINT screenPoint)
 		::SetCursor(::LoadCursor(NULL, IDC_ARROW));
 	else
 	{
-		TCHAR className[256];
+		TCHAR className[256]{};
 		::GetClassName(hWin, className, 256);
-		if ((!lstrcmp(className, TEXT("Scintilla"))) || (!lstrcmp(className, WC_TABCONTROL)))
+		const bool inParent = isPointInParentZone(screenPoint);
+		if (!lstrcmp(className, TEXT("Scintilla")) || !lstrcmp(className, WC_TABCONTROL) ||
+			(inParent && notify(TCN_TABDRAGOVER, -1)))
 		{
 			if (::GetKeyState(VK_LCONTROL) & 0x80000000)
 				::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_PLUS_TAB)));
 			else
 				::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_TAB)));
 		}
-		else if (isPointInParentZone(screenPoint))
+		else if (inParent)
 			::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_INTERDIT_TAB)));
 		else // drag out of application
 			::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_OUT_TAB)));

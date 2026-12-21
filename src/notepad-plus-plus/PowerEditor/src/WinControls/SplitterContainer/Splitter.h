@@ -68,6 +68,7 @@ public:
 	}
 
 
+int ratio() const { return static_cast<int>(_splitPercent + 0.5); }
 private:
 	RECT _rect = {};
 	double _splitPercent = 0.;

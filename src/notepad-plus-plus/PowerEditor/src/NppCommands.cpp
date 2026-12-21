@@ -17,6 +17,7 @@
 #include <memory>
 #include <shlwapi.h>
 #include "Notepad_plus_Window.h"
+#include "MISC/PluginsManager/DocumentPageApi.h"
 #include "EncodingMapper.h"
 #include "ShortcutMapper.h"
 #include "TaskListDlg.h"
@@ -56,27 +57,50 @@ void Notepad_plus::macroPlayback(Macro macro)
 
 
 
+bool Notepad_plus::openDirectoryTerminal(const std::wstring& directory)
+{
+	for (size_t i = 0; i < _pluginsManager.pluginCount(); ++i)
+	{
+		const auto module = _pluginsManager.pluginModule(i);
+		if (!module) continue;
+		const auto open = reinterpret_cast<OpenDirectoryTerminal>(GetProcAddress(module,"openDirectoryTerminal"));
+		if (open && open(DOCUMENT_PAGE_API_VERSION,directory.empty() ? nullptr : directory.c_str()))
+			return true;
+	}
+	return false;
+}
+
 void Notepad_plus::command(int id)
 {
+	if (id == IDM_FILE_OPEN_CMD)
+	{
+		auto buffer = _pEditView->getCurrentBuffer();
+		std::wstring folder;
+		if (auto page = buffer->pageHandle().lock())
+			folder = page->containingDirectory(_pEditView->getHSelf());
+		else if (!buffer->isUntitled() && ::PathFileExistsW(buffer->getFullPathName()))
+		{
+			folder = buffer->getFullPathName();
+			if (!PathRemoveFileSpecW(&folder[0])) folder.clear();
+			else folder.resize(wcslen(folder.c_str()));
+		}
+		if (!folder.empty() && !PathIsDirectoryW(folder.c_str())) folder.clear();
+		if (openDirectoryTerminal(folder) || folder.empty()) return;
+		Command cmd(NppParameters::getInstance().getNppGUI()._commandLineInterpreter.c_str());
+		cmd.run(_pPublicInterface->getHSelf(),folder.c_str());
+		return;
+	}
 	if (auto* page = _pEditView->getCurrentBuffer()->page())
 	{
-		if (id == IDM_FILE_OPEN_FOLDER || id == IDM_FILE_OPEN_CMD)
+		if (id == IDM_FILE_OPEN_FOLDER)
 		{
 			const auto folder = page->containingDirectory(_pEditView->getHSelf());
 			if (folder.empty() || !::PathIsDirectoryW(folder.c_str())) return;
 			const HWND owner = _pPublicInterface->getHSelf();
-			if (id == IDM_FILE_OPEN_CMD)
-			{
-				Command cmd(NppParameters::getInstance().getNppGUI()._commandLineInterpreter.c_str());
-				cmd.run(owner, folder.c_str());
-			}
-			else
-			{
-				const auto result = ::ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-				const auto error = reinterpret_cast<INT_PTR>(result);
-				if (error <= 32)
-					::MessageBoxW(owner, GetLastErrorAsString(static_cast<int>(error)).c_str(), folder.c_str(), MB_ICONERROR);
-			}
+			const auto result = ::ShellExecuteW(owner,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+			const auto error = reinterpret_cast<INT_PTR>(result);
+			if (error <= 32)
+				::MessageBoxW(owner,GetLastErrorAsString(static_cast<int>(error)).c_str(),folder.c_str(),MB_ICONERROR);
 			return;
 		}
 		if (id == IDM_FILE_RENAME)
@@ -140,13 +164,6 @@ void Notepad_plus::command(int id)
 		{
 			Command cmd(TEXT("explorer /select,\"$(FULL_CURRENT_PATH)\""));
 			cmd.run(_pPublicInterface->getHSelf());
-		}
-		break;
-
-		case IDM_FILE_OPEN_CMD:
-		{
-			Command cmd(NppParameters::getInstance().getNppGUI()._commandLineInterpreter.c_str());
-			cmd.run(_pPublicInterface->getHSelf(), TEXT("$(CURRENT_DIRECTORY)"));
 		}
 		break;
 
@@ -1626,7 +1643,7 @@ void Notepad_plus::command(int id)
 					::ShowWindow(_pMainSplitter->getHSelf(), SW_HIDE);
 
 					if (bothActive())
-						_pMainWindow = &_subSplitter;
+						_pMainWindow = _groupRoot;
 					else
 						_pMainWindow = _pDocTab;
 
@@ -1644,7 +1661,7 @@ void Notepad_plus::command(int id)
 
                         Window *pWindow;
                         if (bothActive())
-                            pWindow = &_subSplitter;
+                            pWindow = _groupRoot;
                         else
                             pWindow = _pDocTab;
 						int splitterSizeDyn = NppParameters::getInstance()._dpiManager.scaleX(splitterSize);
@@ -1653,7 +1670,7 @@ void Notepad_plus::command(int id)
 
 					_pMainWindow = _pMainSplitter;
 
-					_pMainSplitter->setWin0((bothActive())?(Window *)&_subSplitter:(Window *)_pDocTab);
+					_pMainSplitter->setWin0((bothActive())?(Window *)_groupRoot:(Window *)_pDocTab);
 
 					::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
 					_pMainWindow->display();
@@ -3000,6 +3017,11 @@ void Notepad_plus::command(int id)
 			switchToFile(bufID);
             break;
         }
+
+        case IDM_VIEW_SPLIT_RIGHT:
+        case IDM_VIEW_SPLIT_DOWN:
+            splitCurrentView(id == IDM_VIEW_SPLIT_RIGHT);
+            break;
 
         case IDM_VIEW_GOTO_ANOTHER_VIEW:
             docGotoAnotherEditView(TransferMove);
