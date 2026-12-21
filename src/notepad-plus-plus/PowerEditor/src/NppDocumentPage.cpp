@@ -351,6 +351,14 @@ void Notepad_plus::closePagesForDocument(Buffer* buffer)
 
 bool Notepad_plus::translatePageMessage(MSG& message) const
 {
+	if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
+	{
+		const HWND panel = _dockingManager.bottomPanel();
+		if (panel && (message.hwnd == panel || ::IsChild(panel, message.hwnd)) &&
+			::SendMessageW(panel, NPPM_BOTTOMPANELKEY, 0, reinterpret_cast<LPARAM>(&message)))
+			return true;
+	}
+
 	// Resolve user bindings before embedded controls consume their function keys.
 	// A page without a working directory can still toggle the local terminal.
 	if (_pEditView && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN))

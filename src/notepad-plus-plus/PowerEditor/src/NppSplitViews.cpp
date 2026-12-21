@@ -68,6 +68,32 @@ int Notepad_plus::viewForWindow(HWND window) const
 	return -1;
 }
 
+int Notepad_plus::fileOpenView()
+{
+	if (!_groupRoot || _splits.empty()) return currentView();
+
+	int firstVisible = -1;
+	const auto findOpenGroup = [&](const auto& visit, Window* node) -> int
+	{
+		if (!node) return -1;
+		if (const auto* split = dynamic_cast<SplitterContainer*>(node))
+		{
+			const int first = visit(visit, split->first());
+			return first >= 0 ? first : visit(visit, split->second());
+		}
+
+		const int view = viewForWindow(node->getHSelf());
+		if (view < 0 || !viewVisible(view)) return -1;
+		if (firstVisible < 0) firstVisible = view;
+
+		RECT bounds{};
+		return ::GetWindowRect(editorForView(view).getHSelf(), &bounds) && !::IsRectEmpty(&bounds) ? view : -1;
+	};
+	const int view = findOpenGroup(findOpenGroup, _groupRoot);
+	if (view >= 0) return view;
+	return firstVisible >= 0 ? firstVisible : currentView();
+}
+
 SplitterContainer* Notepad_plus::parentSplit(Window* child) const
 {
 	for (auto& split : _splits)
@@ -158,11 +184,12 @@ void Notepad_plus::layoutGroups()
 	SendMessage(_pPublicInterface->getHSelf(),WM_SIZE,0,0);
 }
 
-void Notepad_plus::insertGroup(int id,Window* target,bool vertical,int ratio)
+void Notepad_plus::insertGroup(int id,Window* target,bool vertical,int ratio,bool before)
 {
 	ensureGroup(id);
 	auto parent = parentSplit(target);
-	auto split = createSplit(target,&tabsForView(id),vertical,ratio);
+	Window* added = &tabsForView(id);
+	auto split = before ? createSplit(added,target,vertical,ratio) : createSplit(target,added,vertical,ratio);
 	if (!parent) _groupRoot = split;
 	else if (parent->first() == target) parent->setWin0(split);
 	else parent->setWin1(split);
@@ -206,12 +233,127 @@ void Notepad_plus::hideView(int id)
 
 void Notepad_plus::splitCurrentView(bool vertical)
 {
+	splitTabAt(currentView(),vertical,false,false);
+}
+
+void Notepad_plus::splitTabAt(int target,bool vertical,bool before,bool clone)
+{
+	const int source = currentView();
 	const auto buffer = resolvePendingClose(_pEditView->getCurrentBufferID());
-	if (!buffer || buffer != _pEditView->getCurrentBufferID()) return;
+	if (!buffer || currentView() != source || buffer != _pEditView->getCurrentBufferID() || !viewVisible(target))
+		return;
 	const int dest = availableGroup();
-	const auto mode = _pDocTab->nbItem() > 1 ? TransferMove : TransferClone;
-	insertGroup(dest,_pDocTab,vertical,50);
-	transferToView(dest,mode);
+	// Keep a lone tab in its own group when splitting it, as with Split Right/Down.
+	const auto mode = clone || (source == target && _pDocTab->nbItem() == 1) ? TransferClone : TransferMove;
+	insertGroup(dest,&tabsForView(target),vertical,50,before);
+	if (currentView() == source && buffer == _pEditView->getCurrentBufferID())
+		transferToView(dest,mode);
+	if (viewVisible(dest) && tabsForView(dest).getIndexByBuffer(buffer) < 0 &&
+		tabsForView(dest).nbItem() == 1)
+	{
+		const auto remaining = editorForView(dest).getCurrentBuffer();
+		if (remaining && remaining->isUntitled() && !remaining->isDirty() && !remaining->page())
+			hideView(dest);
+	}
+}
+
+void Notepad_plus::showTabDropPreview(const RECT* bounds)
+{
+	if (!bounds)
+	{
+		const HWND preview = _tabDropPreview;
+		_tabDropPreview = nullptr;
+		if (preview) ::DestroyWindow(preview);
+		return;
+	}
+
+	if (!_tabDropPreview)
+	{
+		// An owned, click-through surface can cover both Scintilla and hosted
+		// pages without borrowing their DCs, taking focus or stealing capture.
+		const auto instance = _pPublicInterface->getHinst();
+		static const ATOM previewClass = [instance]() {
+			WNDCLASSW wc{};
+			wc.lpfnWndProc = ::DefWindowProcW;
+			wc.hInstance = instance;
+			wc.hbrBackground = ::GetSysColorBrush(COLOR_HIGHLIGHT);
+			wc.lpszClassName = L"Notepad++TabDropPreview";
+			return ::RegisterClassW(&wc);
+		}();
+		if (!previewClass) return;
+		_tabDropPreview = ::CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+			MAKEINTATOM(previewClass), L"", WS_POPUP, 0,0,0,0, _pPublicInterface->getHSelf(), nullptr, instance, nullptr);
+		if (!_tabDropPreview) return;
+		if (!::SetLayeredWindowAttributes(_tabDropPreview,0,72,LWA_ALPHA))
+		{
+			showTabDropPreview(nullptr);
+			return;
+		}
+	}
+	RECT current{};
+	if (::GetWindowRect(_tabDropPreview,&current) && ::EqualRect(&current,bounds))
+		return;
+	::SetWindowPos(_tabDropPreview,HWND_TOP,bounds->left,bounds->top,bounds->right-bounds->left,
+		bounds->bottom-bounds->top,SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+bool Notepad_plus::tabDropAt(int source, POINT point, bool preview, bool clone)
+{
+	const HWND frame = _pPublicInterface->getHSelf();
+	const HWND hit = ::WindowFromPoint(point);
+	// Tab controls extend behind the entire document. The backing editor's
+	// bounds remain the content rectangle even when a hosted page covers it.
+	if (!hit || hit == frame || ::IsChild(frame,hit))
+	{
+		for (int target : visibleViews())
+		{
+			RECT area{};
+			if (!::GetWindowRect(editorForView(target).getHSelf(),&area)) continue;
+			const bool body = ::PtInRect(&area,point) != FALSE;
+			if (!body)
+			{
+				RECT strip{};
+				const HWND tabs = tabsForView(target).getHSelf();
+				if (!::IsWindowVisible(tabs) || !::GetWindowRect(tabs,&strip) || !::PtInRect(&strip,point))
+					continue;
+			}
+
+			bool split = false, vertical = false, before = false;
+			if (body)
+			{
+				// Compare normalized distances so the corner diagonals work in
+				// wide and tall panes alike. The middle 60% accepts a move.
+				const double x = double(point.x - area.left) / (area.right - area.left);
+				const double y = double(point.y - area.top) / (area.bottom - area.top);
+				const double dx = (std::min)(x,1.0-x);
+				const double dy = (std::min)(y,1.0-y);
+				vertical = dx <= dy;
+				split = (vertical ? dx : dy) < 0.2;
+				before = (vertical ? x : y) < 0.5;
+			}
+
+			if (!split && target == source) break;
+			if (preview)
+			{
+				if (split)
+				{
+					LONG& start = vertical ? area.left : area.top;
+					LONG& end = vertical ? area.right : area.bottom;
+					const LONG middle = start + (end - start) / 2;
+					if (before) end = middle;
+					else start = middle;
+				}
+				showTabDropPreview(::IsRectEmpty(&area) ? nullptr : &area);
+			}
+			else if (split)
+				splitTabAt(target,vertical,before,clone);
+			else
+				transferToView(target,clone ? TransferClone : TransferMove);
+			return true;
+		}
+	}
+	if (preview) showTabDropPreview(nullptr);
+	return false;
 }
 
 LRESULT Notepad_plus::documentViewRequest(WPARAM version,LPARAM data)

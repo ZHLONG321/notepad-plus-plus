@@ -221,6 +221,7 @@ struct Session
 	std::vector<sessionFileInfo> _subViewFiles;
 	std::vector<generic_string> _fileBrowserRoots;
 	std::wstring _splitLayout;
+	std::wstring _bottomPanel;
 };
 
 
@@ -1611,6 +1612,7 @@ public:
 
 	std::vector<MenuItemUnit> & getContextMenuItems() { return _contextMenuItems; };
 	const Session & getSession() const {return _session;};
+	void setBottomPanelSession(const wchar_t* value) { _session._bottomPanel = value ? value : L""; }
 
 	bool hasCustomContextMenu() const {return !_contextMenuItems.empty();};
 

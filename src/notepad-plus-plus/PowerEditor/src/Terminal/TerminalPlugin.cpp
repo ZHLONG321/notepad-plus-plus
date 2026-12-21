@@ -138,6 +138,21 @@ template<class F> void command(F action)
 struct Tab;
 using TabPtr = std::shared_ptr<Tab>;
 std::vector<std::weak_ptr<Tab>> tabs;
+std::vector<TabPtr> panelTabs;
+TabPtr selectedPanelTab;
+void panelAdd(const TabPtr& tab,bool activate);
+void panelSelect(const TabPtr& tab,bool takeFocus=true);
+void panelClose(const TabPtr& tab);
+void panelRename(const TabPtr& tab);
+void panelHide();
+void panelShutdown();
+bool panelVisible();
+bool panelFocused();
+HWND panelWindow();
+void togglePanel();
+void savePanelState();
+void restorePanelState();
+void updateTerminalMenu();
 
 struct VisitedPage
 {
@@ -239,6 +254,8 @@ struct Tab : std::enable_shared_from_this<Tab>
 	std::optional<Profile> profile;
 	void* buffer{};
 	TabPtr* token{};
+	bool inPanel = false;
+	bool live() const { return token || inPanel; }
 	HWND receiver{};
 	std::shared_ptr<Diagnostics> diagnostics;
 	std::unique_ptr<Pty> pty;
@@ -285,7 +302,7 @@ struct Tab : std::enable_shared_from_this<Tab>
 	}
 	bool canAutoClose() const
 	{
-		return token && pty && profile && profile->closeOnExit && pty->normalExitAndDrained();
+		return live() && pty && profile && profile->closeOnExit && pty->normalExitAndDrained();
 	}
 
 	void closeExited(bool fromTimer)
@@ -303,6 +320,10 @@ struct Tab : std::enable_shared_from_this<Tab>
 		if (fromTimer) KillTimer(receiver,closeRetryTimer);
 		closeScheduled = false;
 		closeSent = true;
+		if (inPanel) {
+			panelClose(shared_from_this());
+			return;
+		}
 		const PageCloseRequest request{&provider(),token};
 		SendMessageW(owner(),NPPM_CLOSEDOCUMENTPAGE,DOCUMENT_PAGE_CLOSE_VERSION,reinterpret_cast<LPARAM>(&request));
 	}
@@ -455,7 +476,7 @@ LRESULT CALLBACK Tab::dispatch(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,D
 	const bool retry = msg == WM_TIMER && wp == closeRetryTimer;
 	if (!stopping && (msg == outputMessage || msg == actionMessage || msg == terminalExitMessage || retry)) {
 		auto tab = reinterpret_cast<Tab*>(data)->weak_from_this().lock();
-		if (tab && tab->token) {
+		if (tab && tab->live()) {
 			if (msg == outputMessage) {
 				if (tab->diagnostics) {
 					tab->diagnostics->dispatches.add(1);
@@ -463,7 +484,8 @@ LRESULT CALLBACK Tab::dispatch(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,D
 				}
 				tab->pump();
 			} else if (msg == terminalExitMessage || retry) tab->closeExited(retry);
-			else if (reinterpret_cast<void*>(SendMessageW(owner(), NPPM_GETCURRENTBUFFERID,0,0)) == tab->buffer)
+			else if (tab->inPanel ? (tab == selectedPanelTab && panelFocused()) :
+				reinterpret_cast<void*>(SendMessageW(owner(), NPPM_GETCURRENTBUFFERID,0,0)) == tab->buffer)
 				command([&]{ runAction(static_cast<UINT>(wp)); });
 		}
 		return 0;
@@ -509,7 +531,7 @@ void Pane::initialize()
 		return result;
 	};
 	events.tabCommand = [ref = tab](TabCommand action) {
-		if (auto session = ref.lock(); session && session->token && session->receiver)
+		if (auto session = ref.lock(); session && session->live() && session->receiver)
 			PostMessageW(session->receiver,actionMessage,action==TabCommand::New ? NewTab : Close,0);
 	};
 	events.resize = [this](int c,int r) {
@@ -532,7 +554,7 @@ void Pane::initialize()
 	};
 	events.focused = [this] {
 		if (auto session = tab.lock(); session && IsWindowVisible(window)) {
-			if (editor != currentEditor()) host->editors->activateView(editor);
+			if (!session->inPanel && editor != currentEditor()) host->editors->activateView(editor);
 			if (session->pty) session->pty->resize(cols,rows);
 		}
 	};
@@ -638,7 +660,21 @@ void rememberCurrentPage()
 	}
 }
 
-void updateTerminalMenu();
+void forgetPanelTab(const TabPtr& tab)
+{
+	if (!tab || !tab->inPanel) return;
+	tab->inPanel = false;
+	tabs.erase(std::remove_if(tabs.begin(),tabs.end(),[&](auto& ref){ return ref.expired() || ref.lock()==tab; }),tabs.end());
+	tab->shutdown();
+}
+
+wstring pageDirectory()
+{
+	wstring path(32768,L'\0');
+	if (!SendMessageW(owner(),NPPM_GETPAGEDIRECTORY,path.size(),reinterpret_cast<LPARAM>(path.data()))) return {};
+	path.resize(wcslen(path.c_str()));
+	return path;
+}
 
 void* openTab(Saved saved,std::optional<Profile> profile,HWND editor=nullptr,bool activate=true)
 {
@@ -664,7 +700,7 @@ void* openTab(Saved saved,std::optional<Profile> profile,HWND editor=nullptr,boo
 	return tab->buffer;
 }
 
-void* launch(Profile profile, HWND editor=nullptr, wstring directory={})
+void* launch(Profile profile, HWND editor=nullptr, wstring directory={},bool bottom=false)
 {
 	wstring name = profile.name;
 	for (int n=2; std::any_of(tabs.begin(),tabs.end(),[&](const auto& weak) {
@@ -672,7 +708,14 @@ void* launch(Profile profile, HWND editor=nullptr, wstring directory={})
 	}); ++n) name = profile.name + L" (" + std::to_wstring(n) + L")";
 	if (!directory.empty()) profile.directory = directory;
 	Saved saved{profile.id,std::move(name),std::move(directory)};
-	return openTab(std::move(saved),std::move(profile),editor);
+	if (!bottom) return openTab(std::move(saved),std::move(profile),editor);
+	auto tab = std::make_shared<Tab>();
+	tab->saved = std::move(saved);
+	tab->profile = std::move(profile);
+	tab->inPanel = true;
+	tabs.emplace_back(tab);
+	panelAdd(tab,true);
+	return tab.get();
 }
 
 void* restore(HWND editor,const wchar_t* type,const wchar_t* identity,const PageSavedFile*,size_t)
@@ -683,6 +726,25 @@ void* restore(HWND editor,const wchar_t* type,const wchar_t* identity,const Page
 		if (saved.profile.empty()) return nullptr;
 		return openTab(std::move(saved),std::nullopt,editor,false);
 	} catch (...) { return nullptr; }
+}
+
+void togglePanel()
+{
+	if (panelVisible()) panelHide();
+	else if (selectedPanelTab) panelSelect(selectedPanelTab);
+	else launch(profiles().defaultLocal(),nullptr,pageDirectory(),true);
+}
+
+bool translateTab(Tab& tab,MSG& msg)
+{
+	if (msg.message!=WM_KEYDOWN && msg.message!=WM_SYSKEYDOWN) return false;
+	for (const auto& pane : tab.panes) {
+		if (msg.hwnd!=pane->window && !IsChild(pane->window,msg.hwnd)) continue;
+		if (route(tab,static_cast<UINT>(msg.wParam),GetKeyState(VK_CONTROL)<0,
+			GetKeyState(VK_MENU)<0,GetKeyState(VK_SHIFT)<0)) return true;
+		return pane->view && pane->view->translate(msg);
+	}
+	return false;
 }
 
 const DocumentPageProvider& provider()
@@ -726,18 +788,7 @@ const DocumentPageProvider& provider()
 		},
 		[](void* token, HWND editor, HWND target)->BOOL { return retain(token)->contains(editor,target); },
 		[](void* token, HWND editor){ retain(token)->detach(editor); },
-		[](void* token, MSG* msg)->BOOL {
-			if (msg->message!=WM_KEYDOWN && msg->message!=WM_SYSKEYDOWN) return FALSE;
-			auto tab = retain(token);
-			for (const auto& pane : tab->panes) {
-				if (!tab->contains(pane->editor,msg->hwnd)) continue;
-				if (route(*tab,static_cast<UINT>(msg->wParam),GetKeyState(VK_CONTROL)<0,
-					GetKeyState(VK_MENU)<0,GetKeyState(VK_SHIFT)<0)) return TRUE;
-				// Let the native terminal consume input before editor accelerators.
-				return pane->view && pane->view->translate(*msg);
-			}
-			return FALSE;
-		},
+		[](void* token, MSG* msg)->BOOL { return translateTab(*retain(token),*msg); },
 		[](void* token){
 			auto page = retain(token);
 			for (auto& pane : page->panes) pane->applyAppearance();
@@ -778,13 +829,14 @@ INT_PTR CALLBACK renameProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 	if (msg == WM_COMMAND && LOWORD(wp)==IDCANCEL) { EndDialog(hwnd,IDCANCEL); return TRUE; }
 	return FALSE;
 }
-void renameSession(const TabPtr& tab)
+void renameSession(TabPtr tab)
 {
-	if (!tab || !tab->token) return;
+	if (!tab || !tab->live()) return;
 	auto name = tab->saved.title;
-	if (DialogBoxParamW(module,MAKEINTRESOURCEW(renameDialog),owner(),renameProc,reinterpret_cast<LPARAM>(&name))==IDOK && tab->token) {
+	if (DialogBoxParamW(module,MAKEINTRESOURCEW(renameDialog),owner(),renameProc,reinterpret_cast<LPARAM>(&name))==IDOK && tab->live()) {
 		tab->saved.title = std::move(name);
-		host->updateTitle(&provider(),tab->token);
+		if (tab->inPanel) panelRename(tab);
+		else host->updateTitle(&provider(),tab->token);
 	}
 }
 
@@ -849,7 +901,8 @@ struct Popup
 		if (!menu) return 0;
 		const auto ownerWindow = owner();
 		HWND area = currentEditor();
-		if (auto tab = active()) if (auto pane = tab->find(area)) area = pane->window;
+		if (panelFocused()) area = panelWindow();
+		else if (auto tab = active()) if (auto pane = tab->find(area)) area = pane->window;
 		if (!IsWindowVisible(area)) {
 			auto focus = GetFocus();
 			area = focus && IsChild(ownerWindow,focus) ? focus : ownerWindow;
@@ -898,33 +951,44 @@ void populateProfiles(HMENU menu,const std::vector<Profile>& all,CommandId id)
 		if (all[i].ssh) Popup::append(menu,id(i+1),all[i].name);
 }
 
-void chooseProfile(const std::vector<Profile>& all,size_t index)
+void chooseProfile(const std::vector<Profile>& all,size_t index,bool bottom)
 {
-	if (!index) newSsh();
-	else if (index<=all.size()) {
-		// Re-entering the host can rebuild the menu while opening a page.
-		const auto selected = all[index-1];
-		launch(selected);
-	}
+	if (index>all.size()) return;
+	const auto profile = index ? std::optional<Profile>(all[index-1]) : profiles().newSsh(owner());
+	if (profile) launch(*profile,nullptr,profile->ssh ? wstring{} : pageDirectory(),bottom);
+}
+
+template<class CommandId>
+void populateDestinations(HMENU target,const std::vector<Profile>& all,CommandId id)
+{
+	populateProfiles(target,all,id);
+	Popup submenu;
+	if (!submenu.menu) return;
+	populateProfiles(submenu.menu,all,[&](size_t i) { return id(all.size()+1+i); });
+	AppendMenuW(target,MF_SEPARATOR,0,nullptr);
+	if (AppendMenuW(target,MF_POPUP,reinterpret_cast<UINT_PTR>(submenu.menu),L"Open in New Tab"))
+		submenu.menu = nullptr;
+}
+
+void selectProfile(const std::vector<Profile>& all,size_t slot)
+{
+	const size_t count = all.size()+1;
+	if (slot < 2*count) chooseProfile(all,slot%count,slot<count);
 }
 
 void menu()
 {
 	const auto all = profiles().list();
 	Popup popup;
-	// Only the standalone keyboard popup includes the settings commands.
-	constexpr UINT newSshItem = 1, terminalSettingsItem = 2, sshSettingsItem = 3, firstProfileItem = 4;
-	populateProfiles(popup.menu,all,[](size_t index) {
-		return index ? firstProfileItem + static_cast<UINT>(index-1) : newSshItem;
-	});
+	constexpr UINT terminalSettingsItem = 1, sshSettingsItem = 2, firstSlot = 3;
+	populateDestinations(popup.menu,all,[](size_t slot) { return firstSlot+static_cast<UINT>(slot); });
 	AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
 	Popup::append(popup.menu,terminalSettingsItem,L"Terminal Settings...");
 	Popup::append(popup.menu,sshSettingsItem,L"SSH Configurations...");
-	const auto id = popup.choose(firstProfileItem);
+	const auto id = popup.choose(firstSlot);
 	if (id == terminalSettingsItem || id == sshSettingsItem)
 		editSettings(id == sshSettingsItem);
-	else if (id == newSshItem) chooseProfile(all,0);
-	else if (id >= firstProfileItem) chooseProfile(all,id-firstProfileItem+1);
+	else if (id >= firstSlot) selectProfile(all,id-firstSlot);
 }
 
 struct ProfileSubmenu
@@ -937,12 +1001,12 @@ struct ProfileSubmenu
 	{
 		entries.clear();
 		while (GetMenuItemCount(handle)>0)
-			if (!RemoveMenu(handle,0,MF_BYPOSITION)) return;
+			if (!DeleteMenu(handle,0,MF_BYPOSITION)) return;
 
 		auto all = profiles().list();
 		// The host never recycles IDs. Only allocate the additional slots
 		// needed when the largest observed profile list grows.
-		const size_t count = all.size()+1;
+		const size_t count = 2*(all.size()+1);
 		if (count>ids.size()) {
 			int first = 0;
 			const size_t extra = count-ids.size();
@@ -954,7 +1018,7 @@ struct ProfileSubmenu
 			for (size_t i=0; i<extra; ++i) ids.push_back(static_cast<UINT>(first)+static_cast<UINT>(i));
 		}
 		entries = std::move(all);
-		populateProfiles(handle,entries,[this](size_t index) { return ids[index]; });
+		populateDestinations(handle,entries,[this](size_t index) { return ids[index]; });
 	}
 
 	void select(UINT id) const
@@ -962,7 +1026,7 @@ struct ProfileSubmenu
 		const auto item = std::find(ids.begin(),ids.end(),id);
 		if (item==ids.end()) return;
 		const auto index = static_cast<size_t>(item-ids.begin());
-		chooseProfile(entries,index);
+		selectProfile(entries,index);
 	}
 };
 ProfileSubmenu profileSubmenu;
@@ -1040,7 +1104,8 @@ bool selectPage(void* buffer,int preferredView)
 
 void selectTab(const TabPtr& tab)
 {
-	if (tab->token) selectPage(tab->buffer,currentView());
+	if (tab->inPanel) panelSelect(tab);
+	else if (tab->token) selectPage(tab->buffer,currentView());
 }
 
 bool selectRecentPage(bool terminal)
@@ -1096,11 +1161,15 @@ void focusTerminal(const TabPtr& tab)
 
 void chooseTab(UINT action)
 {
-	const auto current = active();
+	const bool bottom = panelFocused();
+	const auto current = bottom ? selectedPanelTab : active();
 	const auto view = currentView();
 	struct LocatedTab { TabPtr tab; int view; int index; };
 	std::vector<LocatedTab> list;
-	for (auto& weak : tabs)
+	if (bottom) {
+		for (auto& tab : panelTabs) list.push_back({tab,0,static_cast<int>(list.size())});
+	}
+	else for (auto& weak : tabs)
 		if (auto tab = weak.lock(); tab && tab->token)
 			if (const auto pos = position(tab->buffer,view))
 				list.push_back({std::move(tab),pos->view,pos->index});
@@ -1152,9 +1221,12 @@ void toggleTerminal()
 void runAction(UINT action)
 {
 	switch (action) {
-	case NewTab: launch(profiles().defaultLocal()); break;
+	case NewTab: launch(profiles().defaultLocal(),nullptr,pageDirectory(),panelFocused()); break;
 	case SwitchTab: case Previous: case Next: chooseTab(action); break;
-	case Close: SendMessageW(owner(),WM_COMMAND,IDM_FILE_CLOSE,0); break;
+	case Close:
+		if (panelFocused()) panelClose(TabPtr(selectedPanelTab));
+		else SendMessageW(owner(),WM_COMMAND,IDM_FILE_CLOSE,0);
+		break;
 	}
 }
 
@@ -1169,10 +1241,11 @@ FuncItem commands[] = {
 	{L"New Local Terminal in Other View", []{ command([]{
 		if (const auto editor = otherEditor()) launch(profiles().defaultLocal(),editor);
 	}); }},
-	{L"Rename Current Terminal...", []{ command([]{ renameSession(active()); }); }},
+	{L"Rename Current Terminal...", []{ command([]{ renameSession(panelFocused() ? selectedPanelTab : active()); }); }},
 	{L"Switch to Another Terminal...", []{ command([]{ chooseTab(SwitchTab); }); }},
 	{L"Terminal Settings...", []{ command([]{ editSettings(false); }); }},
-	{L"SSH Configurations...", []{ command([]{ editSettings(true); }); }}
+	{L"SSH Configurations...", []{ command([]{ editSettings(true); }); }},
+	{L"Toggle Terminal Window", []{ command(togglePanel); }}
 };
 
 void updateTerminalMenu()
@@ -1188,8 +1261,9 @@ void updateTerminalMenu()
 		if (const auto id = commands[index]._cmdID)
 			EnableMenuItem(menu,static_cast<UINT>(id),MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
 	};
-	enable(renameCommandIndex,static_cast<bool>(active()));
-	enable(switchCommandIndex,liveTabs >= 2);
+	const bool bottom = panelFocused();
+	enable(renameCommandIndex,bottom || static_cast<bool>(active()));
+	enable(switchCommandIndex,bottom ? panelTabs.size() >= 2 : liveTabs >= 2);
 }
 
 void trackTerminalMenu(const SCNotification& notification)
@@ -1198,6 +1272,7 @@ void trackTerminalMenu(const SCNotification& notification)
 	switch (notification.nmhdr.code) {
 	case NPPN_READY:
 		attachProfiles(commands[profileCommandIndex]._cmdID);
+		command(restorePanelState);
 		[[fallthrough]];
 	case NPPN_BUFFERACTIVATED:
 		if (!changingTerminalPage) {
@@ -1253,6 +1328,69 @@ bool route(Tab& tab,UINT key,bool ctrl,bool alt,bool shift)
 	}
 	return false;
 }
+#include "TerminalPanel.h"
+
+// Saved identities contain profile IDs, titles and local launch directories.
+// Lengths allow punctuation in user titles. Never persist PTY output or commands.
+bool restoringPanel = false;
+void savePanelState()
+{
+	if (restoringPanel || stopping || quitting || !host) return;
+	wstring value;
+	if (!panelTabs.empty()) {
+		const auto it = std::find(panelTabs.begin(),panelTabs.end(),selectedPanelTab);
+		value = panelVisible() ? L"1" : L"0";
+		value += std::to_wstring(it==panelTabs.end() ? 0 : it-panelTabs.begin()) + L":";
+		for (const auto& tab : panelTabs) {
+			const auto identity = tab->saved.identity();
+			value += std::to_wstring(identity.size()) + L":" + identity;
+		}
+	}
+	SendMessageW(owner(),NPPM_SETBOTTOMPANELSESSION,0,reinterpret_cast<LPARAM>(value.c_str()));
+}
+
+void restorePanelState()
+{
+	if (!panelTabs.empty() || stopping || quitting) return;
+	const auto stored = reinterpret_cast<const wchar_t*>(SendMessageW(owner(),NPPM_GETBOTTOMPANELSESSION,0,0));
+	if (!stored || (*stored!=L'0' && *stored!=L'1')) return;
+	const wstring value(stored);
+	size_t pos = 1;
+	auto number = [&](size_t& n) {
+		const auto start = pos;
+		n = 0;
+		while (pos<value.size() && value[pos]>=L'0' && value[pos]<=L'9') {
+			const size_t digit = value[pos++]-L'0';
+			if (n>value.size()/10 || n*10+digit>value.size()) return false;
+			n = n*10+digit;
+		}
+		return pos>start && pos<value.size() && value[pos++]==L':';
+	};
+	size_t selected = 0;
+	if (!number(selected)) return;
+	std::vector<TabPtr> restored;
+	while (pos < value.size()) {
+		size_t length = 0;
+		if (!number(length) || !length || length>value.size()-pos) return;
+		auto tab = std::make_shared<Tab>();
+		tab->saved = Saved::parse(value.substr(pos,length));
+		if (tab->saved.profile.empty()) return;
+		tab->inPanel = true;
+		restored.push_back(tab);
+		pos += length;
+	}
+	if (selected>=restored.size()) return;
+	struct Restoring {
+		Restoring() { restoringPanel = true; }
+		~Restoring() { restoringPanel = false; }
+	} guard;
+	for (const auto& tab : restored) {
+		tabs.emplace_back(tab);
+		panelAdd(tab,false);
+	}
+	selectedPanelTab = restored[selected];
+	if (value.front()==L'1') panelSelect(selectedPanelTab,false);
+}
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID)
@@ -1265,7 +1403,7 @@ extern "C" __declspec(dllexport) BOOL __cdecl openDirectoryTerminal(UINT version
 {
 	if (version!=DOCUMENT_PAGE_API_VERSION || !host || quitting || stopping) return FALSE;
 	if (!directory || !*directory) {
-		command(toggleTerminal);
+		command([] { launch(profiles().defaultLocal()); });
 		return TRUE;
 	}
 
@@ -1286,10 +1424,7 @@ extern "C" __declspec(dllexport) BOOL __cdecl openDirectoryTerminal(UINT version
 		auto profile = profiles().defaultLocal();
 		if (profile.command.empty())
 			throw std::runtime_error("The default local terminal profile is unavailable.");
-		DocumentViewRequest bottom{DocumentViewOp::Bottom};
-		if (!documentView(bottom) || !bottom.editor)
-			throw std::runtime_error("Could not open the lower terminal group.");
-		if (!launch(std::move(profile),bottom.editor,std::move(path)))
+		if (!launch(std::move(profile),current.editor,std::move(path)))
 			throw std::runtime_error("Could not open the terminal tab.");
 	});
 	return TRUE;
@@ -1340,6 +1475,7 @@ extern "C" FuncItem* getFuncsArray(int* count)
 extern "C" void beNotified(SCNotification* notification)
 {
 	trackTerminalMenu(*notification);
+	if (notification->nmhdr.code==NPPN_WORDSTYLESUPDATED && panelVisible()) refreshVisibleTerminals();
 	if (notification->nmhdr.code==NPPN_BEFORESHUTDOWN) {
 		quitting=true;
 		savePendingZoom();
@@ -1351,6 +1487,7 @@ extern "C" void beNotified(SCNotification* notification)
 	} else if (notification->nmhdr.code==NPPN_SHUTDOWN && !stopping) {
 		savePendingZoom();
 		stopping=true;
+		panelShutdown();
 		if (profileSubmenu.handle) {
 			RemoveWindowSubclass(owner(),profileMenuProc,1);
 			profileSubmenu = {};

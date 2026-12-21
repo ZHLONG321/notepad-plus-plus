@@ -1736,7 +1736,7 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			}
 
 			SCNotification *notification = reinterpret_cast<SCNotification *>(lParam);
-			if (notification->nmhdr.code == TCN_TABDRAGOVER)
+			if (notification->nmhdr.code == TCN_TABDRAGOVER || notification->nmhdr.code == TCN_TABDRAGEND)
 				return notify(notification);
 
 			if (notification->nmhdr.code == SCN_UPDATEUI)
@@ -2247,6 +2247,30 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			_dockingManager.showDockableDlg(reinterpret_cast<HWND>(lParam), SW_HIDE);
 			return TRUE;
 		}
+
+		case NPPM_SHOWBOTTOMPANEL:
+			return _dockingManager.showBottomPanel(reinterpret_cast<HWND>(lParam), wParam != FALSE);
+
+		case NPPM_GETPAGEDIRECTORY:
+		{
+			if (!lParam || !wParam) return FALSE;
+			auto* output = reinterpret_cast<wchar_t*>(lParam);
+			*output = L'\0';
+			const auto directory = currentPageDirectory();
+			if (directory.empty() || directory.size() >= wParam) return FALSE;
+			std::copy_n(directory.c_str(), directory.size() + 1, output);
+			return TRUE;
+		}
+
+		case NPPM_GETBOTTOMPANELSESSION:
+		{
+			const auto& session = nppParam.getSession()._bottomPanel;
+			return session.empty() ? 0 : reinterpret_cast<LRESULT>(session.c_str());
+		}
+
+		case NPPM_SETBOTTOMPANELSESSION:
+			nppParam.setBottomPanelSession(reinterpret_cast<const wchar_t*>(lParam));
+			return TRUE;
 
 		case NPPM_DMMUPDATEDISPINFO:
 		{

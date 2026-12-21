@@ -15,10 +15,11 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
+#include <algorithm>
 #include <stdexcept>
 #include "DockingManager.h"
 #include "StartupTrace.h"
-#include "DockingSplitter.h"
+#include "NppDarkMode.h"
 #include "DockingCont.h"
 #include "Gripper.h"
 #include "Parameters.h"
@@ -167,6 +168,10 @@ void DockingManager::init(HINSTANCE hInst, HWND hWnd, Window ** ppWin)
 
 void DockingManager::destroy()
 {
+	_isInitialized = FALSE;
+	_bottomPanel = nullptr;
+	if (const HWND splitter = _bottomPanelSplitter.getHSelf())
+		::DestroyWindow(splitter);
 	::DestroyWindow(_hSelf);
 }
 
@@ -283,6 +288,23 @@ LRESULT DockingManager::runProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 		case DMM_MOVE_SPLITTER:
 		{
 			int offset = static_cast<int32_t>(wParam);
+			const HWND splitter = reinterpret_cast<HWND>(lParam);
+			if (_bottomPanel && splitter == _bottomPanelSplitter.getHSelf())
+			{
+				if (::GetCapture() == splitter && _bottomPanelAvailable > 1)
+				{
+					RECT panelRect{};
+					::GetClientRect(_bottomPanel, &panelRect);
+					const int height = (std::min)(_bottomPanelAvailable - 1,
+						(std::max)(1, static_cast<int>(panelRect.bottom) + offset));
+					if (height != panelRect.bottom)
+					{
+						_bottomPanelHeight = height;
+						resize();
+					}
+				}
+				return TRUE;
+			}
 
 			for (int iCont = 0; iCont < DOCKCONT_MAX; ++iCont)
 			{
@@ -388,6 +410,51 @@ LRESULT DockingManager::runProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 void DockingManager::resize()
 {
     reSizeTo(_rect);
+}
+
+bool DockingManager::showBottomPanel(HWND panel, bool show)
+{
+	if (!_isInitialized || !panel || ::GetParent(panel) != _hParent ||
+		!(::GetWindowLongPtrW(panel, GWL_STYLE) & WS_CHILD))
+		return false;
+	if (_bottomPanel && !::IsWindow(_bottomPanel))
+		_bottomPanel = nullptr;
+	if (_bottomPanel && _bottomPanel != panel)
+		return false;
+
+	if (show)
+	{
+		if (_bottomPanel == panel)
+			return true;
+		if (!_bottomPanelSplitter.getHSelf())
+		{
+			try
+			{
+				_bottomPanelSplitter.init(_hInst, _hParent, _hSelf, DMS_HORIZONTAL);
+			}
+			catch (const std::runtime_error&)
+			{
+				return false;
+			}
+			_bottomPanelSplitter.display(false);
+		}
+		if (const HWND tabs = ::FindWindowExW(panel, nullptr, WC_TABCONTROLW, nullptr))
+			NppDarkMode::subclassTabControl(tabs);
+		_bottomPanel = panel;
+	}
+	else
+	{
+		_bottomPanel = nullptr;
+		const HWND splitter = _bottomPanelSplitter.getHSelf();
+		if (splitter && ::GetCapture() == splitter)
+			::ReleaseCapture();
+		if (splitter)
+			_bottomPanelSplitter.display(false);
+		::SetWindowPos(panel, nullptr, 0, 0, 0, 0,
+			SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+	resize();
+	return true;
 }
 
 void DockingManager::reSizeTo(RECT & rc)
@@ -550,7 +617,34 @@ void DockingManager::reSizeTo(RECT & rc)
 					   SWP_NOZORDER | SWP_NOACTIVATE);
 		_vSplitter[CONT_LEFT]->display();
 	}
-	(*_ppMainWindow)->reSizeTo(_rcWork);
+	RECT editor = _rcWork;
+	if (_bottomPanel && !::IsWindow(_bottomPanel))
+	{
+		_bottomPanel = nullptr;
+		_bottomPanelSplitter.display(false);
+	}
+
+	if (!_bottomPanel)
+	{
+		(*_ppMainWindow)->reSizeTo(editor);
+		return;
+	}
+
+	_bottomPanelAvailable = static_cast<int>(editor.bottom) - SPLITTER_WIDTH;
+	const bool roomForPanel = editor.right > 0 && _bottomPanelAvailable > 1;
+	const int desiredHeight = _bottomPanelHeight ? _bottomPanelHeight : ::MulDiv(_bottomPanelAvailable, 32, 100);
+	const int height = roomForPanel ? (std::min)(_bottomPanelAvailable - 1, (std::max)(1, desiredHeight)) : 0;
+	if (roomForPanel)
+		editor.bottom -= height + SPLITTER_WIDTH;
+	(*_ppMainWindow)->reSizeTo(editor);
+
+	const int splitterTop = editor.top + (std::max)(0L, editor.bottom);
+	const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+	::SetWindowPos(_bottomPanelSplitter.getHSelf(), nullptr, editor.left, splitterTop,
+		(std::max)(0L, editor.right), SPLITTER_WIDTH,
+		flags | (roomForPanel ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+	::SetWindowPos(_bottomPanel, nullptr, editor.left, splitterTop + (roomForPanel ? SPLITTER_WIDTH : 0),
+		(std::max)(0L, editor.right), height, flags | SWP_SHOWWINDOW);
 }
 
 void DockingManager::createDockableDlg(tTbData data, int iCont, bool isVisible)

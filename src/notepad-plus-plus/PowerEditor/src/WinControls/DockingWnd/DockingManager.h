@@ -22,11 +22,10 @@
 #include "Window.h"
 #include "DockingCont.h"
 #include "SplitterContainer.h"
+#include "DockingSplitter.h"
 
 #define DSPC_CLASS_NAME TEXT("dockingManager")
 #define	CONT_MAP_MAX	50
-
-class DockingSplitter;
 
 class DockingManager : public Window
 {
@@ -82,11 +81,17 @@ public :
 	void setDockedContSize(int iCont, int iSize);
 	virtual void destroy();
 	void resize();
+	bool showBottomPanel(HWND panel, bool show);
+	HWND bottomPanel() const { return _bottomPanel; }
 
 private :
 	Window						**_ppWindow = nullptr;
 	RECT						_rcWork;
-	RECT						_rect;
+	RECT						_rect{};
+	HWND _bottomPanel = nullptr;
+	DockingSplitter _bottomPanelSplitter;
+	int _bottomPanelHeight = 0;
+	int _bottomPanelAvailable = 0;
 	Window						**_ppMainWindow = nullptr;
 	std::vector<HWND>			_vImageList;
 	HIMAGELIST					_hImageList = nullptr;

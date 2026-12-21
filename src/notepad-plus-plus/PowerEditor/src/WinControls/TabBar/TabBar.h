@@ -37,6 +37,7 @@
 #define TCN_MOUSELEAVING (TCN_FIRST - 14)
 #define TCN_MOUSEHOVERSWITCHING (TCN_FIRST - 15)
 #define TCN_TABDRAGOVER (TCN_FIRST - 16)
+#define TCN_TABDRAGEND (TCN_FIRST - 17)
 
 #define WM_TABSETSTYLE	(WM_APP + 0x024)
 
@@ -167,6 +168,7 @@ public :
 		_draggingPoint.y = 0;
 	};
 
+	static bool cancelTabDrag();
 	static void doOwnerDrawTab();
 	static void doVertical();
 	static void doMultiLine();
@@ -260,6 +262,7 @@ protected:
 
 	void drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode = false);
 	void draggingCursor(POINT screenPoint);
+	void finishTabDrag();
 
 	int getTabIndexAt(const POINT & p)
 	{
@@ -276,10 +279,8 @@ protected:
 
 	bool isPointInParentZone(POINT screenPoint) const
 	{
-        RECT parentZone;
-        ::GetWindowRect(_hParent, &parentZone);
-	    return (((screenPoint.x >= parentZone.left) && (screenPoint.x <= parentZone.right)) &&
-			    (screenPoint.y >= parentZone.top) && (screenPoint.y <= parentZone.bottom));
+		RECT parentZone{};
+		return ::GetWindowRect(_hParent, &parentZone) && ::PtInRect(&parentZone, screenPoint);
     }
 
 	LRESULT notify(int notifyCode, int tabIndex);

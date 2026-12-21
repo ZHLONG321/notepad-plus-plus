@@ -3887,16 +3887,19 @@ void Notepad_plus::dropFiles(HDROP hdrop)
 {
 	if (hdrop)
 	{
-		// Determinate in which view the file(s) is (are) dropped
-		POINT p;
-		::DragQueryPoint(hdrop, &p);
-		HWND hWin = ::ChildWindowFromPointEx(_pPublicInterface->getHSelf(), p, CWP_SKIPINVISIBLE);
-		if (!hWin) return;
-
-		if ((_subEditView.getHSelf() == hWin) || (_subDocTab.getHSelf() == hWin))
-			switchEditViewTo(SUB_VIEW);
-		else
-			switchEditViewTo(MAIN_VIEW);
+		// A drop on a group explicitly targets that group.
+		POINT p{};
+		int destinationView = -1;
+		if (::DragQueryPoint(hdrop, &p))
+		{
+			const HWND target = ::ChildWindowFromPointEx(_pPublicInterface->getHSelf(), p, CWP_SKIPINVISIBLE);
+			const int view = viewForWindow(target);
+			if (view >= 0 && viewVisible(view))
+			{
+				destinationView = view;
+				switchEditViewTo(view);
+			}
+		}
 
 		int filesDropped = ::DragQueryFile(hdrop, 0xffffffff, NULL, 0);
 
@@ -3932,7 +3935,7 @@ void Notepad_plus::dropFiles(HDROP hdrop)
 			{
 				TCHAR pathDropped[MAX_PATH];
 				::DragQueryFile(hdrop, i, pathDropped, MAX_PATH);
-				BufferID test = doOpen(pathDropped);
+				BufferID test = doOpen(pathDropped, false, false, -1, nullptr, {}, destinationView);
 				if (test != BUFFER_INVALID)
 					lastOpened = test;
 			}
@@ -5648,6 +5651,7 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includUntitledD
 {
 	for (int id : visibleViews()) editorForView(id).saveCurrentPos();
 	session._splitLayout = splitLayout();
+	session._bottomPanel = NppParameters::getInstance().getSession()._bottomPanel;
 	session._activeView = currentView();
 	session._activeMainIndex = _mainDocTab.getCurrentTabIndex();
 	session._activeSubIndex = _subDocTab.getCurrentTabIndex();
@@ -6452,10 +6456,6 @@ bool Notepad_plus::reloadLang()
 	if (_tabPopupMenu.isCreated())
 	{
 		_nativeLangSpeaker.changeLangTabContextMenu(_tabPopupMenu.getMenuHandle());
-	}
-	if (_tabPopupDropMenu.isCreated())
-	{
-		_nativeLangSpeaker.changeLangTabDrapContextMenu(_tabPopupDropMenu.getMenuHandle());
 	}
 	if (_fileSwitcherMultiFilePopupMenu.isCreated())
 	{

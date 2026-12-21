@@ -427,8 +427,49 @@ void TabBarPlus::trackMouseEvent(DWORD event2check)
 	TrackMouseEvent(&tme);
 }
 
+bool TabBarPlus::cancelTabDrag()
+{
+	const HWND capture = ::GetCapture();
+	HWND pending = nullptr;
+	for (HWND hwnd : _tabControls)
+	{
+		auto* tabs = reinterpret_cast<TabBarPlus*>(::GetWindowLongPtr(hwnd, GWLP_USERDATA));
+		if (!tabs || (!tabs->_isDragging && !tabs->_mightBeDragging))
+			continue;
+		pending = hwnd;
+		if (hwnd == capture)
+			break;
+	}
+	if (!pending)
+		return false;
+
+	::SendMessage(pending, WM_CANCELMODE, 0, 0);
+	return true;
+}
+
+void TabBarPlus::finishTabDrag()
+{
+	const bool wasDragging = _isDragging;
+	_mightBeDragging = false;
+	_isDragging = false;
+	_isDraggingInside = false;
+	_dragCount = 0;
+	_previousTabSwapped = -1;
+	_whichCloseClickDown = -1;
+
+	if (wasDragging)
+	{
+		::SetCursor(::LoadCursor(nullptr, IDC_ARROW));
+		notify(TCN_TABDRAGEND, -1);
+	}
+}
+
 LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam)
 {
+	const auto isTabWindow = [this, hwnd] {
+		return ::GetWindowLongPtr(hwnd, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this);
+	};
+
 	switch (Message)
 	{
 		// Custom window message to change tab control style on the fly
@@ -626,27 +667,28 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 		{
 			if (_mightBeDragging && !_isDragging)
 			{
-				// Grrr! Who has stolen focus and eaten the WM_LBUTTONUP?!
 				if (!(wParam & MK_LBUTTON))
-				{
-					_mightBeDragging = false;
-					_dragCount = 0;
-				}
+					finishTabDrag();
 				else if (++_dragCount > 2)
 				{
 					int tabSelected = static_cast<int32_t>(::SendMessage(_hSelf, TCM_GETCURSEL, 0, 0));
 
 					if (tabSelected >= 0)
 					{
-						_nSrcTab = _nTabDragged = tabSelected;
-						_isDragging = true;
-
-						// TLS_BUTTONS is already captured on Windows and will break on ::SetCapture
-						// However, this is not the case for WINE/ReactOS and must ::SetCapture
-						if (::GetCapture() != _hSelf)
-						{
+						// TCS_BUTTONS may already own capture. Keep the existing capture in that case.
+						if (::GetCapture() != hwnd)
 							::SetCapture(hwnd);
+						if (!isTabWindow())
+							return TRUE;
+
+						if (::GetCapture() == hwnd && _mightBeDragging)
+						{
+							_nSrcTab = _nTabDragged = tabSelected;
+							_mightBeDragging = false;
+							_isDragging = true;
 						}
+						else
+							finishTabDrag();
 					}
 				}
 			}
@@ -658,6 +700,8 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			if (_isDragging)
 			{
 				exchangeItemData(p);
+				if (!isTabWindow() || !_isDragging)
+					return TRUE;
 
 				// Use the captured event, even if the pointer has since moved.
 				_draggingPoint = p;
@@ -745,6 +789,9 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 		case WM_MOUSELEAVE:
 		{
+			if (_mightBeDragging && ::GetCapture() != hwnd)
+				finishTabDrag();
+
 			if (_isCloseHover)
 				InvalidateRect(hwnd, &_currentHoverTabRect, FALSE);
 
@@ -767,24 +814,26 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			int currentTabOn = getTabIndexAt(xPos, yPos);
 			if (_isDragging)
 			{
-				if (::GetCapture() == _hSelf)
+				if (::GetCapture() != hwnd)
 				{
-					::ReleaseCapture();
-				}
-				else
-				{
-					_isDragging = false;
+					finishTabDrag();
+					return TRUE;
 				}
 
 				_draggingPoint = {xPos,yPos};
 				::ClientToScreen(hwnd,&_draggingPoint);
+				// Clear the drag state before ReleaseCapture sends WM_CAPTURECHANGED.
+				finishTabDrag();
+				if (!isTabWindow() || ::GetCapture() != hwnd || !::ReleaseCapture() || !isTabWindow())
+					return TRUE;
+
 				notify(currentTabOn >= 0 ? TCN_TABDROPPED : TCN_TABDROPPEDOUTSIDE, currentTabOn);
 				return TRUE;
 			}
 
 			if (_drawTabCloseButton)
 			{
-				if ((_whichCloseClickDown == currentTabOn) && _closeButtonZone.isHit(xPos, yPos, _currentHoverTabRect, _isVertical))
+				if (currentTabOn >= 0 && _whichCloseClickDown == currentTabOn && _closeButtonZone.isHit(xPos, yPos, _currentHoverTabRect, _isVertical))
 				{
 					_whichCloseClickDown = -1;
 					notify(TCN_TABDELETE, currentTabOn);
@@ -810,17 +859,22 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 		case WM_NCDESTROY:
 			_tabControls.erase(std::remove(_tabControls.begin(), _tabControls.end(), hwnd), _tabControls.end());
+			finishTabDrag();
+			break;
+
+		case WM_CANCELMODE:
+			finishTabDrag();
+			if (::GetCapture() == hwnd)
+				::ReleaseCapture();
+			if (!isTabWindow())
+				return 0;
 			break;
 
 		case WM_CAPTURECHANGED :
-		{
-			if (_isDragging)
-			{
-				_isDragging = false;
-				return TRUE;
-			}
+			finishTabDrag();
+			if (!isTabWindow())
+				return 0;
 			break;
-		}
 
 		case WM_DRAWITEM :
 		{
@@ -830,7 +884,9 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 		case WM_KEYDOWN :
 		{
-			if (wParam == VK_LCONTROL)
+			if (wParam == VK_ESCAPE && (_isDragging || _mightBeDragging))
+				::SendMessage(hwnd, WM_CANCELMODE, 0, 0);
+			else if (wParam == VK_LCONTROL)
 				::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_PLUS_TAB)));
 			return TRUE;
 		}
@@ -1239,26 +1295,22 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 
 void TabBarPlus::draggingCursor(POINT screenPoint)
 {
-	HWND hWin = ::WindowFromPoint(screenPoint);
-	if (_hSelf == hWin)
-		::SetCursor(::LoadCursor(NULL, IDC_ARROW));
+	const HWND tab = _hSelf;
+	const bool canDrop = notify(TCN_TABDRAGOVER, -1) != 0;
+	if (::GetWindowLongPtr(tab, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this) || !_isDragging)
+		return;
+
+	const HWND target = ::WindowFromPoint(screenPoint);
+	if (target == tab || ::IsChild(tab, target))
+		::SetCursor(::LoadCursor(nullptr, IDC_ARROW));
+	else if (!isPointInParentZone(screenPoint))
+		::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_OUT_TAB)));
+	else if (!canDrop)
+		::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_INTERDIT_TAB)));
 	else
 	{
-		TCHAR className[256]{};
-		::GetClassName(hWin, className, 256);
-		const bool inParent = isPointInParentZone(screenPoint);
-		if (!lstrcmp(className, TEXT("Scintilla")) || !lstrcmp(className, WC_TABCONTROL) ||
-			(inParent && notify(TCN_TABDRAGOVER, -1)))
-		{
-			if (::GetKeyState(VK_LCONTROL) & 0x80000000)
-				::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_PLUS_TAB)));
-			else
-				::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_TAB)));
-		}
-		else if (inParent)
-			::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_INTERDIT_TAB)));
-		else // drag out of application
-			::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_DRAG_OUT_TAB)));
+		const bool clone = (::GetKeyState(VK_LCONTROL) & 0x80000000) != 0;
+		::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(clone ? IDC_DRAG_PLUS_TAB : IDC_DRAG_TAB)));
 	}
 }
 

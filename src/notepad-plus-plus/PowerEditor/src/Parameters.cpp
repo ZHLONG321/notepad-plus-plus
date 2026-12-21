@@ -2143,6 +2143,8 @@ bool NppParameters::getSessionFromXmlTree(TiXmlDocument *pSessionDoc, Session& s
 	TiXmlElement *actView = sessionRoot->ToElement();
 	const auto* layout = actView->Attribute(TEXT("splitLayout"));
 	session._splitLayout = layout ? layout : TEXT("");
+	const auto* panel = actView->Attribute(TEXT("bottomPanel"));
+	session._bottomPanel = panel ? panel : TEXT("");
 	int index = 0;
 	const TCHAR *str = actView->Attribute(TEXT("activeView"), &index);
 	if (str && index >= 0)
@@ -3315,6 +3317,9 @@ void NppParameters::writeSession(const Session & session, const TCHAR *fileName)
 			if (session._activeView >= 2)
 				sessionElement->SetAttribute(TEXT("activeGroup"), static_cast<int32_t>(session._activeView));
 		}
+		// Panel metadata belongs to the local startup session, never to exported files.
+		if (!fileName && !session._bottomPanel.empty())
+			sessionElement->SetAttribute(TEXT("bottomPanel"), session._bottomPanel.c_str());
 		const auto writeGroup = [&](TiXmlElement& element, const sessionFileInfo& entry)
 		{
 			if (!session._splitLayout.empty() && entry._group >= 0)

@@ -171,7 +171,7 @@ public:
 	//! \name File Operations
 	//@{
 	//The doXXX functions apply to a single buffer and dont need to worry about views, with the excpetion of doClose, since closing one view doesnt have to mean the document is gone
-	BufferID doOpen(const generic_string& fileName, bool isRecursive = false, bool isReadOnly = false, int encoding = -1, const TCHAR *backupFileName = NULL, FILETIME fileNameTimestamp = {});
+	BufferID doOpen(const generic_string& fileName, bool isRecursive = false, bool isReadOnly = false, int encoding = -1, const TCHAR *backupFileName = NULL, FILETIME fileNameTimestamp = {}, int destinationView = -1);
 	bool doReload(BufferID id, bool alert = true);
 	bool doSave(BufferID, const TCHAR * filename, bool isSaveCopy = false);
 	void doClose(BufferID, int whichOne, bool doDeleteBackup = false);
@@ -365,7 +365,11 @@ private:
 	void layoutGroups();
 	SplitterContainer* parentSplit(Window* child) const;
 	SplitterContainer* createSplit(Window* first,Window* second,bool vertical,int ratio);
-	void insertGroup(int view,Window* target,bool vertical,int ratio);
+	int fileOpenView();
+	void insertGroup(int view,Window* target,bool vertical,int ratio,bool before = false);
+	void splitTabAt(int target,bool vertical,bool before,bool clone);
+	bool tabDropAt(int source, POINT point, bool preview, bool clone);
+	void showTabDropPreview(const RECT* bounds);
 	void splitCurrentView(bool vertical);
 	void transferToView(int target,FileTransferMode mode);
 	void configureGroupEditor(ScintillaEditView& editor, int zoom);
@@ -373,9 +377,10 @@ private:
 	bool restoreSplitLayout(const Session& session);
 	LRESULT documentViewRequest(WPARAM wp,LPARAM lp);
 	bool openDirectoryTerminal(const std::wstring& directory);
+	std::wstring currentPageDirectory() const;
 
     ContextMenu _tabPopupMenu;
-	ContextMenu _tabPopupDropMenu;
+	HWND _tabDropPreview = nullptr;
 	ContextMenu _fileSwitcherMultiFilePopupMenu;
 
 	ToolBar	_toolBar;

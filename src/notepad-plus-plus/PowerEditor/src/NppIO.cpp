@@ -247,8 +247,14 @@ bool Notepad_plus::prepareStartupDocument(const TCHAR* commandLine, const CmdLin
 	return true;
 }
 
-BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, bool isReadOnly, int encoding, const TCHAR *backupFileName, FILETIME fileNameTimestamp)
+BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, bool isReadOnly, int encoding,
+	const TCHAR* backupFileName, FILETIME fileNameTimestamp, int destinationView)
 {
+	const auto openView = [this, destinationView]
+	{
+		return destinationView >= 0 && viewVisible(destinationView) ? destinationView : fileOpenView();
+	};
+
 	const rsize_t longFileNameBufferSize = MAX_PATH; // TODO stop using fixed-size buffer
 	if (fileName.size() >= longFileNameBufferSize - 1) // issue with all other sub-routines
 		return BUFFER_INVALID;
@@ -328,7 +334,7 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
             }
             notification.nmhdr.code = NPPN_FILEBEFOREOPEN;
             _pluginsManager.notify(&notification);
-            loadBufferIntoView(foundBufID, currentView());
+            loadBufferIntoView(foundBufID, destinationView >= 0 ? openView() : _startupDocumentView);
             notification.nmhdr.code = NPPN_FILEOPENED;
             _pluginsManager.notify(&notification);
         }
@@ -343,7 +349,7 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
 			const auto views = visibleViews();
 			const auto inTabs = [&](int view) { return tabsForView(view).getIndexByBuffer(foundBufID) >= 0; };
 			if (std::none_of(views.begin(), views.end(), inTabs))
-				loadBufferIntoView(foundBufID, currentView());
+				loadBufferIntoView(foundBufID, openView());
 		}
         if (_pTrayIco)
         {
@@ -499,7 +505,8 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
 
 
 		startupTrace("file.open.before.tab");
-        loadBufferIntoView(buffer, currentView());
+        const int view = openView();
+        loadBufferIntoView(buffer, view);
 		startupTrace("file.open.after.tab");
 
         if (_pTrayIco)
@@ -520,7 +527,7 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
         scnN.nmhdr.code = NPPN_FILEOPENED;
         _pluginsManager.notify(&scnN);
         if (_pDocumentListPanel)
-            _pDocumentListPanel->newItem(buf, currentView());
+            _pDocumentListPanel->newItem(buf, view);
     }
     else
     {
@@ -570,7 +577,7 @@ BufferID Notepad_plus::doOpen(const generic_string& fileName, bool isRecursive, 
             if (ok2Open)
             {
                 for (size_t i = 0 ; i < nbFiles2Open ; ++i)
-                    doOpen(fileNames[i]);
+                    doOpen(fileNames[i], false, false, -1, nullptr, {}, destinationView);
             }
         }
         else
@@ -1932,13 +1939,13 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 		if (PathFileExists(pFn))
 		{
 			if (isSnapshotMode && session._mainViewFiles[i]._backupFilePath != TEXT(""))
-				lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding, session._mainViewFiles[i]._backupFilePath.c_str(), session._mainViewFiles[i]._originalFileLastModifTimestamp);
+				lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding, session._mainViewFiles[i]._backupFilePath.c_str(), session._mainViewFiles[i]._originalFileLastModifTimestamp, MAIN_VIEW);
 			else
-				lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding);
+				lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding, nullptr, {}, MAIN_VIEW);
 		}
 		else if (isSnapshotMode && PathFileExists(session._mainViewFiles[i]._backupFilePath.c_str()))
 		{
-			lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding, session._mainViewFiles[i]._backupFilePath.c_str(), session._mainViewFiles[i]._originalFileLastModifTimestamp);
+			lastOpened = doOpen(pFn, false, false, session._mainViewFiles[i]._encoding, session._mainViewFiles[i]._backupFilePath.c_str(), session._mainViewFiles[i]._originalFileLastModifTimestamp, MAIN_VIEW);
 		}
 		else
 		{
@@ -2080,9 +2087,9 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 		if (PathFileExists(pFn))
 		{
 			if (isSnapshotMode && session._subViewFiles[k]._backupFilePath != TEXT(""))
-				lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding, session._subViewFiles[k]._backupFilePath.c_str(), session._subViewFiles[k]._originalFileLastModifTimestamp);
+				lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding, session._subViewFiles[k]._backupFilePath.c_str(), session._subViewFiles[k]._originalFileLastModifTimestamp, SUB_VIEW);
 			else
-				lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding);
+				lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding, nullptr, {}, SUB_VIEW);
 
 			//check if already open in main. If so, clone
 			if (_mainDocTab.getIndexByBuffer(lastOpened) != -1)
@@ -2092,7 +2099,7 @@ bool Notepad_plus::restoreSession(Session& session, bool isSnapshotMode, bool sh
 		}
 		else if (isSnapshotMode && PathFileExists(session._subViewFiles[k]._backupFilePath.c_str()))
 		{
-			lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding, session._subViewFiles[k]._backupFilePath.c_str(), session._subViewFiles[k]._originalFileLastModifTimestamp);
+			lastOpened = doOpen(pFn, false, false, session._subViewFiles[k]._encoding, session._subViewFiles[k]._backupFilePath.c_str(), session._subViewFiles[k]._originalFileLastModifTimestamp, SUB_VIEW);
 		}
 		else
 		{

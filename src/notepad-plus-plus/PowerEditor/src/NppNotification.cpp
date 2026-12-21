@@ -257,6 +257,10 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			break;
 		}
 
+		case TCN_TABDRAGEND:
+			showTabDropPreview(nullptr);
+			return TRUE;
+
 		case TCN_TABDRAGOVER:
 		case TCN_TABDROPPEDOUTSIDE:
 		case TCN_TABDROPPED:
@@ -268,60 +272,18 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				notifyDocTab->resetDraggingPoint();
 			if (dragOver || notification->nmhdr.code == TCN_TABDROPPEDOUTSIDE)
 			{
-				const HWND hWin = ::WindowFromPoint(p);
-				// The native group owns the drop area. A hosted page can cover its
-				// editor with multiple child windows or a transparent loading surface.
-				int targetView = -1;
-				bool overEditor = false;
-				POINT client = p;
-				const HWND frame = _pPublicInterface->getHSelf();
-				RECT frameRect{};
-				::ScreenToClient(frame,&client);
-				::GetClientRect(frame,&frameRect);
-				if (::PtInRect(&frameRect,client))
-				{
-					for (int view : visibleViews())
-					{
-						RECT area{};
-						const auto editor = editorForView(view).getHSelf();
-						const auto strip = tabsForView(view).getHSelf();
-						const bool body = ::GetWindowRect(editor,&area) && ::PtInRect(&area,p);
-						if (!body && !(::IsWindowVisible(strip) && ::GetWindowRect(strip,&area) && ::PtInRect(&area,p)))
-							continue;
-						targetView = view;
-						overEditor = view == sourceView && body;
-						break;
-					}
-				}
-				const bool overOtherView = targetView >= 0 && targetView != sourceView && viewVisible(targetView);
+				const bool isInCtrlStat = ::GetKeyState(VK_CONTROL) < 0;
 				if (dragOver)
-					return overEditor || overOtherView;
+					return tabDropAt(sourceView, p, true, isInCtrlStat);
 
 				if (currentView() != sourceView)
 					switchEditViewTo(sourceView);
-				const bool isInCtrlStat = ::GetKeyState(VK_LCONTROL) < 0;
-				if (overEditor)
+				if (currentView() != sourceView || notifyDocTab->getTabDraggedIndex() != notifyDocTab->getCurrentTabIndex())
+					return TRUE;
+				if (tabDropAt(sourceView, p, false, isInCtrlStat))
+					return TRUE;
 				{
-					if (!_tabPopupDropMenu.isCreated())
-					{
-						TCHAR goToView[32] = TEXT("Move to Other View");
-						TCHAR cloneToView[32] = TEXT("Clone to Other View");
-						vector<MenuItemUnit> itemUnitArray;
-						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_GOTO_ANOTHER_VIEW, goToView));
-						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, cloneToView));
-						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_RIGHT, TEXT("Split Right")));
-						itemUnitArray.push_back(MenuItemUnit(IDM_VIEW_SPLIT_DOWN, TEXT("Split Down")));
-						_tabPopupDropMenu.create(_pPublicInterface->getHSelf(), itemUnitArray, _mainMenuHandle);
-						_nativeLangSpeaker.changeLangTabDrapContextMenu(_tabPopupDropMenu.getMenuHandle());
-					}
-					_tabPopupDropMenu.display(p);
-				}
-				else if (overOtherView)
-				{
-					transferToView(targetView, isInCtrlStat ? TransferClone : TransferMove);
-				}
-				else
-				{
+					const HWND hWin = ::WindowFromPoint(p);
 					RECT nppZone;
 					::GetWindowRect(_pPublicInterface->getHSelf(), &nppZone);
 					bool isInNppZone = (((p.x >= nppZone.left) && (p.x <= nppZone.right)) && (p.y >= nppZone.top) && (p.y <= nppZone.bottom));

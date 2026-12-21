@@ -28,6 +28,19 @@ struct DocumentViewRequest {
 };
 using OpenDirectoryTerminal = BOOL (__cdecl *)(UINT version, const wchar_t* directory);
 
+// A plugin owns its child HWND. Show or hide it below the editor area
+// (wParam is BOOL, lParam is HWND). Show leaves focus with the caller.
+constexpr UINT NPPM_SHOWBOTTOMPANEL = WM_USER + 1283;
+// The host sends a borrowed MSG* in lParam before translating key accelerators.
+constexpr UINT NPPM_BOTTOMPANELKEY = WM_USER + 1284;
+// wParam is the buffer capacity in wchar_t and lParam is the output buffer.
+// Returns TRUE when the current page has a usable directory that fits.
+constexpr UINT NPPM_GETPAGEDIRECTORY = WM_USER + 1285;
+// Get returns a borrowed string or null. Set copies the string in lParam
+// (null clears it). Both calls use wParam = 0.
+constexpr UINT NPPM_GETBOTTOMPANELSESSION = WM_USER + 1286;
+constexpr UINT NPPM_SETBOTTOMPANELSESSION = WM_USER + 1287;
+
 struct PageSavedFile
 {
 	const wchar_t* path;

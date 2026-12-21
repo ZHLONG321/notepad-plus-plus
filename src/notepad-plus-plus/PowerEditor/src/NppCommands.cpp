@@ -70,21 +70,29 @@ bool Notepad_plus::openDirectoryTerminal(const std::wstring& directory)
 	return false;
 }
 
+std::wstring Notepad_plus::currentPageDirectory() const
+{
+	const auto buffer = _pEditView ? _pEditView->getCurrentBuffer() : nullptr;
+	if (!buffer) return {};
+
+	std::wstring directory;
+	if (const auto page = buffer->pageHandle().lock())
+		directory = page->containingDirectory(_pEditView->getHSelf());
+	else if (!buffer->isUntitled() && ::PathFileExistsW(buffer->getFullPathName()))
+	{
+		directory = buffer->getFullPathName();
+		if (!::PathRemoveFileSpecW(&directory[0])) return {};
+		directory.resize(wcslen(directory.c_str()));
+	}
+	if (directory.empty() || !::PathIsDirectoryW(directory.c_str())) return {};
+	return directory;
+}
+
 void Notepad_plus::command(int id)
 {
 	if (id == IDM_FILE_OPEN_CMD)
 	{
-		auto buffer = _pEditView->getCurrentBuffer();
-		std::wstring folder;
-		if (auto page = buffer->pageHandle().lock())
-			folder = page->containingDirectory(_pEditView->getHSelf());
-		else if (!buffer->isUntitled() && ::PathFileExistsW(buffer->getFullPathName()))
-		{
-			folder = buffer->getFullPathName();
-			if (!PathRemoveFileSpecW(&folder[0])) folder.clear();
-			else folder.resize(wcslen(folder.c_str()));
-		}
-		if (!folder.empty() && !PathIsDirectoryW(folder.c_str())) folder.clear();
+		const auto folder = currentPageDirectory();
 		if (openDirectoryTerminal(folder) || folder.empty()) return;
 		Command cmd(NppParameters::getInstance().getNppGUI()._commandLineInterpreter.c_str());
 		cmd.run(_pPublicInterface->getHSelf(),folder.c_str());
