@@ -12,6 +12,8 @@ namespace terminal
 struct PaneDiagnosticCounters;
 struct TerminalAppearance;
 
+enum class TabCommand { New, Close };
+
 struct ViewEvents
 {
     std::function<void(std::string)> input;
@@ -21,6 +23,9 @@ struct ViewEvents
     std::function<void()> drained;
     std::function<void()> focused;
     std::function<void()> failed;
+    std::function<void(int)> zoom;
+    std::function<std::wstring(TabCommand)> tabShortcut;
+    std::function<void(TabCommand)> tabCommand;
 };
 
 class TerminalView

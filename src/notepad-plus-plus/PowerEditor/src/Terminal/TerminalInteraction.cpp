@@ -1,5 +1,6 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "TerminalInteraction.h"
+#include "TerminalView.h"
 
 #include <imm.h>
 #include <windowsx.h>
@@ -155,6 +156,7 @@ struct TerminalInteraction::Impl
     TerminalScreen& screen;
     const bool copyOnSelect;
     const bool middlePaste;
+    const ViewEvents& events;
     int width = 1, height = 1, left = 0, top = 0;
     int viewRow = 0, wheel = 0;
     long long discarded;
@@ -172,8 +174,8 @@ struct TerminalInteraction::Impl
     HBRUSH searchBackground = nullptr, missingBackground = nullptr;
     HFONT font = nullptr;
 
-    Impl(HWND owner, TerminalScreen& terminal, bool autoCopy, bool middle) :
-        window(owner), screen(terminal), copyOnSelect(autoCopy), middlePaste(middle),
+    Impl(HWND owner, TerminalScreen& terminal, bool autoCopy, bool middle, const ViewEvents& callbacks) :
+        window(owner), screen(terminal), copyOnSelect(autoCopy), middlePaste(middle), events(callbacks),
         discarded(terminal.discarded()), alternate(terminal.alternate())
     {
         updateScroll();
@@ -262,7 +264,8 @@ struct TerminalInteraction::Impl
 
     Position glyph(POINT point, bool boundary) const
     {
-        const int row = std::clamp(firstRow() + (static_cast<int>(point.y) - top) / height, 0, (std::max)(0, totalRows() - 1));
+        const int visibleRow = std::clamp((static_cast<int>(point.y) - top) / height, 0, screen.rows() - 1);
+        const int row = firstRow() + visibleRow;
         int col = (point.x - left + (boundary ? width / 2 : 0)) / width;
         col = std::clamp(col, 0, boundary ? screen.cols() : (std::max)(0, screen.cols() - 1));
         if (col > 0 && col < screen.cols() && screen.cell(row, col).width == 0)
@@ -407,9 +410,11 @@ struct TerminalInteraction::Impl
     {
         RECT bounds{};
         GetClientRect(window, &bounds);
+        const auto visibleBottom = (std::min)(static_cast<long long>(bounds.bottom),
+            top + static_cast<long long>(screen.rows()) * height);
         if (point.y < top)
             scrollTo(firstRow() - 1);
-        else if (point.y >= bounds.bottom)
+        else if (point.y >= visibleBottom)
             scrollTo(firstRow() + 1);
         const auto current = glyph(point, true);
         if (rectangle)
@@ -446,18 +451,47 @@ struct TerminalInteraction::Impl
 
     void contextMenu(POINT point)
     {
+        const auto owner = GetWindowLongPtrW(window, GWLP_USERDATA);
+        if (!owner)
+            return;
+        const auto shortcut = events.tabShortcut;
+        const auto tabLabel = [&](std::wstring text, TabCommand action)
+        {
+            if (shortcut)
+            {
+                const auto keys = shortcut(action);
+                if (!keys.empty())
+                {
+                    text += L'\t';
+                    text += keys;
+                }
+            }
+            return text;
+        };
+        const auto newLabel = tabLabel(L"&New Tab", TabCommand::New);
+        const auto closeLabel = tabLabel(L"C&lose Tab", TabCommand::Close);
+
         const auto menu = CreatePopupMenu();
         if (!menu)
             return;
-        enum : UINT { copy = 1, pasteText, selectAll, findText };
+        enum : UINT { findText = 1, newTab, closeTab, copy, pasteText, selectAll, pageUp, pageDown, lineUp, lineDown };
+        const UINT tabFlags = MF_STRING | (events.tabCommand ? MF_ENABLED : MF_GRAYED);
+        const bool scrollable = !screen.alternate();
+        const UINT scrollFlags = MF_STRING | (scrollable ? MF_ENABLED : MF_GRAYED);
+        AppendMenuW(menu, MF_STRING, findText, L"&Find\tCtrl+F");
+        AppendMenuW(menu, tabFlags, newTab, newLabel.c_str());
+        AppendMenuW(menu, tabFlags, closeTab, closeLabel.c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (activeSelection() ? MF_ENABLED : MF_GRAYED), copy, L"&Copy\tCtrl+Shift+C");
-        AppendMenuW(menu, MF_STRING | (IsClipboardFormatAvailable(CF_UNICODETEXT) ? MF_ENABLED : MF_GRAYED),
-            pasteText, L"&Paste\tCtrl+Shift+V");
+        AppendMenuW(menu, MF_STRING, pasteText, L"&Paste\tCtrl+Shift+V");
         AppendMenuW(menu, MF_STRING, selectAll, L"Select &All");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, findText, L"&Find...\tCtrl+F");
+        AppendMenuW(menu, scrollFlags, pageUp, scrollable ? L"P&age Up\tShift+PgUp" : L"P&age Up");
+        AppendMenuW(menu, scrollFlags, pageDown, scrollable ? L"Page &Down\tShift+PgDn" : L"Page &Down");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, scrollFlags, lineUp, L"Line &Up");
+        AppendMenuW(menu, scrollFlags, lineDown, L"Line D&own");
 
-        const auto owner = GetWindowLongPtrW(window, GWLP_USERDATA);
         const auto command = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             point.x, point.y, window, nullptr);
         DestroyMenu(menu);
@@ -466,6 +500,14 @@ struct TerminalInteraction::Impl
             return;
         switch (command)
         {
+        case findText:
+            openSearch();
+            break;
+        case newTab:
+        case closeTab:
+            if (const auto callback = events.tabCommand)
+                callback(command == newTab ? TabCommand::New : TabCommand::Close);
+            return;
         case copy:
             copyText(window, selectedText());
             break;
@@ -477,8 +519,15 @@ struct TerminalInteraction::Impl
             selection = Selection{{0, 0}, {totalRows() - 1, screen.cols()}};
             repaint();
             break;
-        case findText:
-            openSearch();
+        case pageUp:
+        case pageDown:
+        case lineUp:
+        case lineDown:
+            if (!screen.alternate())
+            {
+                constexpr std::array<WPARAM, 4> scrollCommands{SB_PAGEUP, SB_PAGEDOWN, SB_LINEUP, SB_LINEDOWN};
+                SendMessageW(window, WM_VSCROLL, scrollCommands[command - pageUp], 0);
+            }
             break;
         }
     }
@@ -571,15 +620,16 @@ struct TerminalInteraction::Impl
             screen.button(button, press, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
             if (!reportedButtons && GetCapture() == window)
                 ReleaseCapture();
-            return true;
         }
-        if (button == 1 && press)
+        else if (button == 1 && press)
             startSelection(point, down(VK_SHIFT));
-        else if (button == 3 && !press && !selecting)
+
+        if (button == 3 && !press && !selecting)
         {
+            RECT client{};
             POINT location = point;
-            ClientToScreen(window, &location);
-            contextMenu(location);
+            if (GetClientRect(window, &client) && PtInRect(&client, point) && ClientToScreen(window, &location))
+                contextMenu(location);
         }
         return true;
     }
@@ -1087,8 +1137,9 @@ struct TerminalInteraction::Impl
     }
 };
 
-TerminalInteraction::TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste) :
-    _impl(std::make_unique<Impl>(window, screen, copyOnSelect, middlePaste))
+TerminalInteraction::TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste,
+    const ViewEvents& events) :
+    _impl(std::make_unique<Impl>(window, screen, copyOnSelect, middlePaste, events))
 {
 }
 

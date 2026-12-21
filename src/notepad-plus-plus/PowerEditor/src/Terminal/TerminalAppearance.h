@@ -10,7 +10,7 @@ struct TerminalAppearance
 {
     bool dark;
     std::wstring font;
-    int size100; // Terminal font size in hundredths, independent of editor zoom.
+    int size100; // Terminal font size in hundredths of a point, independent of editor zoom.
     COLORREF foreground;
     COLORREF background;
     BYTE quality;
@@ -18,5 +18,7 @@ struct TerminalAppearance
     bool italic;
     std::wstring fallback;
     bool ligatures = true;
+    int lineSpacing100 = 110;
+    int columnSpacing100 = 100;
 };
 }

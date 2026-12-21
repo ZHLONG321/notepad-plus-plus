@@ -4,10 +4,13 @@
 
 namespace terminal
 {
+struct ViewEvents;
+
 class TerminalInteraction
 {
 public:
-    TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste);
+    TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste,
+        const ViewEvents& events);
     ~TerminalInteraction();
     void layout(int cellWidth, int cellHeight, int left, int top, HFONT font, bool dark);
     void output(); // screen contents/size changed, synchronize scroll/selection

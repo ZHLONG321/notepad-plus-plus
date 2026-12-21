@@ -14,6 +14,8 @@ namespace terminal
 		std::wstring fallback;
 		int size100 = 1200;
 		bool ligatures = true;
+		int lineSpacing100 = 110;
+		int columnSpacing100 = 100;
 	};
 
 	struct Profile
@@ -38,6 +40,7 @@ namespace terminal
 		Profile defaultLocal() const;
 		std::optional<Profile> newSsh(HWND owner);
 		TerminalFontSettings fontSettings() const;
+		bool saveFontSize(int size100) const;
 		bool settings(HWND owner, bool ssh);
 
 	private:

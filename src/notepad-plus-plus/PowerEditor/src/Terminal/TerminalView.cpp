@@ -285,9 +285,11 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     int cellWidth = 1;
     int cellHeight = 1;
     int baseline = 1;
+    RECT grid{};
     bool ligatureRuns = false;
     int reportedCols = 0;
     int reportedRows = 0;
+    int zoomWheelDelta = 0;
     bool ssh;
     bool copyOnSelect;
     bool middlePaste;
@@ -371,6 +373,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             changeFocus(true);
             break;
         case WM_KILLFOCUS:
+            zoomWheelDelta = 0;
             changeFocus(false);
             break;
         case WM_DESTROY:
@@ -380,10 +383,24 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             hwnd = nullptr;
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             return DefWindowProcW(window, message, wp, lp);
+        case WM_MOUSEWHEEL:
+            if (!terminating && !failed && events.zoom && showing() &&
+                ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) || GetAsyncKeyState(VK_CONTROL) < 0))
+            {
+                zoomWheelDelta += GET_WHEEL_DELTA_WPARAM(wp);
+                const int steps = zoomWheelDelta / WHEEL_DELTA;
+                zoomWheelDelta %= WHEEL_DELTA;
+                if (steps)
+                {
+                    const auto callback = events.zoom;
+                    callback(steps);
+                }
+                return 0;
+            }
+            [[fallthrough]];
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN:
-        case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL:
         case WM_VSCROLL:
         case WM_IME_STARTCOMPOSITION:
@@ -462,8 +479,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         dpi = newDpi;
         destroyCaret();
         const auto face = appearance.font.empty() ? L"Consolas" : appearance.font.c_str();
-        // Like the IDE, size 12 means 12 logical pixels at 100% display scaling.
-        const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 9600));
+        // Convert the font size in hundredths of a Windows point to device pixels.
+        const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 7200));
         const auto create = [&](const wchar_t* name, unsigned style, int width = 0) {
             const bool bold = appearance.bold || (style & 1) != 0;
             const bool italic = appearance.italic || (style & 2) != 0;
@@ -472,12 +489,12 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                 DEFAULT_PITCH | FF_DONTCARE, name);
         };
 
-        cellWidth = 1;
-        baseline = 1;
+        int intrinsicWidth = 1;
+        int ascent = 1;
         int belowBaseline = 0;
         bool anyLigatures = false;
         const auto includeHeight = [&](const TEXTMETRICW& fontMetrics) {
-            baseline = (std::max)(baseline, static_cast<int>(fontMetrics.tmAscent));
+            ascent = (std::max)(ascent, static_cast<int>(fontMetrics.tmAscent));
             belowBaseline = (std::max)(belowBaseline,
                 static_cast<int>(fontMetrics.tmDescent + fontMetrics.tmExternalLeading));
         };
@@ -501,19 +518,20 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             TEXTMETRICW fontMetrics{};
             if (GetTextMetricsW(dc, &fontMetrics))
             {
-                cellWidth = (std::max)(cellWidth, static_cast<int>(fontMetrics.tmAveCharWidth));
+                intrinsicWidth = (std::max)(intrinsicWidth, static_cast<int>(fontMetrics.tmAveCharWidth));
                 includeHeight(fontMetrics);
             }
             std::array<ABCFLOAT, last - first + 1> widths{};
             if (GetCharABCWidthsFloatW(dc, first, last, widths.data()))
             {
                 for (const auto& width : widths)
-                    cellWidth = (std::max)(cellWidth,
+                    intrinsicWidth = (std::max)(intrinsicWidth,
                         static_cast<int>(std::ceil(width.abcfA + width.abcfB + width.abcfC)));
             }
             if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
         }
 
+        cellWidth = (std::max)(1, MulDiv(intrinsicWidth, appearance.columnSpacing100, 100));
         for (unsigned style = 0; style < fallbackFonts.size(); ++style)
         {
             auto& fallback = fallbackFonts[style];
@@ -530,7 +548,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             constexpr wchar_t sample = L'\u754c';
             SIZE sampleSize{};
             if (GetTextMetricsW(dc, &fontMetrics) && fallback.covers(sample) &&
-                GetTextExtentPoint32W(dc, &sample, 1, &sampleSize) && sampleSize.cx > 2 * cellWidth)
+                GetTextExtentPoint32W(dc, &sample, 1, &sampleSize) && sampleSize.cx > 2LL * cellWidth)
             {
                 const int width = (std::max)(1, MulDiv(static_cast<int>(fontMetrics.tmAveCharWidth),
                     2 * cellWidth, static_cast<int>(sampleSize.cx)));
@@ -553,17 +571,29 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             if (GetTextMetricsW(dc, &fontMetrics)) includeHeight(fontMetrics);
             if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
         }
-        cellHeight = baseline + belowBaseline;
+        const int intrinsicHeight = ascent + belowBaseline;
+        cellHeight = (std::max)(1, MulDiv(intrinsicHeight, appearance.lineSpacing100, 100));
+        baseline = ascent + (cellHeight - intrinsicHeight) / 2;
         ligatureRuns = anyLigatures;
         advances.fill(cellWidth);
         return true;
     }
 
-    std::pair<int, int> dimensions(RECT rc) const
+    RECT contentBounds(RECT client) const
+    {
+        const auto windowDpi = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+        const LONG padding = MulDiv(6, windowDpi, USER_DEFAULT_SCREEN_DPI);
+        const LONG horizontal = (std::min)(padding, (client.right - client.left) / 2);
+        const LONG vertical = (std::min)(padding, (client.bottom - client.top) / 2);
+        InflateRect(&client, -horizontal, -vertical);
+        return client;
+    }
+
+    std::pair<int, int> dimensions() const
     {
         constexpr int maxSize = (std::numeric_limits<SHORT>::max)();
-        return { std::clamp(static_cast<int>(rc.right) / cellWidth, 2, maxSize),
-            std::clamp(static_cast<int>(rc.bottom) / cellHeight, 1, maxSize) };
+        return { std::clamp(static_cast<int>(grid.right - grid.left) / cellWidth, 2, maxSize),
+            std::clamp(static_cast<int>(grid.bottom - grid.top) / cellHeight, 1, maxSize) };
     }
 
     void initialize()
@@ -572,12 +602,14 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         RECT rc{};
         if (!GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
         updateFonts();
+        grid = contentBounds(rc);
 
-        const auto [cols, rows] = dimensions(rc);
+        const auto [cols, rows] = dimensions();
         screen = std::make_unique<TerminalScreen>(cols, rows, appearance,
             [this](std::string bytes) { send(std::move(bytes)); });
-        interaction = std::make_unique<TerminalInteraction>(hwnd, *screen, copyOnSelect, middlePaste);
-        interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
+        interaction = std::make_unique<TerminalInteraction>(hwnd, *screen, copyOnSelect, middlePaste, events);
+        interaction->layout(cellWidth, cellHeight, static_cast<int>(grid.left), static_cast<int>(grid.top),
+            font(), appearance.dark);
         interaction->output();
         reportSize();
         if (terminating || failed) return;
@@ -605,10 +637,23 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             return;
         }
         const bool fontsChanged = updateFonts();
-        const auto [cols, rows] = dimensions(rc);
-        if (!fontsChanged && cols == screen->cols() && rows == screen->rows()) return;
+        const auto bounds = contentBounds(rc);
+        const bool boundsChanged = !EqualRect(&grid, &bounds);
+        const bool originChanged = grid.left != bounds.left || grid.top != bounds.top;
+        grid = bounds;
+        const auto [cols, rows] = dimensions();
+        if (!fontsChanged && !originChanged && cols == screen->cols() && rows == screen->rows())
+        {
+            if (boundsChanged)
+            {
+                updateCaret();
+                invalidate();
+            }
+            return;
+        }
         stopPrediction();
-        interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
+        interaction->layout(cellWidth, cellHeight, static_cast<int>(grid.left), static_cast<int>(grid.top),
+            font(), appearance.dark);
         {
             ScreenReply replyScope(replying);
             if (cols != screen->cols() || rows != screen->rows()) screen->resize(cols, rows);
@@ -687,12 +732,19 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             caretShown = false;
             return;
         }
-        if (!caretCreated) caretCreated = CreateCaret(hwnd, nullptr, cellWidth, cellHeight) != FALSE;
-        if (!caretCreated) return;
         const auto cursor = screen->cursor();
         const int col = std::clamp(static_cast<int>(cursor.x) + predictedCells(), 0, screen->cols() - 1);
         const int row = std::clamp(static_cast<int>(cursor.y), 0, screen->rows() - 1);
-        SetCaretPos(col * cellWidth, row * cellHeight);
+        const int x = static_cast<int>(grid.left) + col * cellWidth;
+        const int y = static_cast<int>(grid.top) + row * cellHeight;
+        if (x > grid.right - cellWidth || y > grid.bottom - cellHeight)
+        {
+            destroyCaret();
+            return;
+        }
+        if (!caretCreated) caretCreated = CreateCaret(hwnd, nullptr, cellWidth, cellHeight) != FALSE;
+        if (!caretCreated) return;
+        SetCaretPos(x, y);
         if (!caretShown) caretShown = ShowCaret(hwnd) != FALSE;
     }
 
@@ -701,6 +753,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         shown = visible;
         if (!shown)
         {
+            zoomWheelDelta = 0;
             stopPrediction();
             buffer.reset();
         }
@@ -711,6 +764,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     void changeTheme(const TerminalAppearance& settings)
     {
         const bool fontChanged = appearance.font != settings.font || appearance.size100 != settings.size100 ||
+            appearance.lineSpacing100 != settings.lineSpacing100 ||
+            appearance.columnSpacing100 != settings.columnSpacing100 ||
             appearance.fallback != settings.fallback || appearance.ligatures != settings.ligatures ||
             appearance.bold != settings.bold || appearance.italic != settings.italic ||
             appearance.quality != settings.quality;
@@ -728,7 +783,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         }
         else if (darkChanged && interaction)
         {
-            interaction->layout(cellWidth, cellHeight, 0, 0, font(), appearance.dark);
+            interaction->layout(cellWidth, cellHeight, static_cast<int>(grid.left), static_cast<int>(grid.top),
+                font(), appearance.dark);
         }
         invalidate();
     }
@@ -902,20 +958,21 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     void paintRow(HDC dc, int row, int y, const RECT& dirty) const
     {
+        const auto x = [this](int col) { return grid.left + col * cellWidth; };
         std::array<wchar_t, textRunCapacity> run{};
         UINT count = 0;
         int runStart = 0;
         PaintStyle runStyle{};
         const auto flush = [&] {
             if (!count) return;
-            drawText(dc, {runStart * cellWidth, y, (runStart + static_cast<int>(count)) * cellWidth,
+            drawText(dc, {x(runStart), y, x(runStart + static_cast<int>(count)),
                 y + cellHeight}, runStyle, run.data(), count, advances.data());
             count = 0;
         };
 
         const int cols = screen->cols();
-        int col = (std::max)(0, static_cast<int>(dirty.left) / cellWidth - 1);
-        int end = (std::min)(cols, static_cast<int>(dirty.right) / cellWidth + 1);
+        int col = (std::max)(0, static_cast<int>(dirty.left - grid.left) / cellWidth - 1);
+        int end = (std::min)(cols, static_cast<int>(dirty.right - grid.left) / cellWidth + 1);
         if (ligatureRuns)
         {
             // Start/end at the same columns on partial and full repaints so
@@ -964,7 +1021,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                     fallbackFonts[paint.font] : fallbackFonts[0];
                 const auto alternate = fallback.handle && !primary.covers(base) &&
                     fallback.covers(base) ? fallback.handle : nullptr;
-                drawText(dc, {col * cellWidth, y, (col + width) * cellWidth, y + cellHeight},
+                drawText(dc, {x(col), y, x(col + width), y + cellHeight},
                     paint, text, static_cast<UINT>(length), nullptr, alternate);
             }
             col += width;
@@ -994,11 +1051,15 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         VTermColor defaultBackground{};
         defaultBackground.type = VTERM_COLOR_DEFAULT_BG;
         fill(dc, dirty, screen->color(defaultBackground));
+        RECT gridDirty{};
+        if (!IntersectRect(&gridDirty, &dirty, &grid)) return;
+        if (IntersectClipRect(dc, gridDirty.left, gridDirty.top, gridDirty.right, gridDirty.bottom) == ERROR)
+            return;
         const int topRow = firstRow();
-        const int first = (std::max)(0, static_cast<int>(dirty.top) / cellHeight);
-        const int last = (std::min)(screen->rows(), static_cast<int>(dirty.bottom) / cellHeight + 1);
+        const int first = static_cast<int>(gridDirty.top - grid.top) / cellHeight;
+        const int last = (std::min)(screen->rows(), static_cast<int>(gridDirty.bottom - grid.top - 1) / cellHeight + 1);
         for (int row = first; row < last; ++row)
-            paintRow(dc, topRow + row, row * cellHeight, dirty);
+            paintRow(dc, topRow + row, static_cast<int>(grid.top) + row * cellHeight, gridDirty);
 
         if (ssh && focused && topRow == screen->history() && !prediction.text().empty())
         {
@@ -1016,8 +1077,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                     (GetBValue(paint.fg) + GetBValue(paint.bg)) / 2);
                 paint.underline = 0;
                 paint.strike = false;
-                drawText(dc, {col * cellWidth, cursor.y * cellHeight, (col + count) * cellWidth,
-                    (cursor.y + 1) * cellHeight}, paint, text.data(), static_cast<UINT>(count), advances.data());
+                const LONG x = grid.left + col * cellWidth;
+                const LONG y = grid.top + cursor.y * cellHeight;
+                drawText(dc, {x, y, x + count * cellWidth, y + cellHeight},
+                    paint, text.data(), static_cast<UINT>(count), advances.data());
             }
         }
         if (!focused && topRow == screen->history() && screen->cursorVisible())
@@ -1025,8 +1088,9 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             const auto cursor = screen->cursor();
             if (cursor.x >= 0 && cursor.x < screen->cols() && cursor.y >= 0 && cursor.y < screen->rows())
             {
-                RECT outline{cursor.x * cellWidth, cursor.y * cellHeight,
-                    (cursor.x + 1) * cellWidth, (cursor.y + 1) * cellHeight};
+                const LONG x = grid.left + cursor.x * cellWidth;
+                const LONG y = grid.top + cursor.y * cellHeight;
+                RECT outline{x, y, x + cellWidth, y + cellHeight};
                 VTermColor foreground{};
                 foreground.type = VTERM_COLOR_DEFAULT_FG;
                 SetDCBrushColor(dc, screen->color(foreground));
@@ -1049,10 +1113,17 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         RECT client{};
         if (!showing() || IsRectEmpty(&ps.rcPaint) || !GetClientRect(window, &client)) return;
 
-        const bool buffered = buffer.prepare(target, static_cast<int>(client.right), static_cast<int>(client.bottom));
-        const HDC render = buffered ? buffer.dc : target;
+        bool buffered = buffer.prepare(target, static_cast<int>(client.right), static_cast<int>(client.bottom));
+        HDC render = buffered ? buffer.dc : target;
+        int saved = SaveDC(render);
+        if (buffered && !saved)
         {
-            const int saved = SaveDC(render);
+            // Never leave the inset clip selected in the reusable back buffer.
+            buffered = false;
+            render = target;
+            saved = SaveDC(render);
+        }
+        {
             struct Restore
             {
                 HDC dc;

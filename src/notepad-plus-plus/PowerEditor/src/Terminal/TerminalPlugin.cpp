@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <climits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -77,7 +78,7 @@ TerminalAppearance editorAppearance(HWND editor)
 		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR,0,0)),
 		quality,inherit && SendMessageW(editor,SCI_STYLEGETBOLD,STYLE_DEFAULT,0)!=0,
 		inherit && SendMessageW(editor,SCI_STYLEGETITALIC,STYLE_DEFAULT,0)!=0,
-		font.fallback,font.ligatures};
+		font.fallback,font.ligatures,font.lineSpacing100,font.columnSpacing100};
 }
 
 const wstring& configPath()
@@ -334,6 +335,48 @@ struct Tab : std::enable_shared_from_this<Tab>
 	}
 };
 
+// Share one pending write across the two splits and all live sessions.
+HWND zoomTimerOwner = nullptr;
+int originalZoom = 0;
+constexpr UINT_PTR zoomTimer = 2;
+
+bool savePendingZoom()
+{
+	if (!zoomTimerOwner) return true;
+	KillTimer(std::exchange(zoomTimerOwner,nullptr),zoomTimer);
+	try {
+		const int size = terminalFont().size100;
+		if (size == originalZoom || profiles().saveFontSize(size)) return true;
+	} catch (const std::exception&) {}
+	MessageBoxW(owner(),L"The terminal font size changed for this session but could not be saved.",
+		L"Terminal",MB_ICONWARNING);
+	return false;
+}
+
+void refreshVisibleTerminals()
+{
+	// Tab::show applies the latest appearance when a hidden pane becomes visible.
+	const auto pages = tabs;
+	for (const auto& ref : pages)
+		if (auto tab = ref.lock())
+			for (auto& pane : tab->panes)
+				if (IsWindowVisible(pane->window)) pane->applyAppearance();
+}
+
+void zoomTerminals(HWND receiver,int steps)
+{
+	if (!receiver || !steps || quitting || stopping) return;
+	auto& size = terminalFont().size100;
+	const auto next = static_cast<int>(std::clamp(size + 100LL * steps,100LL,static_cast<long long>(INT_MAX)));
+	if (next == size) return;
+	if (!zoomTimerOwner) originalZoom = size;
+	size = next;
+	if (zoomTimerOwner && zoomTimerOwner != receiver) KillTimer(zoomTimerOwner,zoomTimer);
+	zoomTimerOwner = receiver;
+	if (!SetTimer(receiver,zoomTimer,350,nullptr)) savePendingZoom();
+	refreshVisibleTerminals();
+}
+
 enum Action : UINT { NewTab = 100, SwitchTab, Next, Previous, Close };
 constexpr PageShortcutEntry localKeys[] = {
 	{NewTab,L"New Session (Terminal)",{TRUE,FALSE,TRUE,'T'}},
@@ -348,6 +391,10 @@ void runAction(UINT action);
 
 LRESULT CALLBACK Tab::dispatch(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data)
 {
+	if (hwnd == zoomTimerOwner && (msg == WM_DESTROY || (msg == WM_TIMER && wp == zoomTimer))) {
+		savePendingZoom();
+		if (msg == WM_TIMER) return 0;
+	}
 	const bool retry = msg == WM_TIMER && wp == closeRetryTimer;
 	if (!stopping && (msg == outputMessage || msg == actionMessage || msg == terminalExitMessage || retry)) {
 		auto tab = reinterpret_cast<Tab*>(data)->weak_from_this().lock();
@@ -388,6 +435,23 @@ void Pane::initialize()
 	ViewEvents events;
 	events.input = [this](std::string bytes) {
 		if (auto session = tab.lock(); session && session->pty) session->pty->input(std::move(bytes));
+	};
+	events.zoom = [ref = tab](int steps) {
+		if (auto session = ref.lock()) command([&]{ zoomTerminals(session->receiver,steps); });
+	};
+	events.tabShortcut = [](TabCommand command) -> wstring {
+		const UINT id = command == TabCommand::New ? NewTab : Close;
+		const auto label = host->shortcuts->getLabel;
+		const UINT length = label(PageShortcutLocal,shortcutsGroup,id,nullptr,0);
+		if (length < 2) return {};
+		wstring result(length,L'\0');
+		if (label(PageShortcutLocal,shortcutsGroup,id,result.data(),length)!=length) return {};
+		result.resize(length-1);
+		return result;
+	};
+	events.tabCommand = [ref = tab](TabCommand action) {
+		if (auto session = ref.lock(); session && session->token && session->receiver)
+			PostMessageW(session->receiver,actionMessage,action==TabCommand::New ? NewTab : Close,0);
 	};
 	events.resize = [this](int c,int r) {
 		cols = c; rows = r;
@@ -698,12 +762,9 @@ struct Popup
 
 void editSettings(bool ssh)
 {
-	if (!profiles().settings(owner(),ssh)) return;
+	if (!savePendingZoom() || !profiles().settings(owner(),ssh)) return;
 	terminalFont() = profiles().fontSettings();
-	const auto pages = tabs;
-	for (const auto& ref : pages)
-		if (auto tab = ref.lock())
-			for (auto& pane : tab->panes) pane->applyAppearance();
+	refreshVisibleTerminals();
 }
 
 void newSsh()
@@ -1085,12 +1146,14 @@ extern "C" void beNotified(SCNotification* notification)
 	trackTerminalMenu(*notification);
 	if (notification->nmhdr.code==NPPN_BEFORESHUTDOWN) {
 		quitting=true;
+		savePendingZoom();
 	} else if (notification->nmhdr.code==NPPN_CANCELSHUTDOWN && !stopping) {
 		quitting=false;
 		for (auto& ref : tabs) {
 			if (auto tab=ref.lock(); tab && tab->receiver) PostMessageW(tab->receiver,outputMessage,0,0);
 		}
 	} else if (notification->nmhdr.code==NPPN_SHUTDOWN && !stopping) {
+		savePendingZoom();
 		stopping=true;
 		if (profileSubmenu.handle) {
 			RemoveWindowSubclass(owner(),profileMenuProc,1);

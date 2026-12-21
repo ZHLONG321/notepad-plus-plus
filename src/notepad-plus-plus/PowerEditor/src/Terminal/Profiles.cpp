@@ -44,12 +44,17 @@ namespace terminal
 			bool middlePaste = false;
 		};
 
+		constexpr int minSpacing100 = 60;
+		constexpr int maxSpacing100 = 300;
+
 		struct FontPreferences
 		{
 			std::optional<std::wstring> font;
 			std::optional<std::wstring> fallback;
 			int size100 = TerminalFontSettings{}.size100;
 			bool ligatures = true;
+			int lineSpacing100 = TerminalFontSettings{}.lineSpacing100;
+			int columnSpacing100 = TerminalFontSettings{}.columnSpacing100;
 		};
 
 		struct Settings
@@ -543,6 +548,19 @@ namespace terminal
 						result.fonts.size100 = size100;
 				}
 				result.fonts.ligatures = attribute(*appearance, L"ligatures") != L"no";
+				const auto spacing = [&](const wchar_t* name, int fallback)
+				{
+					const auto text = attribute(*appearance, name);
+					if (!text.empty() && validDecimal(text, maxSpacing100, false))
+					{
+						const int value = std::stoi(text);
+						if (value >= minSpacing100)
+							return value;
+					}
+					return fallback;
+				};
+				result.fonts.lineSpacing100 = spacing(L"lineSpacing100", result.fonts.lineSpacing100);
+				result.fonts.columnSpacing100 = spacing(L"columnSpacing100", result.fonts.columnSpacing100);
 			}
 			for (auto* node = root->FirstChildElement(L"SSH"); node; node = node->NextSiblingElement(L"SSH"))
 			{
@@ -591,8 +609,9 @@ namespace terminal
 				env->SetAttribute(L"entry", entry.c_str());
 			}
 			const auto& fonts = settings.fonts;
-			const int defaultSize = TerminalFontSettings{}.size100;
-			if (fonts.font || fonts.fallback || fonts.size100 != defaultSize || !fonts.ligatures)
+			const TerminalFontSettings defaults;
+			if (fonts.font || fonts.fallback || fonts.size100 != defaults.size100 || !fonts.ligatures ||
+				fonts.lineSpacing100 != defaults.lineSpacing100 || fonts.columnSpacing100 != defaults.columnSpacing100)
 			{
 				auto* appearance = new TiXmlElement(L"Appearance");
 				root->LinkEndChild(appearance);
@@ -600,10 +619,14 @@ namespace terminal
 					appearance->SetAttribute(L"font", fonts.font->c_str());
 				if (fonts.fallback)
 					appearance->SetAttribute(L"fallback", fonts.fallback->c_str());
-				if (fonts.size100 != defaultSize)
+				if (fonts.size100 != defaults.size100)
 					appearance->SetAttribute(L"size100", fonts.size100);
 				if (!fonts.ligatures)
 					appearance->SetAttribute(L"ligatures", L"no");
+				if (fonts.lineSpacing100 != defaults.lineSpacing100)
+					appearance->SetAttribute(L"lineSpacing100", fonts.lineSpacing100);
+				if (fonts.columnSpacing100 != defaults.columnSpacing100)
+					appearance->SetAttribute(L"columnSpacing100", fonts.columnSpacing100);
 			}
 			for (const auto& entry : settings.ssh)
 			{
@@ -742,10 +765,10 @@ namespace terminal
 			return entries;
 		}
 
-		std::wstring fontSizeText(int size100)
+		std::wstring hundredthsText(int value)
 		{
-			auto text = std::to_wstring(size100 / 100);
-			const int fraction = size100 % 100;
+			auto text = std::to_wstring(value / 100);
+			const int fraction = value % 100;
 			if (fraction)
 			{
 				text += L'.';
@@ -756,25 +779,27 @@ namespace terminal
 			return text;
 		}
 
-		std::optional<int> parseFontSize(const std::wstring& text)
+		std::optional<int> parseHundredths(const std::wstring& text, int minimum, int maximum)
 		{
 			const auto separator = text.find_first_of(L".,");
 			const auto whole = text.substr(0, separator);
-			if (whole.empty() || !validDecimal(whole, INT_MAX / 100, false))
+			if (!validDecimal(whole, INT_MAX / 100, true))
 				return std::nullopt;
 
-			int size100 = std::stoi(whole) * 100;
+			int value = whole.empty() ? 0 : std::stoi(whole) * 100;
 			if (separator != text.npos)
 			{
 				const auto fraction = text.substr(separator + 1);
 				if (fraction.empty() || fraction.size() > 2 || !validDecimal(fraction, 99, true))
 					return std::nullopt;
 				const int hundredths = std::stoi(fraction) * (fraction.size() == 1 ? 10 : 1);
-				if (size100 > INT_MAX - hundredths)
+				if (value > INT_MAX - hundredths)
 					return std::nullopt;
-				size100 += hundredths;
+				value += hundredths;
 			}
-			return size100;
+			if (value < minimum || value > maximum)
+				return std::nullopt;
+			return value;
 		}
 
 		void showFontChoices(HWND window, int id, const std::vector<std::wstring>& fonts,
@@ -881,8 +906,10 @@ namespace terminal
 					automatic.font.empty() ? L"Notepad++ font" : automatic.font, L"Use Notepad++ font");
 				showFontChoices(window, IDC_TERM_FALLBACK_FONT, faces, dialog.fonts.fallback,
 					automatic.fallback.empty() ? L"none" : automatic.fallback, L"None");
-				SetDlgItemTextW(window, IDC_TERM_FONT_SIZE, fontSizeText(dialog.fonts.size100).c_str());
+				SetDlgItemTextW(window, IDC_TERM_FONT_SIZE, hundredthsText(dialog.fonts.size100).c_str());
 				CheckDlgButton(window, IDC_TERM_LIGATURES, dialog.fonts.ligatures ? BST_CHECKED : BST_UNCHECKED);
+				SetDlgItemTextW(window, IDC_TERM_LINE_SPACING, hundredthsText(dialog.fonts.lineSpacing100).c_str());
+				SetDlgItemTextW(window, IDC_TERM_COLUMN_SPACING, hundredthsText(dialog.fonts.columnSpacing100).c_str());
 				return TRUE;
 			}
 			if (msg != WM_COMMAND)
@@ -959,7 +986,7 @@ namespace terminal
 				message(window, L"Choose a font and a fallback setting from the lists.");
 				return TRUE;
 			}
-			const auto size100 = parseFontSize(trim(controlText(window, IDC_TERM_FONT_SIZE)));
+			const auto size100 = parseHundredths(trim(controlText(window, IDC_TERM_FONT_SIZE)), 100, INT_MAX);
 			if (!size100)
 			{
 				message(window, L"Enter a font size of at least 1 with up to two decimal places.");
@@ -968,6 +995,22 @@ namespace terminal
 			}
 			fonts.size100 = *size100;
 			fonts.ligatures = IsDlgButtonChecked(window, IDC_TERM_LIGATURES) == BST_CHECKED;
+			const auto readSpacing = [&](int id)
+			{
+				return parseHundredths(trim(controlText(window, id)), minSpacing100, maxSpacing100);
+			};
+			const auto lineSpacing = readSpacing(IDC_TERM_LINE_SPACING);
+			const auto columnSpacing = readSpacing(IDC_TERM_COLUMN_SPACING);
+			if (!lineSpacing || !columnSpacing)
+			{
+				message(window, !lineSpacing
+					? L"Enter line spacing from 0.6 to 3 with up to two decimal places."
+					: L"Enter column spacing from 0.6 to 3 with up to two decimal places.");
+				SetFocus(GetDlgItem(window, !lineSpacing ? IDC_TERM_LINE_SPACING : IDC_TERM_COLUMN_SPACING));
+				return TRUE;
+			}
+			fonts.lineSpacing100 = *lineSpacing;
+			fonts.columnSpacing100 = *columnSpacing;
 			const auto& previous = dialog->values;
 			const bool localChanged = std::tie(edited.shell, edited.executable, edited.arguments, edited.directory,
 				edited.environment, edited.closeOnExit, edited.copyOnSelect, edited.middlePaste) !=
@@ -977,7 +1020,10 @@ namespace terminal
 			const bool fallbackChanged = fonts.fallback != dialog->fonts.fallback;
 			const bool sizeChanged = fonts.size100 != dialog->fonts.size100;
 			const bool ligaturesChanged = fonts.ligatures != dialog->fonts.ligatures;
-			if (!localChanged && !fontChanged && !fallbackChanged && !sizeChanged && !ligaturesChanged)
+			const bool lineSpacingChanged = fonts.lineSpacing100 != dialog->fonts.lineSpacing100;
+			const bool columnSpacingChanged = fonts.columnSpacing100 != dialog->fonts.columnSpacing100;
+			if (!localChanged && !fontChanged && !fallbackChanged && !sizeChanged && !ligaturesChanged &&
+				!lineSpacingChanged && !columnSpacingChanged)
 			{
 				EndDialog(window, IDCANCEL);
 				return TRUE;
@@ -989,6 +1035,8 @@ namespace terminal
 				if (fallbackChanged) settings.fonts.fallback = fonts.fallback;
 				if (sizeChanged) settings.fonts.size100 = fonts.size100;
 				if (ligaturesChanged) settings.fonts.ligatures = fonts.ligatures;
+				if (lineSpacingChanged) settings.fonts.lineSpacing100 = fonts.lineSpacing100;
+				if (columnSpacingChanged) settings.fonts.columnSpacing100 = fonts.columnSpacing100;
 				return true;
 			}))
 			{
@@ -1529,7 +1577,20 @@ namespace terminal
 			result.fallback = *fonts.fallback;
 		result.size100 = fonts.size100;
 		result.ligatures = fonts.ligatures;
+		result.lineSpacing100 = fonts.lineSpacing100;
+		result.columnSpacing100 = fonts.columnSpacing100;
 		return result;
+	}
+
+	bool Profiles::saveFontSize(int size100) const
+	{
+		if (size100 < 100)
+			return false;
+		return update(_file, [size100](Settings& settings)
+		{
+			settings.fonts.size100 = size100;
+			return true;
+		});
 	}
 
 	bool Profiles::settings(HWND owner, bool ssh)
