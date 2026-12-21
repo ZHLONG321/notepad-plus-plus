@@ -35,6 +35,7 @@ public:
     bool alternate() const;
     bool mouseEnabled() const;
     bool cursorVisible() const;
+    bool concealed() const;
     // Incrementing generation and low bit indicating OSC 133/633 prompt end.
     unsigned long long promptMarker() const;
     POINT cursor() const; // x column and y live row, zero-based

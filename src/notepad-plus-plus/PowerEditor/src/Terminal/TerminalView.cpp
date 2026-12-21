@@ -27,7 +27,7 @@ constexpr UINT initializeMessage = WM_APP + 1;
 constexpr UINT outputMessage = WM_APP + 2;
 constexpr UINT_PTR predictionTimer = 1;
 constexpr UINT_PTR outputTimer = 2;
-constexpr UINT predictionTimeout = 1200;
+constexpr UINT predictionTimeout = 1500;
 constexpr ULONGLONG paintInterval = 16;
 
 void fill(HDC dc, const RECT& bounds, COLORREF color)
@@ -257,10 +257,10 @@ struct ScreenReply
 
 struct TerminalView::State : std::enable_shared_from_this<State>
 {
-    State(const TerminalAppearance& settings, bool sshSession, bool copy, bool paste, ViewEvents callbacks,
+    State(const TerminalAppearance& settings, bool copy, bool paste, ViewEvents callbacks,
         std::shared_ptr<PaneDiagnosticCounters> counters) :
         events(std::move(callbacks)), diagnostics(std::move(counters)), appearance(settings),
-        ssh(sshSession), copyOnSelect(copy), middlePaste(paste) {}
+        copyOnSelect(copy), middlePaste(paste) {}
 
     ~State()
     {
@@ -290,7 +290,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     int reportedCols = 0;
     int reportedRows = 0;
     int zoomWheelDelta = 0;
-    bool ssh;
+    bool typeaheadEnabled = true;
     bool copyOnSelect;
     bool middlePaste;
     bool shown = true;
@@ -716,12 +716,6 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         return std::clamp(interaction->firstRow(), 0, screen->history());
     }
 
-    int predictedCells() const
-    {
-        // The predictor accepts only single-cell ASCII input.
-        return static_cast<int>(prediction.text().size());
-    }
-
     void updateCaret()
     {
         if (terminating || !focused || !showing() || !ready || !screen || !interaction || failed ||
@@ -733,7 +727,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             return;
         }
         const auto cursor = screen->cursor();
-        const int col = std::clamp(static_cast<int>(cursor.x) + predictedCells(), 0, screen->cols() - 1);
+        const int col = std::clamp(prediction.visible() ? prediction.cursorColumn() : static_cast<int>(cursor.x),
+            0, screen->cols() - 1);
         const int row = std::clamp(static_cast<int>(cursor.y), 0, screen->rows() - 1);
         const int x = static_cast<int>(grid.left) + col * cellWidth;
         const int y = static_cast<int>(grid.top) + row * cellHeight;
@@ -794,17 +789,34 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         if (showing()) InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    void repaintInputLine()
+    {
+        updateCaret();
+        if (!hwnd || !screen || !showing()) return;
+        const LONG top = grid.top + screen->cursor().y * cellHeight;
+        const RECT row{grid.left, top, grid.right, top + cellHeight};
+        InvalidateRect(hwnd, &row, FALSE);
+    }
+
     void stopPrediction()
     {
-        if (hwnd) KillTimer(hwnd, predictionTimer);
-        if (!ssh) return;
-        const bool changed = !prediction.text().empty();
+        if (hwnd && prediction.pending()) KillTimer(hwnd, predictionTimer);
+        const bool changed = prediction.visible();
         prediction.stop();
-        if (changed)
+        if (changed) repaintInputLine();
+    }
+
+    // The timeout is measured from the first outstanding key or the last
+    // received output. More keystrokes alone must not prolong a stale preview.
+    void syncPredictionTimer(bool wasPending, bool receivedOutput)
+    {
+        if (!prediction.pending())
         {
-            updateCaret();
-            invalidate();
+            if (wasPending) KillTimer(hwnd, predictionTimer);
         }
+        else if ((!wasPending || receivedOutput) &&
+            !SetTimer(hwnd, predictionTimer, predictionTimeout, nullptr))
+            prediction.stop();
     }
 
     void send(std::string bytes)
@@ -821,20 +833,24 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             diagnostics->inputBytes.add(static_cast<LONG64>(bytes.size()));
             diagnostics->lastInputTick.tick();
         }
-        if (ssh && showing() && focused && !processing && queued.empty() &&
+        if (typeaheadEnabled && showing() && focused && !processing && queued.empty() &&
             interaction && !screen->alternate() && firstRow() == screen->history())
         {
-            prediction.input(*screen, bytes);
-            if (prediction.pending())
+            const bool wasVisible = prediction.visible();
+            const bool wasPending = prediction.pending();
+            try
             {
-                if (!SetTimer(hwnd, predictionTimer, predictionTimeout, nullptr)) prediction.stop();
+                prediction.input(*screen, bytes);
             }
-            else
-                KillTimer(hwnd, predictionTimer);
-            updateCaret();
-            invalidate();
+            catch (...)
+            {
+                // A speculative display failure must never consume a keystroke.
+                prediction.stop();
+            }
+            syncPredictionTimer(wasPending, false);
+            if (wasVisible || prediction.visible()) repaintInputLine();
         }
-        else
+        else if (typeaheadEnabled)
             stopPrediction();
 
         if (const auto callback = events.input) callback(std::move(bytes));
@@ -874,12 +890,18 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             screen->write(bytes);
         }
         if (terminating || failed || !hwnd) return;
-        if (ssh)
+        if (typeaheadEnabled)
         {
-            if (screen->alternate())
-                stopPrediction();
-            else
+            const bool wasPending = prediction.pending();
+            try
+            {
                 prediction.output(*screen);
+            }
+            catch (...)
+            {
+                prediction.stop();
+            }
+            syncPredictionTimer(wasPending, true);
         }
 
         interaction->output();
@@ -956,7 +978,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         }
     }
 
-    void paintRow(HDC dc, int row, int y, const RECT& dirty) const
+    void paintRow(HDC dc, int row, int y, const RECT& dirty, bool preview) const
     {
         const auto x = [this](int col) { return grid.left + col * cellWidth; };
         std::array<wchar_t, textRunCapacity> run{};
@@ -983,7 +1005,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         while (col < end)
         {
             if (ligatureRuns && col % textRunCapacity == 0) flush();
-            const auto cell = screen->cell(row, col);
+            auto cell = screen->cell(row, col);
+            if (preview) prediction.apply(col, cell);
             if (!cell.width)
             {
                 flush();
@@ -1058,31 +1081,13 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         const int topRow = firstRow();
         const int first = static_cast<int>(gridDirty.top - grid.top) / cellHeight;
         const int last = (std::min)(screen->rows(), static_cast<int>(gridDirty.bottom - grid.top - 1) / cellHeight + 1);
+        // Paint the preview through the regular renderer. Selection, copy,
+        // scrollback and the terminal model only ever read confirmed cells.
+        const int previewRow = focused && topRow == screen->history() && prediction.visible()
+            ? static_cast<int>(screen->cursor().y) : -1;
         for (int row = first; row < last; ++row)
-            paintRow(dc, topRow + row, static_cast<int>(grid.top) + row * cellHeight, gridDirty);
+            paintRow(dc, topRow + row, static_cast<int>(grid.top) + row * cellHeight, gridDirty, row == previewRow);
 
-        if (ssh && focused && topRow == screen->history() && !prediction.text().empty())
-        {
-            const auto cursor = screen->cursor();
-            const int col = static_cast<int>(cursor.x);
-            if (col >= 0 && col < screen->cols() && cursor.y >= 0 && cursor.y < screen->rows())
-            {
-                const auto text = prediction.text();
-                const int count = (std::min)({static_cast<int>(text.size()), screen->cols() - col,
-                    static_cast<int>(advances.size())});
-                const auto cell = screen->cell(topRow + static_cast<int>(cursor.y), col);
-                auto paint = style(cell, false);
-                paint.fg = RGB((GetRValue(paint.fg) + GetRValue(paint.bg)) / 2,
-                    (GetGValue(paint.fg) + GetGValue(paint.bg)) / 2,
-                    (GetBValue(paint.fg) + GetBValue(paint.bg)) / 2);
-                paint.underline = 0;
-                paint.strike = false;
-                const LONG x = grid.left + col * cellWidth;
-                const LONG y = grid.top + cursor.y * cellHeight;
-                drawText(dc, {x, y, x + count * cellWidth, y + cellHeight},
-                    paint, text.data(), static_cast<UINT>(count), advances.data());
-            }
-        }
         if (!focused && topRow == screen->history() && screen->cursorVisible())
         {
             const auto cursor = screen->cursor();
@@ -1189,9 +1194,9 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     }
 };
 
-TerminalView::TerminalView(HWND parent, const TerminalAppearance& appearance, bool ssh, bool copyOnSelect,
+TerminalView::TerminalView(HWND parent, const TerminalAppearance& appearance, bool copyOnSelect,
     bool middlePaste, ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics) :
-    _state(std::make_shared<State>(appearance, ssh, copyOnSelect, middlePaste,
+    _state(std::make_shared<State>(appearance, copyOnSelect, middlePaste,
         std::move(events), std::move(diagnostics)))
 {
     _state->create(parent);
@@ -1230,6 +1235,16 @@ void TerminalView::theme(const TerminalAppearance& appearance)
     {
         state->fail();
     }
+}
+
+void TerminalView::setTypeahead(bool enabled, int latencyThresholdMs)
+{
+    const auto state = _state;
+    if (!enabled) state->stopPrediction();
+    state->typeaheadEnabled = enabled;
+    const bool wasVisible = state->prediction.visible();
+    state->prediction.configure(latencyThresholdMs);
+    if (wasVisible || state->prediction.visible()) state->repaintInputLine();
 }
 
 void TerminalView::write(std::string_view utf8)

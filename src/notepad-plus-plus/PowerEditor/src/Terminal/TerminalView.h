@@ -31,7 +31,7 @@ struct ViewEvents
 class TerminalView
 {
 public:
-    TerminalView(HWND parent, const TerminalAppearance& appearance, bool ssh, bool copyOnSelect, bool middlePaste,
+    TerminalView(HWND parent, const TerminalAppearance& appearance, bool copyOnSelect, bool middlePaste,
         ViewEvents events, std::shared_ptr<PaneDiagnosticCounters> diagnostics);
     ~TerminalView();
 
@@ -42,6 +42,7 @@ public:
     void focus();
     void visible(bool show);
     void theme(const TerminalAppearance& appearance);
+    void setTypeahead(bool enabled, int latencyThresholdMs);
     void write(std::string_view utf8);
     bool translate(MSG& message);
 

@@ -71,10 +71,10 @@ Profiles profiles();
 
 // Load once on the first terminal and again only when settings are saved.
 // Keep the editor face dynamic for users who choose the inherited font.
-TerminalFontSettings& terminalFont()
+TerminalViewSettings& terminalSettings()
 {
-	static TerminalFontSettings font = profiles().fontSettings();
-	return font;
+	static TerminalViewSettings settings = profiles().viewSettings();
+	return settings;
 }
 
 wstring editorFace(HWND editor)
@@ -92,7 +92,7 @@ wstring editorFace(HWND editor)
 
 TerminalAppearance editorAppearance(HWND editor)
 {
-	const auto& font = terminalFont();
+	const auto& font = terminalSettings().font;
 	const bool inherit = font.font.empty();
 	BYTE quality = DEFAULT_QUALITY;
 	switch (SendMessageW(editor,SCI_GETFONTQUALITY,0,0)) {
@@ -434,7 +434,7 @@ bool savePendingZoom()
 	if (!zoomTimerOwner) return true;
 	KillTimer(std::exchange(zoomTimerOwner,nullptr),zoomTimer);
 	try {
-		const int size = terminalFont().size100;
+		const int size = terminalSettings().font.size100;
 		if (size == originalZoom || profiles().saveFontSize(size)) return true;
 	} catch (const std::exception&) {}
 	MessageBoxW(owner(),L"The terminal font size changed for this session but could not be saved.",
@@ -455,7 +455,7 @@ void refreshVisibleTerminals()
 void zoomTerminals(HWND receiver,int steps)
 {
 	if (!receiver || !steps || quitting || stopping) return;
-	auto& size = terminalFont().size100;
+	auto& size = terminalSettings().font.size100;
 	const auto next = static_cast<int>(std::clamp(size + 100LL * steps,100LL,static_cast<long long>(INT_MAX)));
 	if (next == size) return;
 	if (!zoomTimerOwner) originalZoom = size;
@@ -582,8 +582,10 @@ void Pane::initialize()
 		}
 		if (this == primary) session->pty->input(std::move(bytes));
 	};
-	view = std::make_unique<TerminalView>(window,appearance,p->profile->ssh,
+	view = std::make_unique<TerminalView>(window,appearance,
 		p->profile->copyOnSelect,p->profile->middlePaste,std::move(events),diagnostics);
+	const auto& typeahead = terminalSettings().typeahead;
+	view->setTypeahead(typeahead.enabled,typeahead.latencyThresholdMs);
 	layout();
 	ShowWindow(view->window(),SW_SHOWNA);
 	view->visible(IsWindowVisible(window)!=FALSE);
@@ -742,7 +744,7 @@ void* restore(HWND editor,const wchar_t* type,const wchar_t* identity,const Page
 
 void togglePanel()
 {
-	if (panelVisible()) panelHide();
+	if (panelFocused()) panelHide();
 	else if (selectedPanelTab) panelSelect(selectedPanelTab);
 	else launch(profiles().defaultLocal(),nullptr,pageDirectory(),true);
 }
@@ -938,7 +940,17 @@ struct Popup
 void editSettings(bool ssh)
 {
 	if (!savePendingZoom() || !profiles().settings(owner(),ssh)) return;
-	terminalFont() = profiles().fontSettings();
+	auto& settings = terminalSettings();
+	const auto previous = settings.typeahead;
+	settings = profiles().viewSettings();
+	const auto typeahead = settings.typeahead;
+	if (previous.enabled != typeahead.enabled || previous.latencyThresholdMs != typeahead.latencyThresholdMs) {
+		const auto pages = tabs;
+		for (const auto& ref : pages)
+			if (auto tab = ref.lock())
+				for (auto& pane : tab->panes)
+					if (pane->view) pane->view->setTypeahead(typeahead.enabled,typeahead.latencyThresholdMs);
+	}
 	refreshVisibleTerminals();
 }
 

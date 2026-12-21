@@ -62,6 +62,7 @@ namespace terminal
 			LocalSettings local;
 			std::vector<SshSettings> ssh;
 			FontPreferences fonts;
+			TerminalTypeaheadSettings typeahead;
 		};
 
 		struct Shell
@@ -562,6 +563,13 @@ namespace terminal
 				result.fonts.lineSpacing100 = spacing(L"lineSpacing100", result.fonts.lineSpacing100);
 				result.fonts.columnSpacing100 = spacing(L"columnSpacing100", result.fonts.columnSpacing100);
 			}
+			if (const auto* typeahead = root->FirstChildElement(L"Typeahead"))
+			{
+				result.typeahead.enabled = attribute(*typeahead, L"enabled") != L"no";
+				const auto latency = attribute(*typeahead, L"latencyThresholdMs");
+				if (!latency.empty() && validDecimal(latency, INT_MAX, true))
+					result.typeahead.latencyThresholdMs = std::stoi(latency);
+			}
 			for (auto* node = root->FirstChildElement(L"SSH"); node; node = node->NextSiblingElement(L"SSH"))
 			{
 				const auto auth = attribute(*node, L"authentication");
@@ -627,6 +635,16 @@ namespace terminal
 					appearance->SetAttribute(L"lineSpacing100", fonts.lineSpacing100);
 				if (fonts.columnSpacing100 != defaults.columnSpacing100)
 					appearance->SetAttribute(L"columnSpacing100", fonts.columnSpacing100);
+			}
+			const TerminalTypeaheadSettings defaultTypeahead;
+			if (!settings.typeahead.enabled || settings.typeahead.latencyThresholdMs != defaultTypeahead.latencyThresholdMs)
+			{
+				auto* typeahead = new TiXmlElement(L"Typeahead");
+				root->LinkEndChild(typeahead);
+				if (!settings.typeahead.enabled)
+					typeahead->SetAttribute(L"enabled", L"no");
+				if (settings.typeahead.latencyThresholdMs != defaultTypeahead.latencyThresholdMs)
+					typeahead->SetAttribute(L"latencyThresholdMs", settings.typeahead.latencyThresholdMs);
 			}
 			for (const auto& entry : settings.ssh)
 			{
@@ -857,6 +875,7 @@ namespace terminal
 			std::wstring file;
 			LocalSettings values;
 			FontPreferences fonts;
+			TerminalTypeaheadSettings typeahead;
 			std::vector<Shell> shells;
 			std::vector<std::wstring> arguments;
 			int selected = -1;
@@ -910,6 +929,8 @@ namespace terminal
 				CheckDlgButton(window, IDC_TERM_LIGATURES, dialog.fonts.ligatures ? BST_CHECKED : BST_UNCHECKED);
 				SetDlgItemTextW(window, IDC_TERM_LINE_SPACING, hundredthsText(dialog.fonts.lineSpacing100).c_str());
 				SetDlgItemTextW(window, IDC_TERM_COLUMN_SPACING, hundredthsText(dialog.fonts.columnSpacing100).c_str());
+				CheckDlgButton(window, IDC_TERM_TYPEAHEAD_ENABLED, dialog.typeahead.enabled ? BST_CHECKED : BST_UNCHECKED);
+				SetDlgItemInt(window, IDC_TERM_TYPEAHEAD_LATENCY, dialog.typeahead.latencyThresholdMs, FALSE);
 				return TRUE;
 			}
 			if (msg != WM_COMMAND)
@@ -1011,6 +1032,15 @@ namespace terminal
 			}
 			fonts.lineSpacing100 = *lineSpacing;
 			fonts.columnSpacing100 = *columnSpacing;
+			const auto latency = trim(controlText(window, IDC_TERM_TYPEAHEAD_LATENCY));
+			if (latency.empty() || !validDecimal(latency, INT_MAX, true))
+			{
+				message(window, L"Enter the Typeahead latency threshold as a nonnegative whole number of milliseconds.");
+				SetFocus(GetDlgItem(window, IDC_TERM_TYPEAHEAD_LATENCY));
+				return TRUE;
+			}
+			const TerminalTypeaheadSettings typeahead{
+				IsDlgButtonChecked(window, IDC_TERM_TYPEAHEAD_ENABLED) == BST_CHECKED, std::stoi(latency)};
 			const auto& previous = dialog->values;
 			const bool localChanged = std::tie(edited.shell, edited.executable, edited.arguments, edited.directory,
 				edited.environment, edited.closeOnExit, edited.copyOnSelect, edited.middlePaste) !=
@@ -1022,8 +1052,10 @@ namespace terminal
 			const bool ligaturesChanged = fonts.ligatures != dialog->fonts.ligatures;
 			const bool lineSpacingChanged = fonts.lineSpacing100 != dialog->fonts.lineSpacing100;
 			const bool columnSpacingChanged = fonts.columnSpacing100 != dialog->fonts.columnSpacing100;
+			const bool typeaheadEnabledChanged = typeahead.enabled != dialog->typeahead.enabled;
+			const bool typeaheadLatencyChanged = typeahead.latencyThresholdMs != dialog->typeahead.latencyThresholdMs;
 			if (!localChanged && !fontChanged && !fallbackChanged && !sizeChanged && !ligaturesChanged &&
-				!lineSpacingChanged && !columnSpacingChanged)
+				!lineSpacingChanged && !columnSpacingChanged && !typeaheadEnabledChanged && !typeaheadLatencyChanged)
 			{
 				EndDialog(window, IDCANCEL);
 				return TRUE;
@@ -1037,6 +1069,8 @@ namespace terminal
 				if (ligaturesChanged) settings.fonts.ligatures = fonts.ligatures;
 				if (lineSpacingChanged) settings.fonts.lineSpacing100 = fonts.lineSpacing100;
 				if (columnSpacingChanged) settings.fonts.columnSpacing100 = fonts.columnSpacing100;
+				if (typeaheadEnabledChanged) settings.typeahead.enabled = typeahead.enabled;
+				if (typeaheadLatencyChanged) settings.typeahead.latencyThresholdMs = typeahead.latencyThresholdMs;
 				return true;
 			}))
 			{
@@ -1563,23 +1597,23 @@ namespace terminal
 		return sshProfile(value, data.local);
 	}
 
-	TerminalFontSettings Profiles::fontSettings() const
+	TerminalViewSettings Profiles::viewSettings() const
 	{
 		Settings data;
 		load(_file, data);
 		const auto& fonts = data.fonts;
-		TerminalFontSettings result;
+		TerminalFontSettings appearance;
 		if (!fonts.font || !fonts.fallback)
-			result = automaticFonts();
+			appearance = automaticFonts();
 		if (fonts.font)
-			result.font = *fonts.font;
+			appearance.font = *fonts.font;
 		if (fonts.fallback)
-			result.fallback = *fonts.fallback;
-		result.size100 = fonts.size100;
-		result.ligatures = fonts.ligatures;
-		result.lineSpacing100 = fonts.lineSpacing100;
-		result.columnSpacing100 = fonts.columnSpacing100;
-		return result;
+			appearance.fallback = *fonts.fallback;
+		appearance.size100 = fonts.size100;
+		appearance.ligatures = fonts.ligatures;
+		appearance.lineSpacing100 = fonts.lineSpacing100;
+		appearance.columnSpacing100 = fonts.columnSpacing100;
+		return {std::move(appearance), data.typeahead};
 	}
 
 	bool Profiles::saveFontSize(int size100) const
@@ -1612,7 +1646,7 @@ namespace terminal
 		{
 			auto shells = detectedShells();
 			shells.push_back({L"local.custom", L"Custom Shell", {}, {}});
-			LocalDialog dialog{_file, std::move(data.local), std::move(data.fonts), std::move(shells), {}};
+			LocalDialog dialog{_file, std::move(data.local), std::move(data.fonts), data.typeahead, std::move(shells), {}};
 			result = DialogBoxParamW(_module, MAKEINTRESOURCEW(IDD_TERMINAL_LOCAL_SETTINGS),
 				owner, localProc, reinterpret_cast<LPARAM>(&dialog));
 		}

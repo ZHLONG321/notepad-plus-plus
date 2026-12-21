@@ -329,6 +329,12 @@ bool TerminalScreen::cursorVisible() const
     return _impl->cursorVisible;
 }
 
+bool TerminalScreen::concealed() const
+{
+    VTermValue value{};
+    return vterm_state_get_penattr(_impl->state, VTERM_ATTR_CONCEAL, &value) && value.boolean;
+}
+
 unsigned long long TerminalScreen::promptMarker() const
 {
     return _impl->promptMarker;
