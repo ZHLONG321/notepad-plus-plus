@@ -41,6 +41,14 @@ constexpr UINT NPPM_GETPAGEDIRECTORY = WM_USER + 1285;
 constexpr UINT NPPM_GETBOTTOMPANELSESSION = WM_USER + 1286;
 constexpr UINT NPPM_SETBOTTOMPANELSESSION = WM_USER + 1287;
 
+// Pass the plugin panel HWND in lParam, wParam = 0. Returns a native child
+// tab strip, or null on failure. The panel owns its items and forwards
+// WM_DRAWITEM for this strip to the returned HWND.
+constexpr UINT NPPM_CREATEPANELTABBAR = WM_USER + 1288;
+// Sent synchronously to the panel. wParam = item index, lParam = strip HWND.
+// The panel decides whether to close the item and updates the strip itself.
+constexpr UINT NPPM_PANELTABCLOSE = WM_USER + 1289;
+
 // Optional UI-thread exports for a plugin's non-document switcher group.
 // enumerateSwitcherItems emits borrowed titles in display order, without
 // showing a window. IDs are nonzero, stable for the item's lifetime and

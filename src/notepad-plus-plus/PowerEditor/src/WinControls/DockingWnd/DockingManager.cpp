@@ -438,7 +438,9 @@ bool DockingManager::showBottomPanel(HWND panel, bool show)
 			}
 			_bottomPanelSplitter.display(false);
 		}
-		if (const HWND tabs = ::FindWindowExW(panel, nullptr, WC_TABCONTROLW, nullptr))
+		// Owner-drawn strips already paint their theme and close buttons.
+		const HWND tabs = ::FindWindowExW(panel, nullptr, WC_TABCONTROLW, nullptr);
+		if (tabs && !(::GetWindowLongPtrW(tabs, GWL_STYLE) & TCS_OWNERDRAWFIXED))
 			NppDarkMode::subclassTabControl(tabs);
 		_bottomPanel = panel;
 	}

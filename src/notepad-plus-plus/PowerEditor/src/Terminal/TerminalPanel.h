@@ -79,11 +79,22 @@ TabPtr panelTabAt(int index)
 
 bool setPanelTabLabel(int index,const TabPtr& tab,bool insert)
 {
+	const auto& title = tab->saved.title;
+	wstring label;
+	label.reserve(title.size());
+	// TabBarPlus removes the first ampersand from each run.
+	for (size_t i = 0; i < title.size(); ++i) {
+		if (title[i] == L'&' && (i == 0 || title[i-1] != L'&')) label += L'&';
+		label += title[i];
+	}
 	TCITEMW item{};
 	item.mask = TCIF_TEXT;
-	item.pszText = const_cast<wchar_t*>(tab->saved.title.c_str());
-	if (insert)
+	item.pszText = label.data();
+	if (insert) {
+		item.mask |= TCIF_IMAGE;
+		item.iImage = -1;
 		return SendMessageW(bottomTerminalStrip,TCM_INSERTITEMW,index,reinterpret_cast<LPARAM>(&item)) == index;
+	}
 	return SendMessageW(bottomTerminalStrip,TCM_SETITEMW,index,reinterpret_cast<LPARAM>(&item)) != FALSE;
 }
 
@@ -123,6 +134,20 @@ LRESULT CALLBACK terminalPanelProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_P
 		FillRect(dc,&paint.rcPaint,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 		EndPaint(hwnd,&paint);
 		return 0;
+	}
+	case WM_DRAWITEM: {
+		const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+		if (item && item->CtlType == ODT_TAB && item->hwndItem && item->hwndItem == bottomTerminalStrip)
+			return SendMessageW(bottomTerminalStrip,WM_DRAWITEM,wp,lp);
+		break;
+	}
+	case NPPM_PANELTABCLOSE: {
+		if (!panelVisible() || stopping || quitting || reinterpret_cast<HWND>(lp) != bottomTerminalStrip ||
+			wp >= panelTabs.size())
+			return FALSE;
+		const auto tab = panelTabs[wp];
+		command([&]{ panelClose(tab); });
+		return TRUE;
 	}
 	case WM_NOTIFY: {
 		const auto* notice = reinterpret_cast<const NMHDR*>(lp);
@@ -222,9 +247,6 @@ LRESULT CALLBACK terminalPanelStripProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,U
 			command([&]{ showPanelTabMenu(hwnd,local); });
 		}
 		return 0;
-	case WM_MBUTTONUP:
-		command([&]{ panelClose(panelTabAt(hitPanelTab(hwnd,point))); });
-		return 0;
 	case WM_NCDESTROY:
 		if (hwnd == bottomTerminalStrip) bottomTerminalStrip = nullptr;
 		RemoveWindowSubclass(hwnd,terminalPanelStripProc,1);
@@ -244,16 +266,14 @@ void createTerminalPanel()
 	}
 
 	bottomTerminalWindow = panel;
-	const HWND strip = CreateWindowExW(0,WC_TABCONTROLW,L"Terminal sessions",
-		WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | TCS_TABS | TCS_SINGLELINE,
-		0,0,0,0,panel,nullptr,module,nullptr);
-	if (!strip || !SetWindowSubclass(strip,terminalPanelStripProc,1,0)) {
+	const auto strip = reinterpret_cast<HWND>(SendMessageW(owner(),NPPM_CREATEPANELTABBAR,0,
+		reinterpret_cast<LPARAM>(panel)));
+	if (!strip || GetParent(strip) != panel || !SetWindowSubclass(strip,terminalPanelStripProc,1,0)) {
 		DestroyWindow(panel);
 		throw std::runtime_error("Cannot create the terminal tab strip.");
 	}
 
 	bottomTerminalStrip = strip;
-	SendMessageW(strip,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),FALSE);
 	for (size_t i = 0; i < panelTabs.size(); ++i) {
 		if (!setPanelTabLabel(static_cast<int>(i),panelTabs[i],true)) {
 			DestroyWindow(panel);

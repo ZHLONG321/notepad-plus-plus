@@ -135,6 +135,8 @@ class TabBarPlus : public TabBar
 {
 public :
 	TabBarPlus() = default;
+	static HWND createPanelStrip(HINSTANCE instance, HWND parent);
+
 	enum tabColourIndex {
 		activeText, activeFocusedTop, activeUnfocusedTop, inactiveText, inactiveBg
 	};
@@ -225,7 +227,7 @@ protected:
 	POINT _draggingPoint; // coordinate of Screen
 	WNDPROC _tabBarDefaultProc = nullptr;
 
-	RECT _currentHoverTabRect;
+	RECT _currentHoverTabRect{};
 	int _currentHoverTabItem = -1; // -1 : no mouse on any tab
 
 	CloseButtonZone _closeButtonZone;
@@ -236,9 +238,7 @@ protected:
 
 	LRESULT runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam);
 
-	static LRESULT CALLBACK TabBarPlus_Proc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam) {
-		return (((TabBarPlus *)(::GetWindowLongPtr(hwnd, GWLP_USERDATA)))->runProc(hwnd, Message, wParam, lParam));
-	};
+	static LRESULT CALLBACK TabBarPlus_Proc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam);
 	void setActiveTab(int tabIndex);
 	void exchangeTabItemData(int oldTab, int newTab);
 	void exchangeItemData(POINT point);
@@ -285,4 +285,14 @@ protected:
 
 	LRESULT notify(int notifyCode, int tabIndex);
 	void trackMouseEvent(DWORD event2check);
+
+private:
+	void updatePanelMetrics();
+
+	bool _panelStrip = false;
+	bool _panelWindowOwnsObject = false;
+	unsigned int _panelDispatchDepth = 0;
+	bool _panelReduced = false;
+	int _panelItemWidth = 0;
+	int _panelItemHeight = 0;
 };

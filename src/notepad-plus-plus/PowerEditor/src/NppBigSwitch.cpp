@@ -2248,6 +2248,22 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			return TRUE;
 		}
 
+		case NPPM_CREATEPANELTABBAR:
+		{
+			const HWND panel = reinterpret_cast<HWND>(lParam);
+			if (!panel || ::GetParent(panel) != hwnd || !(::GetWindowLongPtrW(panel, GWL_STYLE) & WS_CHILD) ||
+				::GetWindowThreadProcessId(panel, nullptr) != ::GetCurrentThreadId())
+				return 0;
+			try
+			{
+				return reinterpret_cast<LRESULT>(TabBarPlus::createPanelStrip(_pPublicInterface->getHinst(), panel));
+			}
+			catch (...)
+			{
+				return 0;
+			}
+		}
+
 		case NPPM_SHOWBOTTOMPANEL:
 			return _dockingManager.showBottomPanel(reinterpret_cast<HWND>(lParam), wParam != FALSE);
 

@@ -14,9 +14,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+#include <memory>
 #include <stdexcept>
 #include "TabBar.h"
 #include "Parameters.h"
+#include "MISC/PluginsManager/DocumentPageApi.h"
 
 #include <algorithm>
 
@@ -91,7 +93,8 @@ void TabBar::destroy()
 	if (_hVerticalLargeFont)
 		DeleteObject(_hVerticalLargeFont);
 
-	::DestroyWindow(_hSelf);
+	if (_hSelf)
+		::DestroyWindow(_hSelf);
 	_hSelf = NULL;
 }
 
@@ -252,8 +255,66 @@ void TabBar::reSizeTo(RECT & rc2Ajust)
 void TabBarPlus::destroy()
 {
 	TabBar::destroy();
-	::DestroyWindow(_tooltips);
+	if (_tooltips && (!_panelStrip || ::GetWindow(_tooltips, GW_OWNER) == _hParent))
+		::DestroyWindow(_tooltips);
 	_tooltips = NULL;
+}
+
+HWND TabBarPlus::createPanelStrip(HINSTANCE instance, HWND parent)
+{
+	try
+	{
+		auto strip = std::make_unique<TabBarPlus>();
+		strip->_panelStrip = true;
+		try
+		{
+			strip->init(instance, parent);
+			strip->updatePanelMetrics();
+		}
+		catch (...)
+		{
+			strip->destroy();
+			return nullptr;
+		}
+
+		const HWND hwnd = strip->getHSelf();
+		if (!hwnd)
+		{
+			strip->destroy();
+			return nullptr;
+		}
+		strip->_panelWindowOwnsObject = true;
+		strip.release();
+		return hwnd;
+	}
+	catch (...)
+	{
+		return nullptr;
+	}
+}
+
+void TabBarPlus::updatePanelMetrics()
+{
+	if (!_hSelf) return;
+
+	const HWND owner = ::GetAncestor(_hParent, GA_ROOT);
+	const bool reduced = ::SendMessage(owner, NPPM_INTERNAL_ISTABBARREDUCED, 0, 0) == TRUE;
+	auto& dpi = NppParameters::getInstance()._dpiManager;
+	const int width = dpi.scaleX(_drawTabCloseButton ? 60 : 45);
+	const int height = dpi.scaleY(reduced ? 22 : 25);
+	if (_panelItemWidth == width && _panelItemHeight == height && _panelReduced == reduced)
+		return;
+
+	_panelItemWidth = width;
+	_panelItemHeight = height;
+	_panelReduced = reduced;
+	_closeButtonZone = CloseButtonZone{};
+	TabCtrl_SetItemSize(_hSelf, width, height);
+	const auto font = reduced ? _hFont : _hLargeFont;
+	if (font)
+		::SendMessage(_hSelf, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+	const int padding = dpi.scaleX(_drawTabCloseButton ? 9 : 6);
+	::SendMessage(_hSelf, TCM_SETPADDING, 0, MAKELPARAM(padding, 0));
 }
 
 
@@ -326,7 +387,8 @@ void TabBarPlus::init(HINSTANCE hInst, HWND parent, bool isVertical, bool isMult
 
 	LOGFONT LogFont;
 
-	_hFont = (HFONT)::SendMessage(_hSelf, WM_GETFONT, 0, 0);
+	if (!_panelStrip)
+		_hFont = (HFONT)::SendMessage(_hSelf, WM_GETFONT, 0, 0);
 
 	if (_hFont == NULL)
 		_hFont = (HFONT)::GetStockObject(DEFAULT_GUI_FONT);
@@ -410,6 +472,14 @@ void TabBarPlus::doMultiLine()
 
 LRESULT TabBarPlus::notify(int notifyCode, int tabIndex)
 {
+	if (_panelStrip)
+	{
+		if (notifyCode == TCN_TABDELETE)
+			return tabIndex >= 0 ? ::SendMessage(_hParent, NPPM_PANELTABCLOSE, tabIndex, reinterpret_cast<LPARAM>(_hSelf)) : 0;
+		if (notifyCode != TCN_SELCHANGE)
+			return 0;
+	}
+
 	TBHDR nmhdr;
 	nmhdr._hdr.hwndFrom = _hSelf;
 	nmhdr._hdr.code = notifyCode;
@@ -464,6 +534,27 @@ void TabBarPlus::finishTabDrag()
 	}
 }
 
+LRESULT CALLBACK TabBarPlus::TabBarPlus_Proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	auto* strip = reinterpret_cast<TabBarPlus*>(::GetWindowLongPtr(hwnd, GWLP_USERDATA));
+	if (!strip)
+		return ::DefWindowProc(hwnd, message, wParam, lParam);
+	if (!strip->_panelStrip)
+		return strip->runProc(hwnd, message, wParam, lParam);
+
+	// A notification can cause the plugin to destroy the strip before it returns.
+	++strip->_panelDispatchDepth;
+	const LRESULT result = strip->runProc(hwnd, message, wParam, lParam);
+	if (message == WM_NCDESTROY)
+		strip->_hSelf = nullptr;
+	if (--strip->_panelDispatchDepth == 0 && strip->_panelWindowOwnsObject && !strip->_hSelf)
+	{
+		strip->destroy();
+		delete strip;
+	}
+	return result;
+}
+
 LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam)
 {
 	const auto isTabWindow = [this, hwnd] {
@@ -472,9 +563,27 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 	switch (Message)
 	{
+		case TCM_ADJUSTRECT:
+			if (_panelStrip)
+				updatePanelMetrics();
+			break;
+
+		case TCM_SETPADDING:
+			if (_panelStrip && _drawTabCloseButton && !TabCtrl_GetImageList(hwnd))
+			{
+				// The control adds this padding to both sides. Reserve space for the
+				// owner-drawn X and a gap when it has no tab image to include in its sizing.
+				const int gap = NppParameters::getInstance()._dpiManager.scaleX(4);
+				const int extra = (_closeButtonZone._width + gap + 1) / 2;
+				lParam = MAKELPARAM(LOWORD(lParam) + extra, HIWORD(lParam));
+			}
+			break;
+
 		// Custom window message to change tab control style on the fly
 		case WM_TABSETSTYLE:
 		{
+			if (_panelStrip)
+				return TRUE;
 			LONG_PTR style = ::GetWindowLongPtr(hwnd, GWL_STYLE);
 
 			if (wParam > 0)
@@ -525,7 +634,7 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 			{
 				setActiveTab((isForward ? lastTabIndex : 0));
 			}
-			else if ((wParam & MK_SHIFT) && _doDragNDrop)
+			else if ((wParam & MK_SHIFT) && _doDragNDrop && !_panelStrip)
 			{
 				int oldTabIndex = static_cast<int32_t>(::SendMessage(_hSelf, TCM_GETCURSEL, 0, 0));
 				int newTabIndex = oldTabIndex + (isForward ? 1 : -1);
@@ -623,21 +732,35 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 				int xPos = LOWORD(lParam);
 				int yPos = HIWORD(lParam);
 
-				if (_closeButtonZone.isHit(xPos, yPos, _currentHoverTabRect, _isVertical))
+				const int tabIndex = getTabIndexAt(xPos, yPos);
+				RECT tabRect = _currentHoverTabRect;
+				if (_panelStrip && (tabIndex < 0 || !TabCtrl_GetItemRect(hwnd, tabIndex, &tabRect)))
+					SetRectEmpty(&tabRect);
+				if (tabIndex >= 0 && _closeButtonZone.isHit(xPos, yPos, tabRect, _isVertical))
 				{
-					_whichCloseClickDown = getTabIndexAt(xPos, yPos);
-					::SendMessage(_hParent, WM_COMMAND, IDM_VIEW_REFRESHTABAR, 0);
+					_whichCloseClickDown = tabIndex;
+					if (_panelStrip)
+					{
+						_currentHoverTabRect = tabRect;
+						_currentHoverTabItem = tabIndex;
+						_isCloseHover = true;
+						::InvalidateRect(hwnd, &tabRect, FALSE);
+					}
+					else
+						::SendMessage(_hParent, WM_COMMAND, IDM_VIEW_REFRESHTABAR, 0);
 					return TRUE;
 				}
 			}
 
 			::CallWindowProc(_tabBarDefaultProc, hwnd, Message, wParam, lParam);
+			if (!isTabWindow())
+				return TRUE;
 			int currentTabOn = static_cast<int32_t>(::SendMessage(_hSelf, TCM_GETCURSEL, 0, 0));
 
 			if (wParam == 2)
 				return TRUE;
 
-			if (_doDragNDrop)
+			if (_doDragNDrop && !_panelStrip)
 			{
 				_mightBeDragging = true;
 			}
@@ -837,7 +960,7 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 				{
 					_whichCloseClickDown = -1;
 					notify(TCN_TABDELETE, currentTabOn);
-					if (!::IsWindow(hwnd)) return TRUE;
+					if (!isTabWindow()) return TRUE;
 
 					// Get the next tab at same position
 					// If valid tab is found then
@@ -884,6 +1007,8 @@ LRESULT TabBarPlus::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lPara
 
 		case WM_KEYDOWN :
 		{
+			if (_panelStrip)
+				break;
 			if (wParam == VK_ESCAPE && (_isDragging || _mightBeDragging))
 				::SendMessage(hwnd, WM_CANCELMODE, 0, 0);
 			else if (wParam == VK_LCONTROL)
@@ -1030,6 +1155,8 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 	RECT rect = pDrawItemStruct->rcItem;
 
 	int nTab = pDrawItemStruct->itemID;
+	if (_panelStrip && (nTab < 0 || nTab >= getItemCount()))
+		return;
 	if (nTab < 0)
 	{
 		::MessageBox(NULL, TEXT("nTab < 0"), TEXT(""), MB_OK);
@@ -1044,6 +1171,8 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 
 	if (!::SendMessage(_hSelf, TCM_GETITEM, nTab, reinterpret_cast<LPARAM>(&tci)))
 	{
+		if (_panelStrip)
+			return;
 		::MessageBox(NULL, TEXT("! TCM_GETITEM"), TEXT(""), MB_OK);
 	}
 	HDC hDC = pDrawItemStruct->hDC;
@@ -1130,7 +1259,10 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 				barRect.bottom = barRect.top + topBarHeight;
 			}
 
-			if (::SendMessage(_hParent, NPPM_INTERNAL_ISFOCUSEDTAB, 0, reinterpret_cast<LPARAM>(_hSelf)))
+			const HWND focused = _panelStrip ? ::GetFocus() : nullptr;
+			const bool tabFocused = _panelStrip ? focused == _hParent || ::IsChild(_hParent, focused)
+				: ::SendMessage(_hParent, NPPM_INTERNAL_ISFOCUSEDTAB, 0, reinterpret_cast<LPARAM>(_hSelf)) != FALSE;
+			if (tabFocused)
 				hBrush = ::CreateSolidBrush(_activeTopBarFocusedColour); // #FAAA3C
 			else
 				hBrush = ::CreateSolidBrush(_activeTopBarUnfocusedColour); // #FAD296
@@ -1178,6 +1310,9 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 		::StretchBlt(hDC, buttonRect.left, buttonRect.top, bmDpiDynamicalWidth, bmDpiDynamicalHeight, hdcMemory, 0, 0, bmp.bmWidth, bmp.bmHeight, SRCCOPY);
 		::DeleteDC(hdcMemory);
 		::DeleteObject(hBmp);
+
+		if (_panelStrip)
+			rect.right = buttonRect.left - NppParameters::getInstance()._dpiManager.scaleX(3);
 	}
 
 	// draw image
@@ -1210,7 +1345,7 @@ void TabBarPlus::drawItem(DRAWITEMSTRUCT *pDrawItemStruct, bool isDarkMode)
 	}
 
 	// draw text
-	bool isStandardSize = (::SendMessage(_hParent, NPPM_INTERNAL_ISTABBARREDUCED, 0, 0) == TRUE);
+	const bool isStandardSize = _panelStrip ? _panelReduced : ::SendMessage(_hParent, NPPM_INTERNAL_ISTABBARREDUCED, 0, 0) == TRUE;
 
 	if (isStandardSize)
 	{
