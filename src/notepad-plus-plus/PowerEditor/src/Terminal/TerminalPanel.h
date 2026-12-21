@@ -164,9 +164,16 @@ void showPanelTabMenu(HWND strip,POINT local)
 
 	Popup popup;
 	if (!popup.menu) return;
-	constexpr UINT profileItem = 1, renameItem = 2, closeItem = 3, hideItem = 4;
-	Popup::append(popup.menu,profileItem,L"New Terminal from Profile...");
-	AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
+	constexpr UINT renameItem = 1, closeItem = 2, hideItem = 3, firstSlot = 4;
+	const auto all = profiles().list();
+	Popup destinations;
+	if (destinations.menu) {
+		populateDestinations(destinations.menu,all,[](size_t slot) { return firstSlot+static_cast<UINT>(slot); });
+		if (AppendMenuW(popup.menu,MF_POPUP,reinterpret_cast<UINT_PTR>(destinations.menu),L"New Terminal from Profile...")) {
+			destinations.menu = nullptr;
+			AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
+		}
+	}
 	Popup::append(popup.menu,renameItem,L"Rename Terminal...");
 	Popup::append(popup.menu,closeItem,L"Close Terminal");
 	AppendMenuW(popup.menu,MF_SEPARATOR,0,nullptr);
@@ -175,10 +182,11 @@ void showPanelTabMenu(HWND strip,POINT local)
 	const UINT picked = TrackPopupMenuEx(popup.menu,TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
 		local.x,local.y,owner(),nullptr);
 	if (stopping || quitting || bottomTerminalStrip != strip || !panelVisible()) return;
+	if (picked >= firstSlot) {
+		selectProfile(all,picked-firstSlot);
+		return;
+	}
 	switch (picked) {
-	case profileItem:
-		menu();
-		break;
 	case hideItem:
 		panelHide();
 		break;

@@ -562,8 +562,7 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 			_tabPopupMenu.enableItem(IDM_VIEW_GOTO_NEW_INSTANCE, !page && !(isDirty||isUntitled));
 			_tabPopupMenu.enableItem(IDM_VIEW_LOAD_IN_NEW_INSTANCE, !page && !(isDirty||isUntitled));
 
-			// The tab menu is cached and also used by the document list. Borrow only
-			// the registered command and its current shortcut for this invocation.
+			// The tab menu is cached and also used by the document list.
 			const UINT tabCommand = notifyDocTab && page ? page->tabCommand() : 0;
 			const auto popup = _tabPopupMenu.getMenuHandle();
 			bool inserted = false;
@@ -573,14 +572,23 @@ BOOL Notepad_plus::notify(SCNotification *notification)
 				{
 					if (command.getID() != tabCommand || command.isPageShortcut())
 						continue;
-					inserted = ::InsertMenuW(popup, IDM_FILE_CONTAININGFOLDERASWORKSPACE, MF_BYCOMMAND | MF_STRING,
-						tabCommand, command.toMenuItemString().c_str()) != FALSE;
+
+					MENUITEMINFOW item{sizeof(item)};
+					item.fMask = MIIM_SUBMENU;
+					if (!::GetMenuItemInfoW(_pluginsManager.getMenuHandle(), tabCommand, FALSE, &item))
+						item.hSubMenu = nullptr;
+
+					auto label = command.toMenuItemString();
+					item.fMask = MIIM_ID | MIIM_STRING | (item.hSubMenu ? MIIM_SUBMENU : 0);
+					item.wID = tabCommand;
+					item.dwTypeData = &label[0];
+					inserted = ::InsertMenuItemW(popup, IDM_FILE_CONTAININGFOLDERASWORKSPACE, FALSE, &item) != FALSE;
 					break;
 				}
 			}
 			_tabPopupMenu.display(p);
 			if (inserted)
-				::RemoveMenu(popup, tabCommand, MF_BYCOMMAND);
+				::RemoveMenu(popup, tabCommand, MF_BYCOMMAND); // Keep any borrowed submenu alive.
 			return TRUE;
 		}
 
