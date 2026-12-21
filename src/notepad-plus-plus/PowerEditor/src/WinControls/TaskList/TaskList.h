@@ -39,7 +39,8 @@ public:
 	void init(HINSTANCE hInst, HWND hwnd, HIMAGELIST hImaLst, int nbItem, int index2set);
 	virtual void destroy();
 	void setFont(const TCHAR *fontName, int fontSize);
-	RECT adjustSize();
+	RECT adjustSize(int labelWidth);
+	static COLORREF backgroundColor();
 	int getCurrentIndex() const {return _currentIndex;}
 	int updateCurrentIndex();
 
@@ -52,6 +53,7 @@ public:
 protected:
 
 	WNDPROC _defaultProc;
+	void moveSelection(int step);
 	LRESULT runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam);
 
 	static LRESULT CALLBACK staticProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam) {

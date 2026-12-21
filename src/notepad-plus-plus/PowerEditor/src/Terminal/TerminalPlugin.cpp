@@ -255,6 +255,8 @@ struct Tab : std::enable_shared_from_this<Tab>
 	void* buffer{};
 	TabPtr* token{};
 	bool inPanel = false;
+	UINT_PTR switcherId = 0;
+	UINT64 switcherVisit = 0;
 	bool live() const { return token || inPanel; }
 	HWND receiver{};
 	std::shared_ptr<Diagnostics> diagnostics;
@@ -413,6 +415,15 @@ struct Tab : std::enable_shared_from_this<Tab>
 	}
 };
 
+UINT_PTR lastPanelSwitcherId = 0;
+UINT64 lastPanelSwitcherVisit = 0;
+
+void visitPanelSwitcherItem(Tab& tab)
+{
+	if (tab.inPanel)
+		tab.switcherVisit = ++lastPanelSwitcherVisit;
+}
+
 // Share one pending write across the two splits and all live sessions.
 HWND zoomTimerOwner = nullptr;
 int originalZoom = 0;
@@ -554,7 +565,8 @@ void Pane::initialize()
 	};
 	events.focused = [this] {
 		if (auto session = tab.lock(); session && IsWindowVisible(window)) {
-			if (!session->inPanel && editor != currentEditor()) host->editors->activateView(editor);
+			if (session->inPanel) visitPanelSwitcherItem(*session);
+			else if (editor != currentEditor()) host->editors->activateView(editor);
 			if (session->pty) session->pty->resize(cols,rows);
 		}
 	};
@@ -1457,6 +1469,40 @@ extern "C" __declspec(dllexport) UINT __cdecl getDocumentPageTabCommand(UINT ver
 extern "C" __declspec(dllexport) void __cdecl renameDocumentPage(UINT version,void* token,HWND)
 {
 	if (version==DOCUMENT_PAGE_API_VERSION && token) command([&]{ renameSession(retain(token)); });
+}
+
+extern "C" __declspec(dllexport) void __cdecl enumerateSwitcherItems(UINT version, HWND focus, BOOL recentFirst,
+	SwitcherItemReceiver emit, void* context)
+{
+	if (version != DOCUMENT_PAGE_API_VERSION || !emit || !host || stopping || quitting) return;
+	try {
+		auto items = panelTabs;
+		const auto activeTab = panelVisible() && panelContains(focus) && IsWindowVisible(focus) ?
+			selectedPanelTab : TabPtr{};
+		if (recentFirst)
+			std::stable_sort(items.begin(),items.end(),[](const TabPtr& a,const TabPtr& b) {
+				return a->switcherVisit > b->switcherVisit;
+			});
+		for (const auto& tab : items)
+			if (tab->inPanel && tab->switcherId)
+				emit(context,tab->switcherId,tab->saved.title.c_str(),tab == activeTab);
+	} catch (...) {}
+}
+
+extern "C" __declspec(dllexport) BOOL __cdecl activateSwitcherItem(UINT version, UINT_PTR id)
+{
+	if (version != DOCUMENT_PAGE_API_VERSION || !id || !host || stopping || quitting) return FALSE;
+	try {
+		const auto it = std::find_if(panelTabs.begin(),panelTabs.end(),[id](const TabPtr& tab) {
+			return tab->inPanel && tab->switcherId == id;
+		});
+		if (it == panelTabs.end()) return FALSE;
+		const auto tab = *it;
+		panelSelect(tab,true);
+		return tab->inPanel && panelVisible() && selectedPanelTab == tab;
+	} catch (...) {
+		return FALSE;
+	}
 }
 
 extern "C" void setInfo(NppData data)

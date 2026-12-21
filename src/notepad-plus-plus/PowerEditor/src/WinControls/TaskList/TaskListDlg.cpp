@@ -16,11 +16,33 @@
 
 
 
+#include <algorithm>
 #include "TaskListDlg.h"
 #include "Parameters.h"
 #include "resource.h"
 
 int TaskListDlg::_instanceCount = 0;
+
+namespace
+{
+	constexpr UINT firstPaintFlags = RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN;
+
+	void useRegularWindow(HWND hwnd)
+	{
+		const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+		::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+			SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+		if (::IsWindowVisible(hwnd))
+			::RedrawWindow(hwnd, nullptr, nullptr, firstPaintFlags);
+	}
+
+	HBRUSH backgroundBrush(HDC dc)
+	{
+		::SetDCBrushColor(dc, TaskList::backgroundColor());
+		return static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
+	}
+}
 
 LRESULT CALLBACK hookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
@@ -48,7 +70,7 @@ LRESULT CALLBACK hookProc(int nCode, WPARAM wParam, LPARAM lParam)
 	if (isRTL)
 	{
 		DLGTEMPLATE *pMyDlgTemplate = NULL;
-		HGLOBAL hMyDlgTemplate = makeRTLResource(IDD_VALUE_DLG, &pMyDlgTemplate);
+		HGLOBAL hMyDlgTemplate = makeRTLResource(IDD_TASKLIST_DLG, &pMyDlgTemplate);
 		int result = static_cast<int32_t>(::DialogBoxIndirectParam(_hInst, pMyDlgTemplate, _hParent, dlgProc, reinterpret_cast<LPARAM>(this)));
 		::GlobalFree(hMyDlgTemplate);
 		return result;
@@ -62,27 +84,49 @@ INT_PTR CALLBACK TaskListDlg::run_dlgProc(UINT Message, WPARAM wParam, LPARAM lP
 	{
 		case WM_INITDIALOG :
 		{
-			NppDarkMode::autoSubclassAndThemeChildControls(_hSelf);
+			const int count = static_cast<int>(_taskListInfo._tlfsLst.size());
+			if (count < 2)
+			{
+				::EndDialog(_hSelf, -1);
+				return FALSE;
+			}
 
-			::SendMessage(_hParent, WM_GETTASKLISTINFO, reinterpret_cast<WPARAM>(&_taskListInfo), 0);
-			int nbTotal = static_cast<int32_t>(_taskListInfo._tlfsLst.size());
+			_firstPaintPending = ::SetLayeredWindowAttributes(_hSelf, 0, 0, LWA_ALPHA) != FALSE;
+			if (!_firstPaintPending)
+				useRegularWindow(_hSelf);
 
-			int i2set = _taskListInfo._currentIndex + (_initDir == dirDown?1:-1);
-			
-			if (i2set < 0)
-				i2set = nbTotal - 1;
-
-			if (i2set > (nbTotal - 1))
-				i2set = 0;
-
-			_taskList.init(_hInst, _hSelf, _hImalist, nbTotal, i2set);
+			const int current = (std::max)(0, (std::min)(_taskListInfo._currentIndex, count - 1));
+			const int selected = (current + (_initDir == dirDown ? 1 : -1) + count) % count;
+			_taskList.init(_hInst, _hSelf, _hImalist, count, selected);
 			_taskList.setFont(TEXT("Verdana"), NppParameters::getInstance()._dpiManager.scaleY(14));
-			_rc = _taskList.adjustSize();
 
-			reSizeTo(_rc);
-			goToCenter();
+			const HWND list = _taskList.getHSelf();
+			int labelWidth = 0;
+			if (const HDC dc = ::GetDC(list))
+			{
+				const auto font = _taskList.GetFontSelected();
+				const auto oldFont = font ? ::SelectObject(dc, font) : nullptr;
+				for (const auto& item : _taskListInfo._tlfsLst)
+				{
+					SIZE size{};
+					if (::GetTextExtentPoint32(dc, item._fn.c_str(), static_cast<int>(item._fn.size()), &size))
+						labelWidth = (std::max)(labelWidth, static_cast<int>(size.cx));
+				}
+				if (oldFont)
+					::SelectObject(dc, oldFont);
+				::ReleaseDC(list, dc);
+			}
+			_rc = _taskList.adjustSize(labelWidth);
 
-			_taskList.display(true);
+			RECT parent{};
+			::GetClientRect(_hParent, &parent);
+			POINT center{parent.right / 2, parent.bottom / 2};
+			::ClientToScreen(_hParent, &center);
+			::SetWindowPos(_hSelf, nullptr, center.x - _rc.right / 2, center.y - _rc.bottom / 2,
+				_rc.right, _rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+			::SetWindowPos(list, nullptr, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+			::SetFocus(list);
 			hWndServer = _hSelf;
 			windowsVersion = NppParameters::getInstance().getWinVersion();
 
@@ -94,24 +138,44 @@ INT_PTR CALLBACK TaskListDlg::run_dlgProc(UINT Message, WPARAM wParam, LPARAM lP
 			return FALSE;
 		}
 
-		case WM_CTLCOLORDLG:
-		case WM_CTLCOLORSTATIC:
+		case WM_WINDOWPOSCHANGED:
 		{
-			if (NppDarkMode::isEnabled())
+			const auto* position = reinterpret_cast<const WINDOWPOS*>(lParam);
+			if (_firstPaintPending && (position->flags & SWP_SHOWWINDOW) && ::IsWindowVisible(_hSelf))
 			{
-				return NppDarkMode::onCtlColorDarker(reinterpret_cast<HDC>(wParam));
+				_firstPaintPending = false;
+				const HWND shown = _hSelf;
+				// Let Win32 paint the dialog and list into the layered surface before revealing it.
+				::RedrawWindow(shown, nullptr, nullptr, firstPaintFlags);
+				if (::IsWindow(shown) && !::SetLayeredWindowAttributes(shown, 0, 255, LWA_ALPHA))
+					useRegularWindow(shown);
 			}
-			break;
+			return FALSE;
 		}
 
-		case WM_DESTROY :
+		case WM_CTLCOLORDLG:
+			return reinterpret_cast<INT_PTR>(backgroundBrush(reinterpret_cast<HDC>(wParam)));
+
+		case WM_ERASEBKGND:
 		{
-			_taskList.destroy();
-			::UnhookWindowsHookEx(_hHooker);
-			_instanceCount--;
+			RECT client{};
+			::GetClientRect(_hSelf, &client);
+			const auto dc = reinterpret_cast<HDC>(wParam);
+			::FillRect(dc, &client, backgroundBrush(dc));
 			return TRUE;
 		}
 
+		case WM_CLOSE:
+			::EndDialog(_hSelf, -1);
+			return TRUE;
+
+		case WM_DESTROY:
+			if (_hHooker)
+				::UnhookWindowsHookEx(_hHooker);
+			hook = nullptr;
+			hWndServer = nullptr;
+			_taskList.destroy();
+			return TRUE;
 
 		case WM_RBUTTONUP:
 		{
@@ -139,10 +203,13 @@ INT_PTR CALLBACK TaskListDlg::run_dlgProc(UINT Message, WPARAM wParam, LPARAM lP
 				{
 					LV_ITEM &lvItem = reinterpret_cast<LV_DISPINFO*>(reinterpret_cast<LV_DISPINFO FAR *>(lParam))->item;
 
-					TaskLstFnStatus & fileNameStatus = _taskListInfo._tlfsLst[lvItem.iItem];
-
-					lvItem.pszText = (TCHAR *)fileNameStatus._fn.c_str();
-					lvItem.iImage = fileNameStatus._status;
+					if (lvItem.iItem < 0 || static_cast<size_t>(lvItem.iItem) >= _taskListInfo._tlfsLst.size())
+						return FALSE;
+					const auto& item = _taskListInfo._tlfsLst[lvItem.iItem];
+					if (lvItem.mask & LVIF_TEXT)
+						lvItem.pszText = const_cast<TCHAR*>(item._fn.c_str());
+					if (lvItem.mask & LVIF_IMAGE)
+						lvItem.iImage = item._status < 0 ? I_IMAGENONE : item._status;
 
 					return TRUE;
 				}
@@ -164,15 +231,14 @@ INT_PTR CALLBACK TaskListDlg::run_dlgProc(UINT Message, WPARAM wParam, LPARAM lP
 		{
 			switch (wParam)
 			{
-				case ID_PICKEDUP :
-				{
-					auto listIndex = lParam;
-					int view2set = _taskListInfo._tlfsLst[listIndex]._iView;
-					int index2Switch = _taskListInfo._tlfsLst[listIndex]._docIndex;
-					::SendMessage(_hParent, NPPM_ACTIVATEDOC, view2set, index2Switch);
+				case ID_PICKEDUP:
+					if (lParam >= 0 && static_cast<size_t>(lParam) < _taskListInfo._tlfsLst.size())
+						::EndDialog(_hSelf, lParam);
+					return TRUE;
+
+				case IDCANCEL:
 					::EndDialog(_hSelf, -1);
 					return TRUE;
-				}
 
 				default:
 					return FALSE;
@@ -186,45 +252,51 @@ INT_PTR CALLBACK TaskListDlg::run_dlgProc(UINT Message, WPARAM wParam, LPARAM lP
 	return FALSE;
 }
 
-void TaskListDlg::drawItem(LPDRAWITEMSTRUCT lpDrawItemStruct)
+void TaskListDlg::drawItem(LPDRAWITEMSTRUCT draw)
 {
-	RECT rect = lpDrawItemStruct->rcItem;
-	HDC hDC = lpDrawItemStruct->hDC;
-	int nItem = lpDrawItemStruct->itemID;
-	const TCHAR *label = _taskListInfo._tlfsLst[nItem]._fn.c_str();
-	int iImage = _taskListInfo._tlfsLst[nItem]._status;
+	const auto index = static_cast<size_t>(draw->itemID);
+	if (index >= _taskListInfo._tlfsLst.size())
+		return;
 
-	const int aSpaceWidth = ListView_GetStringWidth(_taskList.getHSelf(), TEXT(" "));
+	const auto& item = _taskListInfo._tlfsLst[index];
+	RECT row = draw->rcItem;
+	const HDC dc = draw->hDC;
+	const int savedDC = ::SaveDC(dc);
+	const bool dark = NppDarkMode::isEnabled();
+	const bool selected = (draw->itemState & ODS_SELECTED) != 0;
+	HBRUSH brush = backgroundBrush(dc);
+	if (selected)
+		brush = dark ? NppDarkMode::getSofterBackgroundBrush() : ::GetSysColorBrush(COLOR_HIGHLIGHT);
+	::FillRect(dc, &row, brush);
 
-	COLORREF textColor = NppDarkMode::isEnabled() ? NppDarkMode::getDarkerTextColor() : darkGrey;
-	int imgStyle = ILD_SELECTED;
-
-	if (lpDrawItemStruct->itemState & ODS_SELECTED)
+	if (index > 0 && item._iView != _taskListInfo._tlfsLst[index - 1]._iView)
 	{
-		imgStyle = ILD_TRANSPARENT;
-		textColor = NppDarkMode::isEnabled() ? NppDarkMode::getTextColor() : black;
-		::SelectObject(hDC, _taskList.GetFontSelected());
+		::SelectObject(dc, dark ? NppDarkMode::getEdgePen() : ::GetStockObject(DC_PEN));
+		if (!dark)
+			::SetDCPenColor(dc, ::GetSysColor(COLOR_3DSHADOW));
+		::MoveToEx(dc, row.left, row.top, nullptr);
+		::LineTo(dc, row.right, row.top);
 	}
-	
-	//
-	// DRAW IMAGE
-	//
-	HIMAGELIST hImgLst = _taskList.getImgLst();
 
-	IMAGEINFO info;
-	::ImageList_GetImageInfo(hImgLst, iImage, &info);
+	const int space = ListView_GetStringWidth(_taskList.getHSelf(), TEXT(" "));
+	const HIMAGELIST images = _taskList.getImgLst();
+	int imageWidth = 0, imageHeight = 0;
+	if (::ImageList_GetIconSize(images, &imageWidth, &imageHeight))
+	{
+		if (item._status >= 0 && item._status < ::ImageList_GetImageCount(images))
+			::ImageList_Draw(images, item._status, dc, row.left + space,
+				row.top + (row.bottom - row.top - imageHeight + 1) / 2,
+				selected ? ILD_TRANSPARENT : ILD_SELECTED);
+	}
+	row.left += imageWidth + space * 3;
 
-	RECT & imageRect = info.rcImage;
-	// center icon position, prefer bottom orientation
-	imageRect.top = ((rect.bottom - rect.top) - (imageRect.bottom - imageRect.top) + 1) / 2;
-
-	rect.left += aSpaceWidth;
-	::ImageList_Draw(hImgLst, iImage, hDC, rect.left, rect.top + imageRect.top, imgStyle);
-	rect.left += imageRect.right - imageRect.left + aSpaceWidth * 2;
-
-	//
-	// DRAW TEXT
-	//
-	::SetTextColor(hDC, textColor);
-	::DrawText(hDC, label, lstrlen(label), &rect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+	if (selected && _taskList.GetFontSelected())
+		::SelectObject(dc, _taskList.GetFontSelected());
+	::SetBkMode(dc, TRANSPARENT);
+	::SetTextColor(dc, dark ? (selected ? NppDarkMode::getTextColor() : NppDarkMode::getDarkerTextColor())
+		: (selected ? ::GetSysColor(COLOR_HIGHLIGHTTEXT) : darkGrey));
+	::DrawText(dc, item._fn.c_str(), static_cast<int>(item._fn.size()), &row,
+		DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+	if (savedDC)
+		::RestoreDC(dc, savedDC);
 }

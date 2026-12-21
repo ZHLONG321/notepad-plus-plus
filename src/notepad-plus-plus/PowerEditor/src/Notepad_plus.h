@@ -164,7 +164,7 @@ public:
 	enum comment_mode {cm_comment, cm_uncomment, cm_toggle};
 
 	void setTitle();
-	void getTaskListInfo(TaskListInfo *tli);
+	void getTaskListInfo(TaskListInfo *tli, bool grouped = false);
 
 	// For filtering the modeless Dialog message
 
@@ -635,6 +635,7 @@ private:
     bool braceMatch();
 
     void activateNextDoc(bool direction);
+	void showTaskList(bool direction);
 	void activateDoc(size_t pos);
 
 	void updateStatusBar();

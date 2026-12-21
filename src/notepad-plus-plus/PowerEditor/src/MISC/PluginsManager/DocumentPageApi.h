@@ -41,6 +41,15 @@ constexpr UINT NPPM_GETPAGEDIRECTORY = WM_USER + 1285;
 constexpr UINT NPPM_GETBOTTOMPANELSESSION = WM_USER + 1286;
 constexpr UINT NPPM_SETBOTTOMPANELSESSION = WM_USER + 1287;
 
+// Optional UI-thread exports for a plugin's non-document switcher group.
+// enumerateSwitcherItems emits borrowed titles in display order, without
+// showing a window. IDs are nonzero, stable for the item's lifetime and
+// never recycled. activateSwitcherItem must reject a closed item.
+using SwitcherItemReceiver = void (__cdecl *)(void* context, UINT_PTR id, const wchar_t* title, BOOL active);
+using EnumerateSwitcherItems = void (__cdecl *)(UINT version, HWND focus, BOOL recentFirst,
+	SwitcherItemReceiver emit, void* context);
+using ActivateSwitcherItem = BOOL (__cdecl *)(UINT version, UINT_PTR id);
+
 struct PageSavedFile
 {
 	const wchar_t* path;

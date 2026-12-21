@@ -32,6 +32,8 @@ struct TaskLstFnStatus {
 	generic_string _fn;
 	int _status = 0;
 	void *_bufID = nullptr;
+	HMODULE _provider = nullptr;
+	UINT_PTR _itemId = 0;
 	TaskLstFnStatus(const generic_string& str, int status) : _fn(str), _status(status){};
 	TaskLstFnStatus(int iView, int docIndex, generic_string str, int status, void *bufID) : 
 	_iView(iView), _docIndex(docIndex), _fn(str), _status(status), _bufID(bufID) {};
@@ -51,7 +53,9 @@ static LRESULT CALLBACK hookProc(int nCode, WPARAM wParam, LPARAM lParam);
 class TaskListDlg : public StaticDialog
 {
 public :
-		TaskListDlg() : StaticDialog() { _instanceCount++; };
+		TaskListDlg() { ++_instanceCount; }
+		~TaskListDlg() override { --_instanceCount; }
+		TaskListInfo& items() { return _taskListInfo; }
 		void init(HINSTANCE hInst, HWND parent, HIMAGELIST hImgLst, bool dir) {
             Window::init(hInst, parent);
 			_hImalist = hImgLst;
@@ -68,6 +72,7 @@ private :
 	TaskListInfo _taskListInfo;
 	HIMAGELIST _hImalist = nullptr;
 	bool _initDir = false;
+	bool _firstPaintPending = false;
 	HHOOK _hHooker = nullptr;
 
 	void drawItem(LPDRAWITEMSTRUCT lpDrawItemStruct);

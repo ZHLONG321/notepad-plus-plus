@@ -203,6 +203,9 @@ LRESULT CALLBACK terminalPanelStripProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,U
 {
 	const POINT point{static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp))};
 	switch (msg) {
+	case WM_SETFOCUS:
+		if (panelVisible() && selectedPanelTab) visitPanelSwitcherItem(*selectedPanelTab);
+		break;
 	case WM_RBUTTONDOWN:
 		return 0;
 	case WM_RBUTTONUP:
@@ -297,6 +300,7 @@ void panelSelect(const TabPtr& requested,bool takeFocus)
 	if (selectedPanelTab != tab)
 		hidePanelPane(selectedPanelTab);
 	selectedPanelTab = tab;
+	if (takeFocus) visitPanelSwitcherItem(*tab);
 	TabCtrl_SetCurSel(bottomTerminalStrip,index);
 	layoutTerminalPanel();
 	if (takeFocus && panelMayFocus()) {
@@ -315,6 +319,11 @@ void panelSelect(const TabPtr& requested,bool takeFocus)
 void panelAdd(const TabPtr& tab,bool activate)
 {
 	if (!tab || panelTabIndex(tab) >= 0) return;
+	if (!tab->switcherId) {
+		const UINT_PTR id = lastPanelSwitcherId + 1;
+		if (!id) throw std::overflow_error("No terminal switcher IDs are available.");
+		tab->switcherId = lastPanelSwitcherId = id;
+	}
 	panelTabs.push_back(tab);
 	const auto index = static_cast<int>(panelTabs.size()-1);
 	if (bottomTerminalStrip && !setPanelTabLabel(index,tab,true)) {

@@ -76,45 +76,38 @@ void TaskList::init(HINSTANCE hInst, HWND parent, HIMAGELIST hImaLst, int nbItem
 	ListView_SetImageList(_hSelf, hImaLst, LVSIL_SMALL);
 
 	ListView_SetItemState(_hSelf, _currentIndex, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-	ListView_SetBkColor(_hSelf, NppDarkMode::isEnabled() ? NppDarkMode::getBackgroundColor() : lightYellow);
+	NppDarkMode::setDarkListView(_hSelf);
+	ListView_SetBkColor(_hSelf, backgroundColor());
+	ListView_SetTextBkColor(_hSelf, CLR_NONE);
+}
+
+COLORREF TaskList::backgroundColor()
+{
+	return NppDarkMode::isEnabled() ? NppDarkMode::getBackgroundColor() : lightYellow;
 }
 
 void TaskList::destroy()
 {
+	if (_hSelf)
+		::DestroyWindow(_hSelf);
+	_hSelf = nullptr;
 	if (_hFont)
-		DeleteObject(_hFont);
+		::DeleteObject(_hFont);
 	if (_hFontSelected)
-		DeleteObject(_hFontSelected);
-	::DestroyWindow(_hSelf);
-	_hSelf = NULL;
+		::DeleteObject(_hFontSelected);
 }
 
-RECT TaskList::adjustSize()
+RECT TaskList::adjustSize(int labelWidth)
 {
-	RECT rc;
-	ListView_GetItemRect(_hSelf, 0, &rc, LVIR_ICON);
-	const int imgWidth = rc.right - rc.left;
-	const int aSpaceWidth = ListView_GetStringWidth(_hSelf, TEXT(" "));
-	const int leftMarge = ::GetSystemMetrics(SM_CXFRAME) * 2 + aSpaceWidth * 4;
+	RECT row{};
+	ListView_GetItemRect(_hSelf, 0, &row, LVIR_BOUNDS);
+	int imageWidth = 0, imageHeight = 0;
+	::ImageList_GetIconSize(getImgLst(), &imageWidth, &imageHeight);
+	const int spaceWidth = ListView_GetStringWidth(_hSelf, TEXT(" "));
+	const int leftMargin = ::GetSystemMetrics(SM_CXFRAME) * 2 + spaceWidth * 4;
 
-	// Temporary set "selected" font to get the worst case widths
-	::SendMessage(_hSelf, WM_SETFONT, reinterpret_cast<WPARAM>(_hFontSelected), 0);
-	int maxwidth = -1;
-
-	_rc = { 0, 0, 0, 0 };
-	TCHAR buf[MAX_PATH];
-	for (int i = 0 ; i < _nbItem ; ++i)
-	{
-		ListView_GetItemText(_hSelf, i, 0, buf, MAX_PATH);
-		int width = ListView_GetStringWidth(_hSelf, buf);
-		if (width > maxwidth)
-			maxwidth = width;
-		_rc.bottom += rc.bottom - rc.top;
-	}
-
-	_rc.right = maxwidth + imgWidth + leftMarge;
+	_rc = { 0, 0, labelWidth + imageWidth + leftMargin, _nbItem * (row.bottom - row.top) };
 	ListView_SetColumnWidth(_hSelf, 0, _rc.right);
-	::SendMessage(_hSelf, WM_SETFONT, reinterpret_cast<WPARAM>(_hFont), 0);
 
 	//if the tasklist exceeds the height of the display, leave some space at the bottom
 	if (_rc.bottom > ::GetSystemMetrics(SM_CYSCREEN) - 120)
@@ -122,6 +115,8 @@ RECT TaskList::adjustSize()
 		_rc.bottom = ::GetSystemMetrics(SM_CYSCREEN) - 120;
 	}
 	reSizeTo(_rc);
+
+	ListView_EnsureVisible(_hSelf, _currentIndex, FALSE);
 
 	// Task List's border is 1px smaller than ::GetSystemMetrics(SM_CYFRAME) returns
 	_rc.bottom += (::GetSystemMetrics(SM_CYFRAME) - 1) * 2;
@@ -153,16 +148,23 @@ void TaskList::setFont(const TCHAR *fontName, int fontSize)
 
 int TaskList::updateCurrentIndex()
 {
-	for (int i = 0 ; i < _nbItem ; ++i)
-	{
-		int isSelected = ListView_GetItemState(_hSelf, i, LVIS_SELECTED);
-		if (isSelected == LVIS_SELECTED)
-		{
-			_currentIndex = i;
-			return _currentIndex;
-		}
-	}
+	const int selected = ListView_GetNextItem(_hSelf, -1, LVNI_SELECTED);
+	if (selected >= 0)
+		_currentIndex = selected;
 	return _currentIndex;
+}
+
+void TaskList::moveSelection(int step)
+{
+	if (_nbItem < 2)
+		return;
+
+	const int selected = (_currentIndex + step + _nbItem) % _nbItem;
+	constexpr UINT state = LVIS_SELECTED | LVIS_FOCUSED;
+	ListView_SetItemState(_hSelf, _currentIndex, 0, state);
+	ListView_SetItemState(_hSelf, selected, state, state);
+	_currentIndex = selected;
+	ListView_EnsureVisible(_hSelf, selected, FALSE);
 }
 
 LRESULT TaskList::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam)
@@ -170,109 +172,34 @@ LRESULT TaskList::runProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lParam)
 	switch (Message)
 	{
 		case WM_KEYUP:
-		{
 			if (wParam == VK_CONTROL)
-			{
 				::SendMessage(_hParent, WM_COMMAND, ID_PICKEDUP, _currentIndex);
-			}
-		}
-		return TRUE;
+			return TRUE;
 
-		case WM_MOUSEWHEEL :
+		case WM_MOUSEWHEEL:
 		{
-			short zDelta = (short) HIWORD(wParam);
-			if (zDelta > 0)
-			{
-				int32_t selected = (_currentIndex - 1) < 0 ? (_nbItem - 1) : (_currentIndex - 1);
-				ListView_SetItemState(_hSelf, _currentIndex, 0, LVIS_SELECTED|LVIS_FOCUSED);
-				// tells what item(s) to be repainted
-				ListView_RedrawItems(_hSelf, _currentIndex, _currentIndex);
-				// repaint item(s)
-				UpdateWindow(_hSelf); 
-				ListView_SetItemState(_hSelf, selected, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-				// tells what item(s) to be repainted
-				ListView_RedrawItems(_hSelf, selected, selected);
-				// repaint item(s)
-				UpdateWindow(_hSelf);              
-				_currentIndex = selected;
-			}
-			else
-			{
-				int32_t selected = (_currentIndex + 1) > (_nbItem - 1) ? 0 : (_currentIndex + 1);
-				ListView_SetItemState(_hSelf, _currentIndex, 0, LVIS_SELECTED|LVIS_FOCUSED);
-				// tells what item(s) to be repainted
-				ListView_RedrawItems(_hSelf, _currentIndex, _currentIndex);
-				// repaint item(s)
-				UpdateWindow(_hSelf); 
-				ListView_SetItemState(_hSelf, selected, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-				// tells what item(s) to be repainted
-				ListView_RedrawItems(_hSelf, selected, selected);
-				// repaint item(s)
-				UpdateWindow(_hSelf);
-				_currentIndex = selected;
-			}
-			ListView_EnsureVisible(_hSelf, _currentIndex, true);
+			const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+			if (delta)
+				moveSelection(delta > 0 ? -1 : 1);
 			return TRUE;
 		}
 
-		case WM_KEYDOWN :
-		{
-			return TRUE;
-		}
-		
-
-		case WM_GETDLGCODE :
-		{
-			MSG *msg = (MSG*)lParam;
-
-			if ( msg != NULL)
+		case WM_KEYDOWN:
+			if (wParam == VK_ESCAPE)
+				::SendMessage(_hParent, WM_COMMAND, IDCANCEL, 0);
+			else if (::GetKeyState(VK_CONTROL) < 0)
 			{
-				if ((msg->message == WM_KEYDOWN) && (0x80 & GetKeyState(VK_CONTROL)))
-				{
-					// Shift+Tab is cool but I think VK_UP and VK_LEFT are also cool :-)
-					if (((msg->wParam == VK_TAB) && (0x80 & GetKeyState(VK_SHIFT))) ||
-					    (msg->wParam == VK_UP))
-					{ 
-						int32_t selected = (_currentIndex - 1) < 0 ? (_nbItem - 1) : (_currentIndex - 1);
-						ListView_SetItemState(_hSelf, _currentIndex, 0, LVIS_SELECTED|LVIS_FOCUSED);
-						// tells what item(s) to be repainted
-						ListView_RedrawItems(_hSelf, _currentIndex, _currentIndex);
-						// repaint item(s)
-						UpdateWindow(_hSelf); 
-						ListView_SetItemState(_hSelf, selected, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-						// tells what item(s) to be repainted
-						ListView_RedrawItems(_hSelf, selected, selected);
-						// repaint item(s)
-						UpdateWindow(_hSelf);              
-						_currentIndex = selected;
-					}
-					// VK_DOWN and VK_RIGHT do the same as VK_TAB does
-					else if ((msg->wParam == VK_TAB) || (msg->wParam == VK_DOWN))
-					{
-						int32_t selected = (_currentIndex + 1) > (_nbItem - 1) ? 0 : (_currentIndex + 1);
-						ListView_SetItemState(_hSelf, _currentIndex, 0, LVIS_SELECTED|LVIS_FOCUSED);
-						// tells what item(s) to be repainted
-						ListView_RedrawItems(_hSelf, _currentIndex, _currentIndex);
-						// repaint item(s)
-						UpdateWindow(_hSelf);
-						ListView_SetItemState(_hSelf, selected, LVIS_SELECTED|LVIS_FOCUSED, LVIS_SELECTED|LVIS_FOCUSED);
-						// tells what item(s) to be repainted
-						ListView_RedrawItems(_hSelf, selected, selected);
-						// repaint item(s)
-						UpdateWindow(_hSelf);              
-						_currentIndex = selected;
-					}
-					ListView_EnsureVisible(_hSelf, _currentIndex, true);
-				}
-				else
-				{
-					return TRUE;
-				}
+				if (wParam == VK_TAB)
+					moveSelection(::GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+				else if (wParam == VK_UP || wParam == VK_DOWN)
+					moveSelection(wParam == VK_UP ? -1 : 1);
 			}
-			return DLGC_WANTALLKEYS	;
-		}
+			return TRUE;
 
-		default :
+		case WM_GETDLGCODE:
+			return DLGC_WANTALLKEYS;
+
+		default:
 			return ::CallWindowProc(_defaultProc, hwnd, Message, wParam, lParam);
 	}
 }

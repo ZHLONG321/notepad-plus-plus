@@ -88,6 +88,86 @@ std::wstring Notepad_plus::currentPageDirectory() const
 	return directory;
 }
 
+void Notepad_plus::showTaskList(bool direction)
+{
+	if (TaskListDlg::_instanceCount != 0) return;
+	const HWND owner = _pPublicInterface->getHSelf();
+	const HWND focus = ::GetFocus();
+	TaskListInfo list;
+	getTaskListInfo(&list, true);
+
+	// Only this popup accepts plugin-owned items. Document List, close-MRU
+	// and other buffer consumers continue to receive real documents only.
+	struct Group
+	{
+		TaskListInfo& list;
+		HMODULE module;
+		int view;
+		static void __cdecl append(void* context, UINT_PTR id, const wchar_t* title, BOOL active)
+		{
+			if (!id || !title || !*title) return;
+			auto& group = *static_cast<Group*>(context);
+			auto& rows = group.list._tlfsLst;
+			if (active) group.list._currentIndex = static_cast<int>(rows.size());
+			rows.emplace_back(group.view, -1, title, -1, nullptr);
+			rows.back()._provider = group.module;
+			rows.back()._itemId = id;
+		}
+	};
+	const bool recentFirst = NppParameters::getInstance().getNppGUI()._styleMRU;
+	for (size_t i = 0; i < _pluginsManager.pluginCount(); ++i)
+	{
+		const auto module = _pluginsManager.pluginModule(i);
+		if (!module) continue;
+		const auto enumerate = reinterpret_cast<EnumerateSwitcherItems>(::GetProcAddress(module,"enumerateSwitcherItems"));
+		if (!enumerate || !::GetProcAddress(module,"activateSwitcherItem")) continue;
+		Group group{list, module, -1 - static_cast<int>(i)};
+		enumerate(DOCUMENT_PAGE_API_VERSION, focus, recentFirst, Group::append, &group);
+	}
+	if (list._tlfsLst.size() < 2) return;
+
+	TaskListDlg dialog;
+	dialog.init(_pPublicInterface->getHinst(), owner, _docTabIconList.getHandle(), direction);
+	dialog.items() = std::move(list);
+	const int index = dialog.doDialog();
+	const auto& rows = dialog.items()._tlfsLst;
+	if (!::IsWindow(owner)) return;
+	if (index < 0)
+	{
+		// Reactivating the owner can focus the editor even when the popup
+		// was opened from another child. Cancel should retain that child.
+		if (::GetActiveWindow() == owner && StartupNoActivate::permitsFocus() &&
+			::IsChild(owner, focus) && ::IsWindowVisible(focus) && ::IsWindowEnabled(focus))
+			::SetFocus(focus);
+		return;
+	}
+	if (static_cast<size_t>(index) >= rows.size()) return;
+
+	// The modal loop can close or reorder items. Resolve the chosen identity
+	// only after the owner has been re-enabled and can receive keyboard focus.
+	const auto& row = rows[index];
+	if (row._provider)
+	{
+		for (size_t i = 0; i < _pluginsManager.pluginCount(); ++i)
+			if (_pluginsManager.pluginModule(i) == row._provider)
+			{
+				const auto activate = reinterpret_cast<ActivateSwitcherItem>(::GetProcAddress(row._provider,"activateSwitcherItem"));
+				if (activate) activate(DOCUMENT_PAGE_API_VERSION, row._itemId);
+				break;
+			}
+		return;
+	}
+
+	if (!viewVisible(row._iView)) return;
+	const auto buffer = static_cast<BufferID>(row._bufID);
+	auto& tabs = tabsForView(row._iView);
+	if (tabs.getIndexByBuffer(buffer) < 0) return;
+	switchEditViewTo(row._iView);
+	if (currentView() != row._iView) return;
+	const int tab = tabs.getIndexByBuffer(buffer);
+	if (tab >= 0) activateDoc(static_cast<size_t>(tab));
+}
+
 void Notepad_plus::command(int id)
 {
 	if (id == IDM_FILE_OPEN_CMD)
@@ -3458,30 +3538,18 @@ void Notepad_plus::command(int id)
         case IDC_PREV_DOC :
         case IDC_NEXT_DOC :
         {
-			size_t nbDoc = viewVisible(MAIN_VIEW) ? _mainDocTab.nbItem() : 0;
-			nbDoc += viewVisible(SUB_VIEW)?_subDocTab.nbItem():0;
-
-			bool doTaskList = ((NppParameters::getInstance()).getNppGUI())._doTaskList;
-			_isFolding = true;
-			if (nbDoc > 1)
+			const bool direction = (id == IDC_NEXT_DOC) ? dirDown : dirUp;
+			if (NppParameters::getInstance().getNppGUI()._doTaskList)
+				showTaskList(direction);
+			else
 			{
-				bool direction = (id == IDC_NEXT_DOC)?dirDown:dirUp;
-				if (!doTaskList)
+				if (bothActive() || _pDocTab->nbItem() > 1)
 				{
+					_isFolding = true;
 					activateNextDoc(direction);
-				}
-				else
-				{
-					if (TaskListDlg::_instanceCount == 0)
-					{
-						TaskListDlg tld;
-						HIMAGELIST hImgLst = _docTabIconList.getHandle();
-						tld.init(_pPublicInterface->getHinst(), _pPublicInterface->getHSelf(), hImgLst, direction);
-						tld.doDialog();
-					}
+					_isFolding = false;
 				}
 			}
-			_isFolding = false;
 			_linkTriggered = true;
 		}
         break;

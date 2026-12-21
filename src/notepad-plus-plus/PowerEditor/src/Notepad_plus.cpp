@@ -5055,14 +5055,38 @@ bool Notepad_plus::switchToFile(BufferID id)
 	return activateBuffer(id,currentView());
 }
 
-void Notepad_plus::getTaskListInfo(TaskListInfo *tli)
+void Notepad_plus::getTaskListInfo(TaskListInfo *tli, bool grouped)
 {
 	tli->_currentIndex = 0;
-	auto groups = visibleViews();
-	auto active = std::find(groups.begin(),groups.end(),currentView());
-	if (active != groups.end()) std::rotate(groups.begin(),active,groups.end());
+	std::vector<int> groups;
+	if (grouped && _groupRoot)
+	{
+		// Follow the displayed layout, including groups inserted above or to
+		// the left of an older one. Group IDs need not be in screen order.
+		const auto visit = [&](const auto& self, Window* node) -> void {
+			if (const auto split = dynamic_cast<SplitterContainer*>(node))
+			{
+				self(self, split->first());
+				self(self, split->second());
+			}
+			else if (node)
+			{
+				const int view = viewForWindow(node->getHSelf());
+				if (view >= 0 && viewVisible(view)) groups.push_back(view);
+			}
+		};
+		visit(visit, _groupRoot);
+	}
+	if (groups.empty())
+	{
+		groups = visibleViews();
+		auto active = std::find(groups.begin(),groups.end(),currentView());
+		if (active != groups.end()) std::rotate(groups.begin(),active,groups.end());
+	}
+	const bool recentFirst = grouped && NppParameters::getInstance().getNppGUI()._styleMRU;
 	for (int view : groups)
 	{
+		const auto first = tli->_tlfsLst.size();
 		auto& tabs = tabsForView(view);
 		for (size_t i = 0; i < tabs.nbItem(); ++i)
 		{
@@ -5071,6 +5095,14 @@ void Notepad_plus::getTaskListInfo(TaskListInfo *tli)
 			int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
 			tli->_tlfsLst.push_back(TaskLstFnStatus(view,static_cast<int>(i),b->getFullPathName(),status,id));
 		}
+		if (recentFirst)
+			std::stable_sort(tli->_tlfsLst.begin()+first, tli->_tlfsLst.end(), [](const auto& left, const auto& right) {
+				return static_cast<Buffer*>(left._bufID)->getRecentTag() > static_cast<Buffer*>(right._bufID)->getRecentTag();
+			});
+		if (grouped && view == currentView())
+			for (size_t i = first; i < tli->_tlfsLst.size(); ++i)
+				if (tli->_tlfsLst[i]._docIndex == tabs.getCurrentTabIndex())
+					tli->_currentIndex = static_cast<int>(i);
 	}
 }
 
