@@ -73,7 +73,7 @@ private:
 	RECT _rect = {};
 	double _splitPercent = 0.;
 	int _splitterSize = 0;
-	bool _isDraged = false;
+	LONG _grabOffset = 0;
 	bool _isLeftButtonDown = false;
 	DWORD _dwFlags = 0;
 	bool _isFixed = false;
@@ -90,6 +90,7 @@ private:
 	int getClickZone(WH which);
 	void adjustZoneToDraw(RECT & rc2def, ZONE_TYPE whichZone);
 	void drawSplitter();
+	void applyPosition();
 	bool isVertical() const {return (_dwFlags & SV_VERTICAL) != 0;};
 	void paintArrow(HDC hdc, const RECT &rect, Arrow arrowDir);
 	void gotoTopLeft();

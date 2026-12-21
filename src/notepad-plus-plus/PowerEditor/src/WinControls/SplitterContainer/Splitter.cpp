@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
 #include <windows.h>
 #include "Splitter.h"
@@ -237,6 +238,26 @@ LRESULT CALLBACK Splitter::staticWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
 }
 
 
+void Splitter::applyPosition()
+{
+	// The groups are siblings of the container, not children of the divider.
+	// Finish the geometry first, then paint the exposed strip and any pending
+	// content updates together before the next captured mouse move.
+	const HWND host = ::GetParent(_hParent);
+	RECT oldBar{};
+	::GetWindowRect(_hSelf, &oldBar);
+	if (!::SetWindowPos(_hSelf, nullptr, _rect.left, _rect.top, _rect.right, _rect.bottom,
+		SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE))
+		return;
+	RECT newBar{}, damage{};
+	::GetWindowRect(_hSelf, &newBar);
+	::UnionRect(&damage, &oldBar, &newBar);
+	::MapWindowPoints(nullptr, host, reinterpret_cast<POINT*>(&damage), 2);
+	::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
+	if (host)
+		::RedrawWindow(host, &damage, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 LRESULT CALLBACK Splitter::spliterWndProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
 	switch (uMsg)
@@ -261,8 +282,8 @@ LRESULT CALLBACK Splitter::spliterWndProc(UINT uMsg, WPARAM wParam, LPARAM lPara
 
 			if (!_isFixed)
 			{
+				_grabOffset = isVertical() ? p.x : p.y;
 				::SetCapture(_hSelf);
-				_isDraged = true;
 				_isLeftButtonDown = true;
 			}
 
@@ -277,72 +298,31 @@ LRESULT CALLBACK Splitter::spliterWndProc(UINT uMsg, WPARAM wParam, LPARAM lPara
 
 		case WM_MOUSEMOVE:
 		{
-			POINT p;
-			p.x = LOWORD(lParam);
-			p.y = HIWORD(lParam);
-
-			if (isInLeftTopZone(p) || isInRightBottomZone(p))
+			const POINTS mouse = MAKEPOINTS(lParam);
+			const POINT p{ mouse.x, mouse.y };
+			if (!_isLeftButtonDown)
 			{
-				//::SetCursor(::LoadCursor(_hInst, MAKEINTRESOURCE(IDC_UP_ARROW)));
-				::SetCursor(::LoadCursor(NULL, IDC_HAND));
-				return TRUE;
+				if (isInLeftTopZone(p) || isInRightBottomZone(p))
+					::SetCursor(::LoadCursor(NULL, IDC_HAND));
+				return 0;
 			}
+			if (!(wParam & MK_LBUTTON))
+				return 0;
 
-			if ((!_isFixed) && (wParam == MK_LBUTTON) && _isLeftButtonDown)
-			{
-				POINT pt; RECT rt;
-				::GetClientRect(_hParent, &rt);
-
-				::GetCursorPos(&pt);
-				::ScreenToClient(_hParent, &pt);
-
-				if (_dwFlags & SV_HORIZONTAL)
-				{
-					if (pt.y <= 1)
-					{
-						_rect.top = 1;
-						_splitPercent = 1;
-					}
-					else
-					{
-						if (pt.y <= (rt.bottom - 5))
-						{
-							_rect.top = pt.y;
-							_splitPercent = ((pt.y * 100 / (double)rt.bottom*100) / 100);
-						}
-						else
-						{
-							_rect.top = rt.bottom - 5;
-							_splitPercent = 99;
-						}
-					}
-				}
-				else
-				{
-					if (pt.x <= 1)
-					{
-						_rect.left = 1;
-						_splitPercent = 1;
-					}
-					else
-					{
-						if (pt.x <= (rt.right - 5))
-						{
-							_rect.left = pt.x;
-							_splitPercent = ((pt.x*100 / (double)rt.right*100) / 100);
-						}
-						else
-						{
-							_rect.left = rt.right - 5;
-							_splitPercent = 99;
-						}
-					}
-				}
-
-				::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
-				::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, FALSE);
-				redraw();
-			}
+			// Captured coordinates are signed and relative to the moving divider.
+			RECT bounds{};
+			::GetClientRect(_hParent, &bounds);
+			const LONG extent = isVertical() ? bounds.right : bounds.bottom;
+			if (extent <= _splitterSize)
+				return 0;
+			LONG& position = isVertical() ? _rect.left : _rect.top;
+			const LONG next = (std::max)(1L, (std::min)(extent - _splitterSize,
+				position + (isVertical() ? p.x : p.y) - _grabOffset));
+			if (position == next)
+				return 0;
+			position = next;
+			_splitPercent = (std::max)(1.0, (std::min)(99.0, (position + _splitterSize / 2) * 100.0 / extent));
+			applyPosition();
 			return 0;
 		}
 
@@ -362,33 +342,19 @@ LRESULT CALLBACK Splitter::spliterWndProc(UINT uMsg, WPARAM wParam, LPARAM lPara
 
 			_splitPercent = 50;
 
-			::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
-			::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, FALSE);
-			redraw();
+			applyPosition();
 
 			return 0;
 		}
 
 		case WM_LBUTTONUP:
-		{
-			if (!_isFixed && _isLeftButtonDown)
-			{
-				ReleaseCapture();
-				_isLeftButtonDown = false;
-			}
+			if (_isLeftButtonDown && ::GetCapture() == _hSelf)
+				::ReleaseCapture();
 			return 0;
-		}
 
 		case WM_CAPTURECHANGED:
-		{
-			if (_isDraged)
-			{
-				::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
-				::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, TRUE);
-				_isDraged = false;
-			}
+			_isLeftButtonDown = false;
 			return 0;
-		}
 
 		case WM_ERASEBKGND:
 		{
@@ -458,7 +424,14 @@ void Splitter::resizeSpliter(RECT *pRect)
 			_rect.left = getSplitterFixPosX();
 
 	}
-	::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, TRUE);
+	if (_dwFlags & SV_RESIZEWTHPERCNT)
+	{
+		const LONG extent = isVertical() ? rect.right : rect.bottom;
+		LONG& position = isVertical() ? _rect.left : _rect.top;
+		position = (std::max)(0L, (std::min)(position, extent - _splitterSize));
+	}
+	::SetWindowPos(_hSelf, nullptr, _rect.left, _rect.top, _rect.right, _rect.bottom,
+		SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE);
 	::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
 
 	RECT rc;
@@ -486,9 +459,7 @@ void Splitter::gotoTopLeft()
 
 		_splitPercent = 1;
 
-		::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
-		::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, TRUE);
-		redraw();
+		applyPosition();
 	}
 }
 
@@ -507,9 +478,7 @@ void Splitter::gotoRightBottom()
 
 		_splitPercent = 99;
 
-		::SendMessage(_hParent, WM_RESIZE_CONTAINER, _rect.left, _rect.top);
-		::MoveWindow(_hSelf, _rect.left, _rect.top, _rect.right, _rect.bottom, TRUE);
-		redraw();
+		applyPosition();
 	}
 }
 

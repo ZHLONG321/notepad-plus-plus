@@ -227,6 +227,9 @@ void DocTabView::reSizeTo(RECT & rc)
 		(::GetWindowLongPtr(editor, GWL_STYLE) & WS_VISIBLE))
 		::ShowWindow(editor, SW_HIDE);
 
+	// A splitter can leave less space than the tab strip and borders.
+	if (rc.right < 0) rc.right = 0;
+	if (rc.bottom < 0) rc.bottom = 0;
 	_pView->reSizeTo(rc);
 	_pageRect = rc;
 	if (auto buffer = _pView->getCurrentBuffer())
@@ -259,7 +262,7 @@ void DocTabView::positionPage(DocumentPage& page, bool show) const
 	HWND window = page.window(_pView->getHSelf(), _hParent, _hInst);
 	// The tab control also covers the document area. Show the page above it
 	// without activating the host, and leave sibling order alone on resize.
-	const UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_NOZORDER);
+	const UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_NOZORDER | SWP_DEFERERASE);
 	::SetWindowPos(window, HWND_TOP, _pageRect.left, _pageRect.top, _pageRect.right, _pageRect.bottom, flags);
 	if (HWND cover = page.loadingCover(_pView->getHSelf(), _hParent))
 		::SetWindowPos(cover, HWND_TOP, _pageRect.left, _pageRect.top, _pageRect.right, _pageRect.bottom,

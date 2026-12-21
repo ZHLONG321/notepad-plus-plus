@@ -226,7 +226,8 @@ struct Pane
 		if (!view) return;
 		RECT rect{};
 		GetClientRect(window,&rect);
-		MoveWindow(view->window(),0,0,rect.right,rect.bottom,TRUE);
+		SetWindowPos(view->window(),nullptr,0,0,rect.right,rect.bottom,
+			SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE);
 	}
 	void initialize();
 	static LRESULT CALLBACK proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);

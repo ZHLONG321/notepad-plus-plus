@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
 #include <windows.h>
 #include "SplitterContainer.h"
@@ -92,6 +93,15 @@ void SplitterContainer::reSizeTo(RECT & rc)
 	_x = rc.left;
 	_y = rc.top;
 	::MoveWindow(_hSelf, _x, _y, rc.right, rc.bottom, FALSE);
+	if (rc.right <= 0 || rc.bottom <= 0)
+	{
+		// Nested groups share the main window, so shrinking this container
+		// alone would leave its document windows covering the expanded group.
+		RECT first = rc, second = rc;
+		_pWin0->reSizeTo(first);
+		_pWin1->reSizeTo(second);
+		return;
+	}
 	_splitter.resizeSpliter();
 }
 
@@ -209,26 +219,27 @@ LRESULT SplitterContainer::runProc(UINT message, WPARAM wParam, LPARAM lParam)
 			rc1.left = rc0.left += _x;
 			rc1.right = rc0.right;
 
-			if (_dwSplitterStyle & SV_VERTICAL)
+			// A collapsed nested split may have offset zero. It still partitions
+			// the container; assigning both groups its full bounds overlaps them.
+			const LONG extent = isVertical() ? rc1.right : rc1.bottom;
+			const LONG offset = isVertical() ? static_cast<LONG>(wParam) : static_cast<LONG>(lParam);
+			// Fixed panels may push part or all of the divider outside the client.
+			const auto clipped = [extent](LONG edge) { return (std::max)(0L, (std::min)(edge, extent)); };
+			const LONG start = clipped(offset);
+			const LONG end = clipped(offset + _splitter.getPhisicalSize());
+			if (isVertical())
 			{
-				if (wParam != 0)
-				{
-					rc0.right = int(wParam);
-
-					rc1.left = int(wParam) + _x + _splitter.getPhisicalSize();
-					rc1.right = rc1.right - rc1.left + _x;
-				}
+				rc0.right = start;
+				rc1.left += end;
+				rc1.right -= end;
 			}
-			else //SV_HORIZONTAL
+			else
 			{
-				if (lParam != 0)
-				{
-					rc0.bottom = int(lParam);
-
-					rc1.top   = int(lParam) + _y + _splitter.getPhisicalSize();
-					rc1.bottom = rc1.bottom - rc1.top + _y;
-				}
+				rc0.bottom = start;
+				rc1.top += end;
+				rc1.bottom -= end;
 			}
+
 			_pWin0->reSizeTo(rc0);
 			_pWin1->reSizeTo(rc1);
 
