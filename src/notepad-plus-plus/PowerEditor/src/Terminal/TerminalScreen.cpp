@@ -10,6 +10,10 @@
 #include <utility>
 #include <cwctype>
 #include <shlwapi.h>
+#include <optional>
+#include <wincrypt.h>
+
+#pragma comment(lib, "crypt32.lib")
 #include <stdexcept>
 #include <unordered_map>
 
@@ -239,6 +243,53 @@ struct TerminalScreen::Impl
     bool malformed = false;
     std::wstring workingDirectory;
 
+    // OSC 52 is an action, not screen state. Never copy it to a clone.
+    bool allowClipboard = false;
+    std::optional<std::string> pendingClipboard;
+    std::wstring clipboardWrite;
+
+    void receiveClipboard(VTermStringFragment fragment)
+    {
+        if (!allowClipboard) return;
+        if (fragment.initial) pendingClipboard.emplace();
+        if (!pendingClipboard) return;
+        auto& request = *pendingClipboard;
+        // Windows UTF-8 conversion takes an int byte count. An OSC may
+        // span many reads, so reject overflow before extending the buffer.
+        if (fragment.len > INT_MAX - request.size())
+        {
+            pendingClipboard.reset();
+            return;
+        }
+        if (fragment.len) request.append(fragment.str, fragment.len);
+        if (!fragment.final) return;
+
+        auto message = std::move(request);
+        pendingClipboard.reset();
+        // Windows Terminal ignores the target field and never replies to
+        // clipboard queries. Decode only a complete, nonempty text write.
+        const auto separator = message.find(';');
+        if (separator == std::string::npos) return;
+        const auto payload = std::string_view(message).substr(separator + 1);
+        if (payload.empty() || payload == "?" || payload.find('\0') != payload.npos) return;
+        const DWORD length = static_cast<DWORD>(payload.size());
+        constexpr DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT;
+        DWORD size = 0;
+        if (!CryptStringToBinaryA(payload.data(), length, flags, nullptr, &size, nullptr, nullptr) || !size)
+            return;
+        std::string utf8(size, '\0');
+        if (!CryptStringToBinaryA(payload.data(), length, flags,
+            reinterpret_cast<BYTE*>(utf8.data()), &size, nullptr, nullptr)) return;
+        utf8.resize(size);
+        if (utf8.empty() || utf8.find('\0') != utf8.npos) return;
+        const auto bytes = static_cast<int>(size);
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), bytes, nullptr, 0);
+        if (!count) return;
+        std::wstring text(count, L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), bytes, text.data(), count) == count)
+            clipboardWrite = std::move(text);
+    }
+
     static uint32_t storeCluster(const uint32_t* chars, size_t count, void* user) noexcept
     {
         auto& self = *static_cast<Impl*>(user);
@@ -368,6 +419,13 @@ struct TerminalScreen::Impl
 
     static int osc(int command, VTermStringFragment fragment, void* user)
     {
+        if (command == 52)
+        {
+            auto& self = *static_cast<Impl*>(user);
+            try { self.receiveClipboard(fragment); }
+            catch (...) { self.pendingClipboard.reset(); }
+            return 1;
+        }
         if (command == 7 || command == 8)
         {
             auto& self = *static_cast<Impl*>(user);
@@ -490,14 +548,17 @@ void TerminalScreen::theme(const TerminalAppearance& appearance)
     _impl->setTheme(appearance);
 }
 
-void TerminalScreen::write(std::string_view bytes)
+std::wstring TerminalScreen::write(std::string_view bytes, bool allowClipboard)
 {
+    _impl->allowClipboard = allowClipboard;
+    if (!allowClipboard) _impl->pendingClipboard.reset();
     if (!bytes.empty())
     {
         vterm_input_write(_impl->vt.get(), bytes.data(), bytes.size());
         vterm_screen_flush_damage(_impl->screen);
         _impl->collect();
     }
+    return std::exchange(_impl->clipboardWrite, {});
 }
 
 int TerminalScreen::cols() const
@@ -715,6 +776,7 @@ void TerminalScreen::button(int button, bool down, VTermModifier mods)
 
 void TerminalScreen::focus(bool active)
 {
+    if (!active) _impl->pendingClipboard.reset();
     if (active)
         vterm_state_focus_in(_impl->state);
     else

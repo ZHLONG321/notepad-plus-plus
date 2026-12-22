@@ -20,6 +20,7 @@ public:
     TerminalInteraction(HWND window, TerminalScreen& screen, bool copyOnSelect, bool middlePaste,
         const ViewEvents& events);
     ~TerminalInteraction();
+    static void copyToClipboard(HWND window, const std::wstring& text);
     void layout(int cellWidth, int cellHeight, int left, int top, HFONT font, bool dark);
     void output(); // screen contents/size changed, synchronize scroll/selection
     bool translate(MSG& msg); // handle focused search or terminal input before host accelerators

@@ -1732,6 +1732,11 @@ TerminalInteraction::TerminalInteraction(HWND window, TerminalScreen& screen, bo
 
 TerminalInteraction::~TerminalInteraction() = default;
 
+void TerminalInteraction::copyToClipboard(HWND window, const std::wstring& text)
+{
+    copyText(window, text);
+}
+
 void TerminalInteraction::layout(int cellWidth, int cellHeight, int left, int top, HFONT font, bool dark)
 {
     _impl->layout(cellWidth, cellHeight, left, top, font, dark);

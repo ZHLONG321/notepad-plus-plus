@@ -481,6 +481,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     bool showing() const { return shown && hwnd && IsWindowVisible(hwnd); }
 
+    bool canWriteClipboard() const { return focused && showing() && GetFocus() == hwnd; }
+
     const TerminalFont& primaryFont(unsigned style) const
     {
         if (fonts[style].handle) return fonts[style];
@@ -989,11 +991,17 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
         processing = true;
         const auto bytes = std::exchange(queued, {});
+        std::wstring clipboard;
         {
             ScreenReply replyScope(replying);
-            screen->write(bytes);
+            clipboard = screen->write(bytes, canWriteClipboard());
         }
         if (terminating || failed || !hwnd) return;
+        if (!clipboard.empty() && canWriteClipboard())
+        {
+            TerminalInteraction::copyToClipboard(hwnd, clipboard);
+            if (terminating || failed || !hwnd) return;
+        }
         if (typeaheadEnabled)
         {
             const bool wasPending = prediction.pending();

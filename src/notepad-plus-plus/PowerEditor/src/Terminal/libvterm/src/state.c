@@ -1840,6 +1840,8 @@ static int on_osc(int command, VTermStringFragment frag, void *user)
     case 52:
       if(state->selection.callbacks)
         osc_selection(state, frag);
+      else if(state->fallbacks && state->fallbacks->osc)
+        return (*state->fallbacks->osc)(command, frag, state->fbdata);
 
       return 1;
 

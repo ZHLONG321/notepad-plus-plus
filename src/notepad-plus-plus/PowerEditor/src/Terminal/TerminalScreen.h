@@ -38,7 +38,9 @@ public:
     std::wstring hyperlink(int row, int col) const;
     const std::wstring& directory() const;
     void theme(const TerminalAppearance& appearance);
-    void write(std::string_view bytes);
+    // Only live, focused output can request a clipboard write. Snapshots
+    // and replay never carry clipboard requests into another view.
+    std::wstring write(std::string_view bytes, bool allowClipboard = false);
     int cols() const;
     int rows() const;
     int history() const;
