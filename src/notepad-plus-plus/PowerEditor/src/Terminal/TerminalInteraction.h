@@ -26,6 +26,8 @@ public:
     bool message(UINT msg, WPARAM wp, LPARAM lp, LRESULT& result);
     int firstRow() const; // absolute top displayed row
     bool selected(int row, int col) const; // selection or current search highlight
+    bool searchHit(int row, int col) const;
+    bool linkHovered(int row, int col) const;
     const TerminalPreedit* preedit() const;
 private:
     struct Impl;

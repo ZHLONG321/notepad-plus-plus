@@ -16,6 +16,7 @@ typedef struct
 {
   /* After the bitfield */
   VTermColor   fg, bg;
+  uint32_t uri;
 
   unsigned int bold      : 1;
   unsigned int underline : 2;
@@ -38,6 +39,7 @@ typedef struct
 typedef struct
 {
   uint32_t chars[VTERM_MAX_CHARS_PER_CELL];
+  uint32_t cluster;
   ScreenPen pen;
 } ScreenCell;
 
@@ -76,7 +78,9 @@ struct VTermScreen
 static inline void clearcell(const VTermScreen *screen, ScreenCell *cell)
 {
   cell->chars[0] = 0;
+  cell->cluster = 0;
   cell->pen = screen->pen;
+  cell->pen.uri = 0;
 }
 
 static inline ScreenCell *getcell(const VTermScreen *screen, int row, int col)
@@ -178,46 +182,63 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   if(!cell)
     return 0;
 
-  int i;
-  for(i = 0; i < VTERM_MAX_CHARS_PER_CELL && info->chars[i]; i++) {
-    cell->chars[i] = info->chars[i];
-    cell->pen = screen->pen;
+  int first = pos.col;
+  int end = pos.col + info->width;
+  if(end > screen->cols)
+    end = screen->cols;
+  if(cell->chars[0] == (uint32_t)-1 && first > 0) {
+    clearcell(screen, cell - 1);
+    first--;
   }
+  if(end < screen->cols && cell[end - pos.col].chars[0] == (uint32_t)-1) {
+    clearcell(screen, cell + (end - pos.col));
+    end++;
+  }
+
+  if(!info->combining)
+    cell->pen = screen->pen;
+  cell->cluster = 0;
+  int i;
+  for(i = 0; i < VTERM_MAX_CHARS_PER_CELL && info->chars[i]; i++)
+    cell->chars[i] = info->chars[i];
   if(i < VTERM_MAX_CHARS_PER_CELL)
     cell->chars[i] = 0;
-
-  for(int col = 1; col < info->width && pos.col + col < screen->cols; col++) {
-    ScreenCell *next = getcell(screen, pos.row, pos.col + col);
-    next->chars[0] = (uint32_t)-1;
-    next->pen = cell->pen;
+  else if(info->chars[i] && screen->callbacks && screen->callbacks->store_cluster) {
+    size_t count = i + 1;
+    while(info->chars[count])
+      count++;
+    cell->cluster = (*screen->callbacks->store_cluster)(info->chars, count, screen->cbdata);
   }
-
-  VTermRect rect = {
-    .start_row = pos.row,
-    .end_row   = pos.row+1,
-    .start_col = pos.col,
-    .end_col   = pos.col+info->width,
-  };
 
   cell->pen.protected_cell = info->protected_cell;
   cell->pen.dwl            = info->dwl;
   cell->pen.dhl            = info->dhl;
+  for(int col = 1; col < info->width && pos.col + col < screen->cols; col++) {
+    ScreenCell *next = cell + col;
+    next->chars[0] = (uint32_t)-1;
+    next->cluster = 0;
+    next->pen = cell->pen;
+  }
 
+  VTermRect rect = { pos.row, pos.row + 1, first, end };
   damagerect(screen, rect);
 
   return 1;
 }
 
+static void screen_cell_to_external(const VTermScreen *screen, const ScreenCell *line,
+                                    int cols, int col, VTermScreenCell *cell);
+
+static void sb_push_cells(VTermScreen *screen, const ScreenCell *cells, int cols, bool continuation)
+{
+  for(int col = 0; col < cols; col++)
+    screen_cell_to_external(screen, cells, cols, col, screen->sb_buffer + col);
+  (*screen->callbacks->sb_pushline)(cols, screen->sb_buffer, continuation, screen->cbdata);
+}
+
 static void sb_pushline_from_row(VTermScreen *screen, ScreenCell *buffer, int row, bool continuation)
 {
-  ScreenCell *saved = screen->buffer;
-  screen->buffer = buffer;
-  VTermPos pos = { .row = row };
-  for(pos.col = 0; pos.col < screen->cols; pos.col++)
-    vterm_screen_get_cell(screen, pos, screen->sb_buffer + pos.col);
-  screen->buffer = saved;
-
-  (screen->callbacks->sb_pushline)(screen->cols, screen->sb_buffer, continuation, screen->cbdata);
+  sb_push_cells(screen, buffer + (size_t)row * screen->cols, screen->cols, continuation);
 }
 
 static int moverect_internal(VTermRect dest, VTermRect src, void *user)
@@ -239,10 +260,54 @@ static int moverect_internal(VTermRect dest, VTermRect src, void *user)
     inc_row  = +1;
   }
 
-  for(int row = init_row; row != test_row; row += inc_row)
-    memmove(getcell(screen, row, dest.start_col),
-            getcell(screen, row + downward, src.start_col),
-            cols * sizeof(ScreenCell));
+  int damage_left = dest.end_col;
+  int damage_right = dest.start_col;
+  for(int row = init_row; row != test_row; row += inc_row) {
+    ScreenCell *target = getcell(screen, row, 0);
+    ScreenCell *source = getcell(screen, row + downward, 0);
+    const bool source_starts_inside = source[src.start_col].chars[0] == (uint32_t)-1;
+    const bool source_ends_inside = src.end_col < screen->cols &&
+                                    source[src.end_col].chars[0] == (uint32_t)-1;
+    const bool target_starts_inside = dest.start_col > 0 &&
+                                      target[dest.start_col].chars[0] == (uint32_t)-1;
+    const bool target_ends_inside = dest.end_col < screen->cols &&
+                                    target[dest.end_col].chars[0] == (uint32_t)-1;
+
+    memmove(target + dest.start_col, source + src.start_col, cols * sizeof(ScreenCell));
+
+    /* ICH/DCH and partial rectangles can clip either half of a wide glyph.
+     * Remove the orphan rather than letting the adjacent cell inherit it. */
+    if(source_starts_inside) {
+      clearcell(screen, target + dest.start_col);
+      if(damage_left > dest.start_col)
+        damage_left = dest.start_col;
+      if(damage_right < dest.start_col + 1)
+        damage_right = dest.start_col + 1;
+    }
+    if(source_ends_inside) {
+      clearcell(screen, target + dest.end_col - 1);
+      if(damage_left > dest.end_col - 1)
+        damage_left = dest.end_col - 1;
+      if(damage_right < dest.end_col)
+        damage_right = dest.end_col;
+    }
+    if(target_starts_inside) {
+      clearcell(screen, target + dest.start_col - 1);
+      if(damage_left > dest.start_col - 1)
+        damage_left = dest.start_col - 1;
+      if(damage_right < dest.start_col)
+        damage_right = dest.start_col;
+    }
+    if(target_ends_inside) {
+      clearcell(screen, target + dest.end_col);
+      if(damage_left > dest.end_col)
+        damage_left = dest.end_col;
+      if(damage_right < dest.end_col + 1)
+        damage_right = dest.end_col + 1;
+    }
+  }
+  if(damage_left < damage_right)
+    damagerect(screen, (VTermRect){ dest.start_row, dest.end_row, damage_left, damage_right });
 
   return 1;
 }
@@ -269,16 +334,29 @@ static int erase_internal(VTermRect rect, int selective, void *user)
 {
   VTermScreen *screen = user;
 
+  int damage_left = rect.start_col;
+  int damage_right = rect.end_col;
   for(int row = rect.start_row; row < screen->state->rows && row < rect.end_row; row++) {
     const VTermLineInfo *info = vterm_state_get_lineinfo(screen->state, row);
+    int first = rect.start_col;
+    int end = rect.end_col;
+    if(first < end && first > 0 && getcell(screen, row, first)->chars[0] == (uint32_t)-1)
+      first--;
+    if(first < end && end < screen->cols && getcell(screen, row, end)->chars[0] == (uint32_t)-1)
+      end++;
+    if(first < damage_left)
+      damage_left = first;
+    if(end > damage_right)
+      damage_right = end;
 
-    for(int col = rect.start_col; col < rect.end_col; col++) {
+    for(int col = first; col < end; col++) {
       ScreenCell *cell = getcell(screen, row, col);
 
       if(selective && cell->pen.protected_cell)
         continue;
 
       cell->chars[0] = 0;
+      cell->cluster = 0;
       cell->pen = (ScreenPen){
         /* Only copy .fg and .bg; leave things like rv in reset state */
         .fg = screen->pen.fg,
@@ -288,6 +366,8 @@ static int erase_internal(VTermRect rect, int selective, void *user)
       cell->pen.dhl = info->doubleheight;
     }
   }
+  if(damage_left < rect.start_col || damage_right > rect.end_col)
+    damagerect(screen, (VTermRect){ rect.start_row, rect.end_row, damage_left, damage_right });
 
   return 1;
 }
@@ -508,7 +588,281 @@ static int line_popcount(ScreenCell *buffer, int row, int rows, int cols)
   return col + 1;
 }
 
-#define REFLOW (screen->reflow)
+
+static void line_from_scrollback(VTermScreen *screen, ScreenCell *line, int cols, int available)
+{
+  int col = 0;
+  for(; col < cols && col < available;) {
+    const VTermScreenCell *src = screen->sb_buffer + col;
+    ScreenCell *dst = line + col;
+    clearcell(screen, dst);
+    if(src->chars[0] == (uint32_t)-1) {
+      col++;
+      continue;
+    }
+
+    for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
+      dst->chars[i] = src->chars[i];
+      if(!src->chars[i])
+        break;
+    }
+    dst->pen.bold      = src->attrs.bold;
+    dst->pen.underline = src->attrs.underline;
+    dst->pen.italic    = src->attrs.italic;
+    dst->pen.blink     = src->attrs.blink;
+    dst->pen.reverse   = src->attrs.reverse ^ screen->global_reverse;
+    dst->pen.conceal   = src->attrs.conceal;
+    dst->pen.strike    = src->attrs.strike;
+    dst->pen.font      = src->attrs.font;
+    dst->pen.small     = src->attrs.small;
+    dst->pen.baseline  = src->attrs.baseline;
+    dst->pen.dwl       = src->attrs.dwl;
+    dst->pen.dhl       = src->attrs.dhl;
+    dst->pen.fg        = src->fg;
+    dst->pen.bg        = src->bg;
+    dst->pen.uri       = src->uri;
+    dst->cluster       = src->cluster;
+
+    if(src->width == 2 && col + 1 < cols && col + 1 < available) {
+      (dst + 1)->chars[0] = (uint32_t)-1;
+      (dst + 1)->cluster = 0;
+      (dst + 1)->pen = dst->pen;
+      col++;
+    }
+    col++;
+  }
+  for(; col < cols; col++)
+    clearcell(screen, line + col);
+}
+
+/* Walk the primary screen in logical order. A second pass copies only the
+ * visible rows and uses one scratch row for content that goes to scrollback. */
+typedef struct {
+  VTermScreen *screen;
+  ScreenCell *buffer;
+  VTermLineInfo *lines;
+  ScreenCell *scratch;
+  VTermPos old_cursor;
+  VTermPos cursor;
+  int rows, cols, first, end, top;
+  int row, col, trailing_blank;
+  bool old_phantom, phantom, occupied;
+} PrimaryReflow;
+
+static void finish_reflow_row(PrimaryReflow *flow, VTermLineInfo info)
+{
+  flow->trailing_blank = flow->occupied ? 0 : flow->trailing_blank + 1;
+
+  if(flow->buffer) {
+    ScreenCell *line = NULL;
+    if(flow->row < flow->first)
+      line = flow->scratch;
+    else if(flow->row < flow->end) {
+      int row = flow->top + flow->row - flow->first;
+      flow->lines[row] = info;
+      line = flow->buffer + (size_t)row * flow->cols;
+    }
+    if(line) {
+      for(int col = flow->col; col < flow->cols; col++)
+        clearcell(flow->screen, line + col);
+      if(flow->row < flow->first)
+        sb_push_cells(flow->screen, line, flow->cols, info.continuation);
+    }
+  }
+
+  flow->row++;
+  flow->col = 0;
+  flow->occupied = false;
+}
+
+static int wide_cell(const ScreenCell *line, int col, int end)
+{
+  return line[col].chars[0] && line[col].chars[0] != (uint32_t)-1 &&
+         col + 1 < end && line[col + 1].chars[0] == (uint32_t)-1;
+}
+
+static void walk_primary_reflow(PrimaryReflow *flow, const ScreenCell *old_buffer,
+                                const VTermLineInfo *old_lines, int old_rows, int old_cols)
+{
+  VTermLineInfo info = old_lines[0];
+  for(int row = 0; row < old_rows; row++) {
+    const ScreenCell *line = old_buffer + (size_t)row * old_cols;
+    const bool double_line = old_lines[row].doublewidth || old_lines[row].doubleheight;
+    const bool joins_next = row + 1 < old_rows && old_lines[row + 1].continuation &&
+                            !double_line && !old_lines[row + 1].doublewidth &&
+                            !old_lines[row + 1].doubleheight;
+    int old_limit = double_line ? old_cols / 2 : old_cols;
+    const int limit = double_line ? flow->cols / 2 : flow->cols;
+    if(limit < 1)
+      old_limit = 0;
+    int used = old_limit;
+    if(!joins_next) {
+      while(used > 0 && !line[used - 1].chars[0])
+        used--;
+    }
+    else if(used && !line[used - 1].chars[0] && wide_cell(line + old_cols, 0, old_cols)) {
+      /* The old line left one cell unused to wrap a wide glyph intact. */
+      used--;
+    }
+    if(flow->old_cursor.row == row && flow->old_cursor.col >= used)
+      used = flow->old_cursor.col < old_limit ? flow->old_cursor.col + 1 : old_limit;
+
+    bool mapped = false;
+    const int input_end = double_line && used > limit ? limit : used;
+    for(int col = 0; col < input_end;) {
+      const ScreenCell *cell = line + col;
+      const int old_width = 1 + wide_cell(line, col, used);
+      const int width = old_width > limit ? 1 : old_width;
+
+      if(flow->col + width > limit) {
+        if(double_line)
+          break;
+        finish_reflow_row(flow, info);
+        info = (VTermLineInfo){ .continuation = 1 };
+      }
+
+      if(cell->chars[0] != (uint32_t)-1)
+        flow->occupied |= cell->chars[0] != 0;
+      if(flow->buffer) {
+        ScreenCell *dest = NULL;
+        if(flow->row < flow->first)
+          dest = flow->scratch;
+        else if(flow->row < flow->end) {
+          int target_row = flow->top + flow->row - flow->first;
+          dest = flow->buffer + (size_t)target_row * flow->cols;
+        }
+        if(dest) {
+          if(cell->chars[0] == (uint32_t)-1)
+            clearcell(flow->screen, dest + flow->col);
+          else {
+            dest[flow->col] = *cell;
+            if(width == 2)
+              dest[flow->col + 1] = cell[1];
+          }
+        }
+      }
+
+      if(flow->old_cursor.row == row && flow->old_cursor.col >= col &&
+         flow->old_cursor.col < col + old_width) {
+        mapped = true;
+        flow->cursor = (VTermPos){ flow->row, flow->col };
+        if(flow->old_phantom) {
+          flow->phantom = flow->col + width == limit;
+          if(!flow->phantom)
+            flow->cursor.col += width;
+        }
+      }
+
+      flow->col += width;
+      col += old_width;
+    }
+
+    if(flow->old_cursor.row == row && !mapped)
+      flow->cursor = (VTermPos){ flow->row, limit > 0 ? limit - 1 : 0 };
+
+    if(!joins_next) {
+      finish_reflow_row(flow, info);
+      if(row + 1 < old_rows)
+        info = old_lines[row + 1];
+    }
+  }
+}
+
+static void resize_primary_reflow(VTermScreen *screen, int rows, int cols,
+                                  bool active, VTermStateFields *fields)
+{
+  ScreenCell *old_buffer = screen->buffers[BUFIDX_PRIMARY];
+  VTermLineInfo *old_lines = fields->lineinfos[BUFIDX_PRIMARY];
+  ScreenCell *buffer = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * (size_t)rows * cols);
+  VTermLineInfo *lines = vterm_allocator_malloc(screen->vt, sizeof(*lines) * rows);
+
+  PrimaryReflow count = {
+    .screen = screen,
+    .old_cursor = active ? fields->pos : screen->state->saved.pos,
+    .old_phantom = active && screen->state->at_phantom,
+    .cols = cols,
+  };
+  walk_primary_reflow(&count, old_buffer, old_lines, screen->rows, screen->cols);
+
+  /* Use blank rows below the cursor before displacing content above it. */
+  int end = count.row;
+  if(end > rows) {
+    int spare = count.trailing_blank;
+    if(spare > end - count.cursor.row - 1)
+      spare = end - count.cursor.row - 1;
+    if(spare > end - rows)
+      spare = end - rows;
+    end -= spare;
+  }
+  int first = end > rows ? end - rows : 0;
+  int shown = end - first;
+  int top = rows - shown;
+
+  /* A UI with persistent history may already have reflowed it to the new
+   * width. Request that width so these rows can be copied without clipping. */
+  int backfilled = 0;
+  if(screen->callbacks && screen->callbacks->sb_popline) {
+    while(backfilled < top) {
+      bool continuation = false;
+      if(!(*screen->callbacks->sb_popline)(cols, screen->sb_buffer, &continuation, screen->cbdata))
+        break;
+      int row = top - backfilled - 1;
+      line_from_scrollback(screen, buffer + (size_t)row * cols, cols, cols);
+      lines[row] = (VTermLineInfo){
+        .doublewidth = screen->sb_buffer[0].attrs.dwl,
+        .doubleheight = screen->sb_buffer[0].attrs.dhl,
+        .continuation = continuation,
+      };
+      backfilled++;
+    }
+  }
+
+  /* Overflow is emitted before any visible row is written, so reuse room
+   * for the first visible row instead of allocating another buffer. */
+  ScreenCell *scratch = first && screen->callbacks && screen->callbacks->sb_pushline
+      ? buffer : NULL;
+
+  PrimaryReflow copy = {
+    .screen = screen, .buffer = buffer, .lines = lines, .scratch = scratch,
+    .old_cursor = count.old_cursor, .old_phantom = count.old_phantom,
+    .cols = cols, .first = first, .end = end, .top = top,
+  };
+  walk_primary_reflow(&copy, old_buffer, old_lines, screen->rows, screen->cols);
+
+  int vacant = top - backfilled;
+  if(vacant) {
+    memmove(buffer, buffer + (size_t)vacant * cols, (size_t)(rows - vacant) * cols * sizeof(*buffer));
+    memmove(lines, lines + vacant, (size_t)(rows - vacant) * sizeof(*lines));
+    for(int row = rows - vacant; row < rows; row++) {
+      lines[row] = (VTermLineInfo){ 0 };
+      for(int col = 0; col < cols; col++)
+        clearcell(screen, buffer + (size_t)row * cols + col);
+    }
+  }
+
+  VTermPos cursor = count.cursor;
+  if(cursor.row < first) {
+    cursor.row = first;
+    cursor.col = 0;
+    count.phantom = false;
+  }
+  cursor.row = backfilled + cursor.row - first;
+  if(active) {
+    fields->pos = cursor;
+    fields->reflowed_cursor = true;
+    screen->state->at_phantom = count.phantom;
+    /* A subsequent chunk cannot recombine at its pre-resize coordinates. */
+    screen->state->combine_pos = (VTermPos){ -1, -1 };
+  }
+  else
+    screen->state->saved.pos = cursor;
+
+  vterm_allocator_free(screen->vt, old_buffer);
+  vterm_allocator_free(screen->vt, old_lines);
+  screen->buffers[BUFIDX_PRIMARY] = buffer;
+  fields->lineinfos[BUFIDX_PRIMARY] = lines;
+}
+
 
 static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new_cols, bool active, VTermStateFields *statefields)
 {
@@ -539,28 +893,14 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
   while(old_row >= 0) {
     int old_row_end = old_row;
-    /* TODO: Stop if dwl or dhl */
-    while(REFLOW && old_lineinfo && old_row >= 0 && old_lineinfo[old_row].continuation)
-      old_row--;
     int old_row_start = old_row;
-
-    int width = 0;
-    for(int row = old_row_start; row <= old_row_end; row++) {
-      if(REFLOW && row < (old_rows - 1) && old_lineinfo[row + 1].continuation)
-        width += old_cols;
-      else
-        width += line_popcount(old_buffer, row, old_rows, old_cols);
-    }
+    int width = line_popcount(old_buffer, old_row, old_rows, old_cols);
 
     if(final_blank_row == (new_row + 1) && width == 0)
       final_blank_row = new_row;
 
-    int new_height = REFLOW
-      ? width ? (width + new_cols - 1) / new_cols : 1
-      : 1;
-
+    int new_row_start = new_row;
     int new_row_end = new_row;
-    int new_row_start = new_row - new_height + 1;
 
     old_row = old_row_start;
     int old_col = 0;
@@ -628,11 +968,8 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
         if(old_col == old_cols) {
           old_row++;
 
-          if(!REFLOW) {
-            new_col++;
-            break;
-          }
-          old_col = 0;
+          new_col++;
+          break;
         }
 
         new_col++;
@@ -650,9 +987,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
         new_col++;
       }
 
-      new_lineinfo[new_row].continuation = REFLOW
-          ? (new_row > new_row_start)
-          : old_lineinfo[old_row_start].continuation;
+      new_lineinfo[new_row] = old_lineinfo[old_row_start];
     }
 
     old_row = old_row_start - 1;
@@ -686,42 +1021,15 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
     /* Try to backfill rows by popping scrollback buffer */
     while(new_row >= 0) {
       bool continuation = false;
-      if(!(screen->callbacks->sb_popline(old_cols, screen->sb_buffer, &continuation, screen->cbdata)))
+      if(!(screen->callbacks->sb_popline(new_cols, screen->sb_buffer, &continuation, screen->cbdata)))
         break;
-      new_lineinfo[new_row].continuation = continuation;
+      new_lineinfo[new_row] = (VTermLineInfo){
+        .doublewidth = screen->sb_buffer[0].attrs.dwl,
+        .doubleheight = screen->sb_buffer[0].attrs.dhl,
+        .continuation = continuation,
+      };
 
-      VTermPos pos = { .row = new_row };
-      for(pos.col = 0; pos.col < old_cols && pos.col < new_cols; pos.col += screen->sb_buffer[pos.col].width) {
-        VTermScreenCell *src = &screen->sb_buffer[pos.col];
-        ScreenCell *dst = &new_buffer[pos.row * new_cols + pos.col];
-
-        for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
-          dst->chars[i] = src->chars[i];
-          if(!src->chars[i])
-            break;
-        }
-
-        dst->pen.bold      = src->attrs.bold;
-        dst->pen.underline = src->attrs.underline;
-        dst->pen.italic    = src->attrs.italic;
-        dst->pen.blink     = src->attrs.blink;
-        dst->pen.reverse   = src->attrs.reverse ^ screen->global_reverse;
-        dst->pen.conceal   = src->attrs.conceal;
-        dst->pen.strike    = src->attrs.strike;
-        dst->pen.font      = src->attrs.font;
-        dst->pen.small     = src->attrs.small;
-        dst->pen.baseline  = src->attrs.baseline;
-
-        dst->pen.fg = src->fg;
-        dst->pen.bg = src->bg;
-
-        if(src->width == 2 && pos.col < (new_cols-1)) {
-          (dst + 1)->chars[0] = (uint32_t)-1;
-          (dst + 1)->pen = dst->pen;
-        }
-      }
-      for( ; pos.col < new_cols; pos.col++)
-        clearcell(screen, &new_buffer[pos.row * new_cols + pos.col]);
+      line_from_scrollback(screen, new_buffer + (size_t)new_row * new_cols, new_cols, new_cols);
       new_row--;
 
       if(active)
@@ -772,7 +1080,10 @@ static int resize(int new_rows, int new_cols, VTermStateFields *fields, void *us
     screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * new_cols);
   }
 
-  resize_buffer(screen, 0, new_rows, new_cols, !altscreen_active, fields);
+  if(screen->reflow && new_cols != old_cols)
+    resize_primary_reflow(screen, new_rows, new_cols, !altscreen_active, fields);
+  else
+    resize_buffer(screen, 0, new_rows, new_cols, !altscreen_active, fields);
   if(screen->buffers[BUFIDX_ALTSCREEN])
     resize_buffer(screen, 1, new_rows, new_cols, altscreen_active, fields);
   else if(new_rows != old_rows) {
@@ -849,7 +1160,15 @@ static int sb_clear(void *user) {
   return 0;
 }
 
+static int initpen(void *user)
+{
+  VTermScreen *screen = user;
+  screen->pen.uri = 0;
+  return 1;
+}
+
 static VTermStateCallbacks state_cbs = {
+  .initpen     = &initpen,
   .putglyph    = &putglyph,
   .movecursor  = &movecursor,
   .scrollrect  = &scrollrect,
@@ -980,12 +1299,10 @@ size_t vterm_screen_get_text(const VTermScreen *screen, char *str, size_t len, c
 }
 
 /* Copy internal to external representation of a screen cell */
-int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCell *cell)
+static void screen_cell_to_external(const VTermScreen *screen, const ScreenCell *line,
+                                    int cols, int col, VTermScreenCell *cell)
 {
-  ScreenCell *intcell = getcell(screen, pos.row, pos.col);
-  if(!intcell)
-    return 0;
-
+  const ScreenCell *intcell = line + col;
   for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
     cell->chars[i] = intcell->chars[i];
     if(!intcell->chars[i])
@@ -1008,13 +1325,18 @@ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCe
 
   cell->fg = intcell->pen.fg;
   cell->bg = intcell->pen.bg;
+  cell->uri = intcell->pen.uri;
+  cell->cluster = intcell->cluster;
 
-  if(pos.col < (screen->cols - 1) &&
-     getcell(screen, pos.row, pos.col + 1)->chars[0] == (uint32_t)-1)
-    cell->width = 2;
-  else
-    cell->width = 1;
+  cell->width = col + 1 < cols && line[col + 1].chars[0] == (uint32_t)-1 ? 2 : 1;
+}
 
+int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCell *cell)
+{
+  const ScreenCell *intcell = getcell(screen, pos.row, pos.col);
+  if(!intcell)
+    return 0;
+  screen_cell_to_external(screen, intcell - pos.col, screen->cols, pos.col, cell);
   return 1;
 }
 
@@ -1039,6 +1361,96 @@ VTermScreen *vterm_obtain_screen(VTerm *vt)
   vt->screen = screen;
 
   return screen;
+}
+
+
+int vterm_screen_copy_state(VTermScreen *dest, const VTermScreen *source)
+{
+  if(!dest || !source || dest == source || dest->rows != source->rows ||
+     dest->cols != source->cols ||
+     (dest->buffers[BUFIDX_ALTSCREEN] == NULL) != (source->buffers[BUFIDX_ALTSCREEN] == NULL))
+    return 0;
+
+  VTermState *to = dest->state;
+  const VTermState *from = source->state;
+  if(to->selection.callbacks || from->selection.callbacks)
+    return 0;
+
+  uint32_t *combine = to->combine_chars;
+  size_t combine_capacity = to->combine_chars_size;
+  if(combine_capacity < from->combine_chars_size) {
+    combine_capacity = from->combine_chars_size;
+    combine = vterm_allocator_malloc(dest->vt, combine_capacity * sizeof(*combine));
+    if(!combine)
+      return 0;
+  }
+
+  VTermState copy = *from;
+  copy.vt = dest->vt;
+  copy.callbacks = to->callbacks;
+  copy.cbdata = to->cbdata;
+  copy.fallbacks = to->fallbacks;
+  copy.fbdata = to->fbdata;
+  copy.selection = to->selection;
+  copy.tabstops = to->tabstops;
+  copy.combine_chars = combine;
+  copy.combine_chars_size = combine_capacity;
+  copy.lineinfos[0] = to->lineinfos[0];
+  copy.lineinfos[1] = to->lineinfos[1];
+  copy.lineinfo = copy.lineinfos[from->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
+
+  memcpy(copy.tabstops, from->tabstops, (dest->cols + 7) / 8);
+  memcpy(copy.combine_chars, from->combine_chars, from->combine_chars_size * sizeof(*combine));
+  for(int i = BUFIDX_PRIMARY; i <= BUFIDX_ALTSCREEN; i++) {
+    if(dest->buffers[i])
+      memcpy(dest->buffers[i], source->buffers[i],
+             sizeof(ScreenCell) * (size_t)dest->rows * dest->cols);
+    memcpy(copy.lineinfos[i], from->lineinfos[i], sizeof(VTermLineInfo) * dest->rows);
+  }
+  if(combine != to->combine_chars)
+    vterm_allocator_free(dest->vt, to->combine_chars);
+  *to = copy;
+
+  const VTermParserCallbacks *parser_callbacks = dest->vt->parser.callbacks;
+  void *parser_data = dest->vt->parser.cbdata;
+  dest->vt->parser = source->vt->parser;
+  dest->vt->parser.callbacks = parser_callbacks;
+  dest->vt->parser.cbdata = parser_data;
+  dest->vt->mode = source->vt->mode;
+
+  dest->buffer = dest->buffers[from->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
+  dest->global_reverse = source->global_reverse;
+  dest->reflow = source->reflow;
+  dest->pen = source->pen;
+  dest->damaged.start_row = -1;
+  dest->pending_scrollrect.start_row = -1;
+  return 1;
+}
+
+void vterm_screen_set_uri(VTermScreen *screen, uint32_t uri)
+{
+  screen->pen.uri = uri;
+}
+
+void vterm_screen_visit_ids(const VTermScreen *screen,
+                           void (*visit)(uint32_t, uint32_t, void *), void *user)
+{
+  if(screen->pen.uri)
+    (*visit)(screen->pen.uri, 0, user);
+
+  for(int i = BUFIDX_PRIMARY; i <= BUFIDX_ALTSCREEN; i++) {
+    const ScreenCell *buffer = screen->buffers[i];
+    if(!buffer)
+      continue;
+
+    const size_t count = (size_t)screen->rows * screen->cols;
+    for(size_t cell = 0; cell < count; cell++) {
+      const uint32_t uri = buffer[cell].pen.uri;
+      const uint32_t cluster = buffer[cell].cluster;
+      if(uri || cluster)
+        (*visit)(uri, cluster, user);
+    }
+  }
 }
 
 void vterm_screen_enable_reflow(VTermScreen *screen, bool reflow)

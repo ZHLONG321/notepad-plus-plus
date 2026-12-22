@@ -367,7 +367,7 @@ private:
 	SplitterContainer* createSplit(Window* first,Window* second,bool vertical,int ratio);
 	int fileOpenView();
 	void insertGroup(int view,Window* target,bool vertical,int ratio,bool before = false);
-	void splitTabAt(int target,bool vertical,bool before,bool clone);
+	void splitTabAt(int target,bool vertical,bool before,bool clone,bool fromCommand = false);
 	bool tabDropAt(int source, POINT point, bool preview, bool clone);
 	void showTabDropPreview(const RECT* bounds);
 	void splitCurrentView(bool vertical);

@@ -5,13 +5,81 @@
 
 #define strneq(a,b,n) (strncmp(a,b,n)==0)
 
-#if defined(DEBUG) && DEBUG > 1
-# define DEBUG_GLYPH_COMBINE
-#endif
+
+/* Bound work and storage even if the stream never stops sending combining
+ * marks. The caller consumes remaining non-printing extensions in one pass. */
+#define MAX_CLUSTER_SCALARS 256
+
+static bool regional_indicator(uint32_t ch)
+{
+  return ch >= 0x1f1e6 && ch <= 0x1f1ff;
+}
+
+static bool emoji_modifier(uint32_t ch)
+{
+  return ch >= 0x1f3fb && ch <= 0x1f3ff;
+}
+
+static bool nonprinting_extension(uint32_t ch)
+{
+  return ch == 0x200d || (ch >= 0xfe00 && ch <= 0xfe0f) ||
+         (ch >= 0xe0020 && ch <= 0xe007f) || (ch >= 0xe0100 && ch <= 0xe01ef) ||
+         vterm_unicode_is_combining(ch);
+}
+
+static bool pictographic_before(const uint32_t *chars, size_t count)
+{
+  while(count) {
+    uint32_t ch = chars[--count];
+    if(ch == 0x200d)
+      return false;
+    if(!nonprinting_extension(ch) && !emoji_modifier(ch))
+      return vterm_unicode_is_extended_pictographic(ch);
+  }
+  return false;
+}
+
+static bool extends_cluster(const uint32_t *chars, size_t count, uint32_t ch)
+{
+  if(!count)
+    return false;
+  if(nonprinting_extension(ch))
+    return true;
+  if(emoji_modifier(ch))
+    return pictographic_before(chars, count);
+  if(regional_indicator(ch))
+    return count == 1 && regional_indicator(chars[0]);
+  return chars[count - 1] == 0x200d &&
+         vterm_unicode_is_extended_pictographic(ch) && pictographic_before(chars, count - 1);
+}
+
+static int extended_width(const uint32_t *chars, size_t count, int width, uint32_t ch)
+{
+  if(width >= 2 || count == 0)
+    return width;
+  if(regional_indicator(ch) || emoji_modifier(ch) ||
+     (ch == 0xfe0f && vterm_unicode_is_extended_pictographic(chars[0])) ||
+     (ch == 0x20e3 && ((chars[0] >= '0' && chars[0] <= '9') || chars[0] == '#' || chars[0] == '*')) ||
+     (!nonprinting_extension(ch) && !emoji_modifier(ch)))
+    return 2;
+  return width;
+}
+
+static bool at_last_glyph(const VTermState *state)
+{
+  if(state->combine_pos.row != state->pos.row || state->combine_pos.col < 0 ||
+     state->combine_width <= 0 || !state->combine_chars[0])
+    return false;
+
+  const int after = state->combine_pos.col + state->combine_width;
+  return after == state->pos.col ||
+         (state->combine_pos.col == state->pos.col && after == THISROWWIDTH(state));
+}
 
 /* Some convenient wrappers to make callback functions easier */
 
-static void putglyph(VTermState *state, const uint32_t chars[], int width, VTermPos pos)
+static void putglyph_with_flags(VTermState *state, const uint32_t chars[],
+                                int width, VTermPos pos, bool combining)
 {
   VTermGlyphInfo info = {
     .chars = chars,
@@ -19,6 +87,7 @@ static void putglyph(VTermState *state, const uint32_t chars[], int width, VTerm
     .protected_cell = state->protected_cell,
     .dwl = state->lineinfo[pos.row].doublewidth,
     .dhl = state->lineinfo[pos.row].doubleheight,
+    .combining = combining,
   };
 
   if(state->callbacks && state->callbacks->putglyph)
@@ -33,8 +102,10 @@ static void updatecursor(VTermState *state, VTermPos *oldpos, int cancel_phantom
   if(state->pos.col == oldpos->col && state->pos.row == oldpos->row)
     return;
 
-  if(cancel_phantom)
+  if(cancel_phantom) {
     state->at_phantom = 0;
+    state->combine_pos.row = -1;
+  }
 
   if(state->callbacks && state->callbacks->movecursor)
     if((*state->callbacks->movecursor)(state->pos, *oldpos, state->mode.cursor_visible, state->cbdata))
@@ -43,6 +114,11 @@ static void updatecursor(VTermState *state, VTermPos *oldpos, int cancel_phantom
 
 static void erase(VTermState *state, VTermRect rect, int selective)
 {
+  if(state->combine_pos.row >= rect.start_row && state->combine_pos.row < rect.end_row &&
+     state->combine_pos.col < rect.end_col &&
+     state->combine_pos.col + state->combine_width > rect.start_col)
+    state->combine_pos.row = -1;
+
   if(rect.end_col == state->cols) {
     /* If we're erasing the final cells of any lines, cancel the continuation
      * marker on the subsequent line
@@ -59,6 +135,8 @@ static void erase(VTermState *state, VTermRect rect, int selective)
 static VTermState *vterm_state_new(VTerm *vt)
 {
   VTermState *state = vterm_allocator_malloc(vt, sizeof(VTermState));
+  if(!state)
+    return NULL;
 
   state->vt = vt;
 
@@ -82,8 +160,13 @@ static VTermState *vterm_state_new(VTerm *vt)
 
   state->bold_is_highbright = 0;
 
-  state->combine_chars_size = 16;
+  state->combine_chars_size = MAX_CLUSTER_SCALARS + 1;
   state->combine_chars = vterm_allocator_malloc(state->vt, state->combine_chars_size * sizeof(state->combine_chars[0]));
+  if(!state->combine_chars) {
+    vterm_allocator_free(vt, state);
+    return NULL;
+  }
+  state->combine_pos.row = -1;
 
   state->tabstops = vterm_allocator_malloc(state->vt, (state->cols + 7) / 8);
 
@@ -113,6 +196,10 @@ static void scroll(VTermState *state, VTermRect rect, int downward, int rightwar
 {
   if(!downward && !rightward)
     return;
+  if(state->combine_pos.row >= rect.start_row && state->combine_pos.row < rect.end_row &&
+     state->combine_pos.col < rect.end_col &&
+     state->combine_pos.col + state->combine_width > rect.start_col)
+    state->combine_pos.row = -1;
 
   int rows = rect.end_row - rect.start_row;
   if(downward > rows)
@@ -169,19 +256,6 @@ static void linefeed(VTermState *state)
   }
   else if(state->pos.row < state->rows-1)
     state->pos.row++;
-}
-
-static void grow_combine_buffer(VTermState *state)
-{
-  size_t    new_size = state->combine_chars_size * 2;
-  uint32_t *new_chars = vterm_allocator_malloc(state->vt, new_size * sizeof(new_chars[0]));
-
-  memcpy(new_chars, state->combine_chars, state->combine_chars_size * sizeof(new_chars[0]));
-
-  vterm_allocator_free(state->vt, state->combine_chars);
-
-  state->combine_chars = new_chars;
-  state->combine_chars_size = new_size;
 }
 
 static void set_col_tabstop(VTermState *state, int col)
@@ -300,135 +374,105 @@ static int on_text(const char bytes[], size_t len, void *user)
   if(state->gsingle_set && npoints)
     state->gsingle_set = 0;
 
-  int i = 0;
 
-  /* This is a combining char. that needs to be merged with the previous
-   * glyph output */
-  if(vterm_unicode_is_combining(codepoints[i])) {
-    /* See if the cursor has moved since */
-    if(state->pos.row == state->combine_pos.row && state->pos.col == state->combine_pos.col + state->combine_width) {
-#ifdef DEBUG_GLYPH_COMBINE
-      int printpos;
-      printf("DEBUG: COMBINING SPLIT GLYPH of chars {");
-      for(printpos = 0; state->combine_chars[printpos]; printpos++)
-        printf("U+%04x ", state->combine_chars[printpos]);
-      printf("} + {");
-#endif
-
-      /* Find where we need to append these combining chars */
-      int saved_i = 0;
-      while(state->combine_chars[saved_i])
-        saved_i++;
-
-      /* Add extra ones */
-      while(i < npoints && vterm_unicode_is_combining(codepoints[i])) {
-        if(saved_i >= state->combine_chars_size)
-          grow_combine_buffer(state);
-        state->combine_chars[saved_i++] = codepoints[i++];
+  uint32_t chars[MAX_CLUSTER_SCALARS + 1];
+  for(int i = 0; i < npoints;) {
+    size_t count = 0;
+    bool combining = false;
+    if(i == 0 && at_last_glyph(state) &&
+       (nonprinting_extension(codepoints[i]) || emoji_modifier(codepoints[i]) ||
+        regional_indicator(codepoints[i]) || vterm_unicode_is_extended_pictographic(codepoints[i]))) {
+      while(state->combine_chars[count]) {
+        chars[count] = state->combine_chars[count];
+        count++;
       }
-      if(saved_i >= state->combine_chars_size)
-        grow_combine_buffer(state);
-      state->combine_chars[saved_i] = 0;
-
-#ifdef DEBUG_GLYPH_COMBINE
-      for(; state->combine_chars[printpos]; printpos++)
-        printf("U+%04x ", state->combine_chars[printpos]);
-      printf("}\n");
-#endif
-
-      /* Now render it */
-      putglyph(state, state->combine_chars, state->combine_width, state->combine_pos);
+      /* At capacity a printable scalar following a joiner starts a new
+       * cell. Retrying it against the full previous cell cannot advance i. */
+      combining = (count < MAX_CLUSTER_SCALARS ||
+                   nonprinting_extension(codepoints[i]) || emoji_modifier(codepoints[i])) &&
+                  extends_cluster(chars, count, codepoints[i]);
     }
+
+    int width;
+    if(combining)
+      width = state->combine_width;
     else {
-      DEBUG_LOG("libvterm: TODO: Skip over split char+combining\n");
+      const uint32_t ch = codepoints[i++];
+      chars[0] = ch;
+      count = 1;
+      width = vterm_unicode_width(ch);
+      /* Preserve a standalone mark without overwriting the next glyph. */
+      if(width < 1)
+        width = 1;
     }
-  }
 
-  for(; i < npoints; i++) {
-    // Try to find combining characters following this
-    int glyph_starts = i;
-    int glyph_ends;
-    for(glyph_ends = i + 1;
-        (glyph_ends < npoints) && (glyph_ends < glyph_starts + VTERM_MAX_CHARS_PER_CELL);
-        glyph_ends++)
-      if(!vterm_unicode_is_combining(codepoints[glyph_ends]))
+    bool changed = !combining;
+    while(i < npoints) {
+      uint32_t ch = codepoints[i];
+      if(count == MAX_CLUSTER_SCALARS) {
+        if(!nonprinting_extension(ch) && !emoji_modifier(ch))
+          break;
+        i++;
+        continue;
+      }
+      if(!extends_cluster(chars, count, ch))
         break;
-
-    int width = 0;
-
-    uint32_t chars[VTERM_MAX_CHARS_PER_CELL + 1];
-
-    for( ; i < glyph_ends; i++) {
-      chars[i - glyph_starts] = codepoints[i];
-      int this_width = vterm_unicode_width(codepoints[i]);
-#ifdef DEBUG
-      if(this_width < 0) {
-        fprintf(stderr, "Text with negative-width codepoint U+%04x\n", codepoints[i]);
-        abort();
-      }
-#endif
-      width += this_width;
-    }
-
-    while(i < npoints && vterm_unicode_is_combining(codepoints[i]))
+      width = extended_width(chars, count, width, ch);
+      chars[count++] = ch;
+      changed = true;
       i++;
-
-    chars[glyph_ends - glyph_starts] = 0;
-    i--;
-
-#ifdef DEBUG_GLYPH_COMBINE
-    int printpos;
-    printf("DEBUG: COMBINED GLYPH of %d chars {", glyph_ends - glyph_starts);
-    for(printpos = 0; printpos < glyph_ends - glyph_starts; printpos++)
-      printf("U+%04x ", chars[printpos]);
-    printf("}, onscreen width %d\n", width);
-#endif
-
-    if(state->at_phantom || state->pos.col + width > THISROWWIDTH(state)) {
-      linefeed(state);
-      state->pos.col = 0;
-      state->at_phantom = 0;
-      state->lineinfo[state->pos.row].continuation = 1;
     }
+    if(!changed)
+      continue;
 
-    if(state->mode.insert) {
-      /* TODO: This will be a little inefficient for large bodies of text, as
-       * it'll have to 'ICH' effectively before every glyph. We should scan
-       * ahead and ICH as many times as required
-       */
-      VTermRect rect = {
-        .start_row = state->pos.row,
-        .end_row   = state->pos.row + 1,
-        .start_col = state->pos.col,
-        .end_col   = THISROWWIDTH(state),
-      };
-      scroll(state, rect, 0, -1);
-    }
-
-    putglyph(state, chars, width, state->pos);
-
-    if(i == npoints - 1) {
-      /* End of the buffer. Save the chars in case we have to combine with
-       * more on the next call */
-      int save_i;
-      for(save_i = 0; chars[save_i]; save_i++) {
-        if(save_i >= state->combine_chars_size)
-          grow_combine_buffer(state);
-        state->combine_chars[save_i] = chars[save_i];
-      }
-      if(save_i >= state->combine_chars_size)
-        grow_combine_buffer(state);
-      state->combine_chars[save_i] = 0;
-      state->combine_width = width;
-      state->combine_pos = state->pos;
-    }
-
-    if(state->pos.col + width >= THISROWWIDTH(state)) {
-      if(state->mode.autowrap)
-        state->at_phantom = 1;
+    chars[count] = 0;
+    VTermPos glyph;
+    if(combining) {
+      glyph = state->combine_pos;
+      /* A width change discovered in a later chunk may have no remaining
+       * column. Keep the text and its existing cell in that case. */
+      if(glyph.col + width > THISROWWIDTH(state))
+        width = state->combine_width;
     }
     else {
-      state->pos.col += width;
+      if(width > THISROWWIDTH(state))
+        width = 1;
+      if(state->at_phantom || state->pos.col + width > THISROWWIDTH(state)) {
+        linefeed(state);
+        state->pos.col = 0;
+        state->at_phantom = 0;
+        state->lineinfo[state->pos.row].continuation = 1;
+        if(width > THISROWWIDTH(state))
+          width = 1;
+      }
+
+      if(state->mode.insert) {
+        VTermRect rect = {
+          .start_row = state->pos.row,
+          .end_row   = state->pos.row + 1,
+          .start_col = state->pos.col,
+          .end_col   = THISROWWIDTH(state),
+        };
+        scroll(state, rect, 0, -width);
+      }
+      glyph = state->pos;
+    }
+
+    putglyph_with_flags(state, chars, width, glyph, combining);
+
+    if(glyph.col + width >= THISROWWIDTH(state)) {
+      state->pos.col = glyph.col;
+      state->at_phantom = state->mode.autowrap;
+    }
+    else {
+      state->pos.col = glyph.col + width;
+      state->at_phantom = 0;
+    }
+
+    if(i == npoints) {
+      memcpy(state->combine_chars, chars, (count + 1) * sizeof(chars[0]));
+      state->combine_width = width;
+      state->combine_pos = glyph;
     }
   }
 
@@ -649,7 +693,7 @@ static int on_escape(const char *bytes, size_t len, void *user)
         uint32_t E[] = { 'E', 0 };
         for(pos.row = 0; pos.row < state->rows; pos.row++)
           for(pos.col = 0; pos.col < ROWWIDTH(state, pos.row); pos.col++)
-            putglyph(state, E, 1, pos);
+            putglyph_with_flags(state, E, 1, pos, false);
         break;
       }
 
@@ -1231,18 +1275,19 @@ static int on_csi(const char *leader, const long args[], int argcount, const cha
 
   case 0x62: { // REP - ECMA-48 8.3.103
     const int row_width = THISROWWIDTH(state);
+    if(!state->combine_chars[0] || state->combine_width <= 0 || state->at_phantom)
+      break;
     count = CSI_ARG_COUNT(args[0]);
-    col = state->pos.col + count;
-    UBOUND(col, row_width);
-    while (state->pos.col < col) {
-      putglyph(state, state->combine_chars, state->combine_width, state->pos);
-      state->pos.col += state->combine_width;
-    }
-    if (state->pos.col + state->combine_width >= row_width) {
-      if (state->mode.autowrap) {
-        state->at_phantom = 1;
+    while(count-- > 0 && state->pos.col + state->combine_width <= row_width) {
+      state->combine_pos = state->pos;
+      putglyph_with_flags(state, state->combine_chars, state->combine_width, state->pos, false);
+      if(state->pos.col + state->combine_width == row_width) {
+        state->at_phantom = state->mode.autowrap;
         cancel_phantom = 0;
+        break;
       }
+      state->pos.col += state->combine_width;
+      cancel_phantom = 0;
     }
     break;
   }
@@ -2024,7 +2069,7 @@ static int on_resize(int rows, int cols, void *user)
 
   state->lineinfo = state->lineinfos[state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
 
-  if(state->at_phantom && state->pos.col < cols-1) {
+  if(!fields.reflowed_cursor && state->at_phantom && state->pos.col < cols-1) {
     state->at_phantom = 0;
     state->pos.col++;
   }
@@ -2038,7 +2083,7 @@ static int on_resize(int rows, int cols, void *user)
   if(state->pos.col >= cols)
     state->pos.col = cols - 1;
 
-  updatecursor(state, &oldpos, 1);
+  updatecursor(state, &oldpos, !fields.reflowed_cursor);
 
   return 1;
 }
@@ -2062,6 +2107,8 @@ VTermState *vterm_obtain_state(VTerm *vt)
     return vt->state;
 
   VTermState *state = vterm_state_new(vt);
+  if(!state)
+    return NULL;
   vt->state = state;
 
   vterm_parser_set_callbacks(vt, &parser_callbacks, state);
@@ -2121,6 +2168,9 @@ void vterm_state_reset(VTermState *state, int hard)
   state->gsingle_set = 0;
 
   state->protected_cell = 0;
+  state->combine_chars[0] = 0;
+  state->combine_pos.row = -1;
+  state->combine_width = 0;
 
   // Initialise the props
   settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, 1);
@@ -2205,6 +2255,8 @@ int vterm_state_set_termprop(VTermState *state, VTermProp prop, VTermValue *val)
     state->mode.screen = val->boolean;
     return 1;
   case VTERM_PROP_ALTSCREEN:
+    if(state->mode.alt_screen != val->boolean)
+      state->combine_pos.row = -1;
     state->mode.alt_screen = val->boolean;
     state->lineinfo = state->lineinfos[state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
     if(state->mode.alt_screen) {

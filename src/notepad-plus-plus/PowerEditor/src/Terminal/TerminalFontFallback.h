@@ -68,7 +68,7 @@ class TerminalFontFallback
         }
     };
 
-    using Cell = std::array<uint32_t, VTERM_MAX_CHARS_PER_CELL>;
+    using Cell = TerminalGlyph;
     struct Face
     {
         Ptr<IDWriteFont> font;
@@ -83,7 +83,7 @@ class TerminalFontFallback
     Ptr<IDWriteFontCollection> collection;
     std::vector<std::unique_ptr<Face>> faces;
     // The same code point can occur in different styles and cell widths.
-    using Key = std::pair<unsigned, Cell>;
+    using Key = std::pair<unsigned, std::wstring>;
     std::map<Key, HFONT> matches;
     int height;
     BYTE quality;
@@ -199,18 +199,18 @@ public:
         if (matches.size() > screenCells) matches.clear();
     }
 
-    HFONT find(HDC dc, const uint32_t (&chars)[VTERM_MAX_CHARS_PER_CELL], std::wstring_view text,
+    HFONT find(HDC dc, TerminalGlyph chars, std::wstring_view text,
         unsigned style, int pixels)
     {
         Key key{};
         key.first = static_cast<unsigned>(pixels) * 4u + style;
-        for (size_t i = 0; i < key.second.size() && chars[i]; ++i) key.second[i] = chars[i];
-        const auto [it, inserted] = matches.try_emplace(key, nullptr);
+        key.second.assign(text);
+        const auto [it, inserted] = matches.try_emplace(std::move(key), nullptr);
         if (inserted)
         {
-            it->second = lookup(dc, key.second, text, style, pixels);
+            it->second = lookup(dc, chars, text, style, pixels);
             if (!it->second && (style & 1))
-                it->second = lookup(dc, key.second, text, style & ~1u, pixels);
+                it->second = lookup(dc, chars, text, style & ~1u, pixels);
         }
         return it->second;
     }

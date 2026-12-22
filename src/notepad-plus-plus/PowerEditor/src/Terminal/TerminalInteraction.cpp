@@ -1,6 +1,7 @@
 // This file is part of Notepad++ and is distributed under GPL-3.0-or-later.
 #include "TerminalInteraction.h"
 #include "TerminalView.h"
+#include "TerminalLinks.h"
 
 #include <imm.h>
 #include <windowsx.h>
@@ -11,6 +12,11 @@
 #include <iterator>
 #include <optional>
 #include <utility>
+#include <stdexcept>
+
+// Boost applies this fixed match-attempt limit with bidirectional iterators.
+#define BOOST_REGEX_MAX_STATE_COUNT 250000
+#include <boost/regex.hpp>
 
 #pragma comment(lib, "imm32.lib")
 
@@ -197,9 +203,61 @@ uint32_t imeCodepoint(std::wstring_view text, size_t& offset)
 }
 
 constexpr int searchEditId = 100;
-constexpr int findPreviousId = 101;
-constexpr int findNextId = 102;
-constexpr int closeSearchId = 103;
+constexpr UINT_PTR searchTimer = 3;
+constexpr UINT searchDebounce = 55;
+constexpr UINT searchRefresh = 15;
+enum SearchControl { queryEdit, matchCaseButton, regexButton, previousButton, nextButton, closeButton, searchCount };
+
+class RegexPosition
+{
+public:
+    using iterator_category = std::bidirectional_iterator_tag;
+    using value_type = wchar_t;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const wchar_t*;
+    using reference = const wchar_t&;
+
+    explicit RegexPosition(pointer text = nullptr) : current(text) {}
+    reference operator*() const { return *current; }
+    bool operator==(RegexPosition other) const { return current == other.current; }
+    bool operator!=(RegexPosition other) const { return !(*this == other); }
+    RegexPosition& operator++() { ++current; return *this; }
+    RegexPosition& operator--() { --current; return *this; }
+    RegexPosition operator++(int) { auto old = *this; ++*this; return old; }
+    RegexPosition operator--(int) { auto old = *this; --*this; return old; }
+
+    pointer current;
+};
+
+using RegexIterator = boost::regex_iterator<RegexPosition>;
+
+struct SearchLine
+{
+    std::wstring text;
+    std::vector<Position> cells;
+    std::vector<int> columns;
+    RegexIterator regex;
+    int nextRow = 0;
+    int literalOffset = 0;
+    bool matching = false;
+
+    void reset(int row)
+    {
+        regex = {};
+        text.clear();
+        cells.clear();
+        nextRow = row;
+        literalOffset = 0;
+        matching = false;
+    }
+};
+
+struct SearchRequest
+{
+    Position start;
+    bool backwards;
+    bool inclusive;
+};
 }
 
 struct TerminalInteraction::Impl
@@ -209,6 +267,7 @@ struct TerminalInteraction::Impl
     const bool copyOnSelect;
     const bool middlePaste;
     const ViewEvents& events;
+    TerminalLinks links;
     int width = 1, height = 1, left = 0, top = 0;
     int viewRow = 0, wheel = 0;
     long long discarded;
@@ -226,19 +285,32 @@ struct TerminalInteraction::Impl
     DWORD clickTick = 0;
     int clicks = 0, reportedButtons = 0;
     bool selecting = false, selectionChanged = false, rectangle = false;
-    std::array<HWND, 4> search{};
+    bool localRightDown = false, trackingMouse = false, linkHover = false, linkPress = false;
+    std::array<HWND, searchCount> search{};
+    bool matchCase = false, useRegex = false;
+    bool queryChanged = false, searchOutput = false, searchScheduled = false, invalidQuery = false;
+    bool indexedAlternate = false;
+    int searchRow = 0, indexedHistory = 0, indexedColumns = 0, indexedRows = 0;
+    long long indexedDiscarded = 0;
+    std::wstring query;
+    std::optional<boost::wregex> expression;
+    SearchLine searchLine;
+    std::vector<Selection> searchMatches;
+    std::optional<SearchRequest> searchRequest;
     HBRUSH searchBackground = nullptr, missingBackground = nullptr;
     HFONT font = nullptr;
 
     Impl(HWND owner, TerminalScreen& terminal, bool autoCopy, bool middle, const ViewEvents& callbacks) :
         window(owner), screen(terminal), copyOnSelect(autoCopy), middlePaste(middle), events(callbacks),
-        discarded(terminal.discarded()), alternate(terminal.alternate())
+        links(terminal, callbacks), discarded(terminal.discarded()), alternate(terminal.alternate())
     {
         updateScroll();
     }
 
     ~Impl()
     {
+        if (searchScheduled)
+            KillTimer(window, searchTimer);
         for (const auto control : search)
             if (control && IsWindow(control))
                 DestroyWindow(control);
@@ -275,6 +347,7 @@ struct TerminalInteraction::Impl
         follow = viewRow == screen.history();
         if (old != viewRow)
         {
+            clearLinkHover();
             updateScroll();
             placeIme();
             repaint();
@@ -499,7 +572,7 @@ struct TerminalInteraction::Impl
         if (!selecting)
             return;
         selecting = false;
-        if (GetCapture() == window)
+        if (!reportedButtons && GetCapture() == window)
             ReleaseCapture();
         if (copyOnSelect && selectionChanged && selection && IsWindowVisible(window))
             copyText(window, selectedText());
@@ -589,12 +662,44 @@ struct TerminalInteraction::Impl
         }
     }
 
+    bool overGrid(POINT point) const
+    {
+        return point.x >= left && point.y >= top &&
+            point.x < left + static_cast<long long>(screen.cols()) * width &&
+            point.y < top + static_cast<long long>(screen.rows()) * height;
+    }
+
+    void clearLinkHover()
+    {
+        links.clear();
+        linkPress = false;
+        if (std::exchange(linkHover, false))
+            repaint();
+    }
+
+    bool updateLinkHover(POINT point)
+    {
+        if (!overGrid(point))
+        {
+            clearLinkHover();
+            return false;
+        }
+        const auto position = glyph(point, false);
+        if (linkHover && links.hovered(position.row, position.col))
+            return true;
+        links.hover(position.row, position.col);
+        const bool hit = links.hovered(position.row, position.col);
+        if (std::exchange(linkHover, hit) || hit)
+            repaint();
+        return hit;
+    }
+
     void reportPosition(POINT point)
     {
         const auto position = glyph(point, false);
-        if (position.row >= screen.history())
-            screen.mouse(position.row - screen.history(), position.col,
-                modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
+        if (reportedButtons || position.row >= screen.history())
+            screen.mouse(std::clamp(position.row - screen.history(), 0, screen.rows() - 1),
+                position.col, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
     }
 
     bool pointer(UINT msg, WPARAM wp, LPARAM lp)
@@ -626,24 +731,40 @@ struct TerminalInteraction::Impl
         }
 
         const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const bool shift = down(VK_SHIFT);
+        const bool report = screen.mouseEnabled() && !shift && firstRow() == screen.history();
         if (msg == WM_MOUSEMOVE)
         {
-            if (selecting)
+            if (selecting && (point.x != lastClick.x || point.y != lastClick.y))
             {
-                if (point.x != lastClick.x || point.y != lastClick.y)
-                    moveSelection(point);
+                clearLinkHover();
+                moveSelection(point);
             }
-            else if (screen.mouseEnabled() && !down(VK_SHIFT) && firstRow() == screen.history())
+            if (reportedButtons || (!selecting && report))
+            {
+                clearLinkHover();
                 reportPosition(point);
+            }
+            else if (!selecting)
+            {
+                if (!trackingMouse)
+                {
+                    TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+                    trackingMouse = TrackMouseEvent(&track) != FALSE;
+                }
+                if (updateLinkHover(point))
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                else
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            }
             return true;
         }
 
-        const bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
-            msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDOWN;
+        const bool press = msg != WM_LBUTTONUP && msg != WM_MBUTTONUP && msg != WM_RBUTTONUP;
         int button = 0;
         if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP)
             button = 1;
-        else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
+        else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK || msg == WM_MBUTTONUP)
             button = 2;
         else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_RBUTTONUP)
             button = 3;
@@ -651,37 +772,55 @@ struct TerminalInteraction::Impl
             return false;
         if (press)
             SetFocus(window);
-        if (button == 2 && middlePaste)
-        {
-            if (press)
-                paste();
-            return true;
-        }
-        if (button == 1 && !press && selecting)
-        {
-            finishSelection();
-            return true;
-        }
+
         const int mask = 1 << button;
-        if ((reportedButtons & mask) || (press && screen.mouseEnabled() && !down(VK_SHIFT) &&
-            firstRow() == screen.history()))
+        // The recipient of a button press also owns its release, even when Shift or mouse mode changes.
+        if ((reportedButtons & mask) || (press && report))
         {
+            clearLinkHover();
             if (press)
             {
                 reportedButtons |= mask;
                 SetCapture(window);
             }
-            else
-                reportedButtons &= ~mask;
             reportPosition(point);
-            screen.button(button, press, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
-            if (!reportedButtons && GetCapture() == window)
-                ReleaseCapture();
+            screen.button(button, press, modifiers(down(VK_CONTROL), down(VK_MENU), shift));
+            if (!press)
+            {
+                reportedButtons &= ~mask;
+                if (!reportedButtons && !selecting && GetCapture() == window)
+                    ReleaseCapture();
+            }
+            return true;
         }
-        else if (button == 1 && press)
-            startSelection(point, down(VK_SHIFT));
 
-        if (button == 3 && !press && !selecting)
+        if (button == 1)
+        {
+            if (press)
+            {
+                linkPress = msg == WM_LBUTTONDOWN && !shift && !down(VK_MENU) && updateLinkHover(point);
+                startSelection(point, shift);
+                linkPress = linkPress && clicks == 1;
+            }
+            else if (selecting)
+            {
+                const auto position = glyph(point, false);
+                const bool activate = linkPress && !selectionChanged && overGrid(point) &&
+                    links.hovered(position.row, position.col);
+                linkPress = false;
+                finishSelection();
+                if (activate && IsWindowVisible(window))
+                    links.activate(position.row, position.col);
+            }
+        }
+        else if (button == 2)
+        {
+            if (press && middlePaste)
+                paste();
+        }
+        else if (press)
+            localRightDown = true;
+        else if (std::exchange(localRightDown, false) && !selecting)
         {
             RECT client{};
             POINT location = point;
@@ -693,7 +832,7 @@ struct TerminalInteraction::Impl
 
     bool searchOpen() const
     {
-        return search[0] && IsWindowVisible(search[0]);
+        return search[queryEdit] && (GetWindowLongPtrW(search[queryEdit], GWL_STYLE) & WS_VISIBLE) != 0;
     }
 
     void layoutSearch()
@@ -704,8 +843,8 @@ struct TerminalInteraction::Impl
         GetClientRect(window, &client);
         const int boxWidth = std::clamp(client.right - 12, 0L, 310L);
         const int boxHeight = (std::max)(height + 6, 22);
-        const int buttonWidth = (std::min)(boxHeight, boxWidth / 5);
-        const int editWidth = (std::max)(0, boxWidth - 3 * buttonWidth);
+        const int buttonWidth = (std::min)(boxHeight, boxWidth / searchCount);
+        const int editWidth = boxWidth - (searchCount - 1) * buttonWidth;
         int x = (std::max)(0L, client.right - boxWidth - 6);
         const int y = 6;
         for (size_t i = 0; i < search.size(); ++i)
@@ -720,7 +859,7 @@ struct TerminalInteraction::Impl
     bool createSearch()
     {
         const auto module = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
-        constexpr std::array<const wchar_t*, 4> captions{L"", L"\u2191", L"\u2193", L"\u00d7"};
+        constexpr std::array<const wchar_t*, searchCount> captions{L"", L"Aa", L".*", L"\u2191", L"\u2193", L"\u00d7"};
         for (size_t i = 0; i < search.size(); ++i)
         {
             const DWORD controlStyle = i == 0 ? WS_BORDER | ES_AUTOHSCROLL : BS_OWNERDRAW;
@@ -756,6 +895,7 @@ struct TerminalInteraction::Impl
             ShowWindow(control, SW_SHOWNA);
         SetFocus(search[0]);
         SendMessageW(search[0], EM_SETSEL, 0, -1);
+        find(false, true);
     }
 
     void closeSearch()
@@ -763,105 +903,276 @@ struct TerminalInteraction::Impl
         for (const auto control : search)
             if (control)
                 ShowWindow(control, SW_HIDE);
+        if (searchScheduled)
+            KillTimer(window, searchTimer);
+        searchScheduled = queryChanged = searchOutput = invalidQuery = false;
+        searchRequest.reset();
         match.reset();
         selection.reset();
+        query.clear();
+        searchLine = {};
+        expression.reset();
+        std::vector<Selection>().swap(searchMatches);
         miss = false;
         SetFocus(window);
         repaint();
     }
 
-    std::optional<Selection> findInLine(int startRow, int endRow, std::wstring_view query,
-        bool backwards, std::optional<Position> boundary, bool inclusive) const
+    auto matchAtOrAfter(Position position) const
     {
-        std::wstring text;
-        std::vector<Position> positions;
-        for (int row = startRow; row <= endRow; ++row)
+        return std::lower_bound(searchMatches.begin(), searchMatches.end(), position,
+            [](const Selection& range, Position cell) { return range.start < cell; });
+    }
+
+    auto matchAfter(Position position) const
+    {
+        return std::upper_bound(searchMatches.begin(), searchMatches.end(), position,
+            [](Position cell, const Selection& range) { return cell < range.start; });
+    }
+
+    bool searchHit(Position position) const
+    {
+        const auto next = matchAfter(position);
+        return next != searchMatches.begin() && std::prev(next)->contains(position) &&
+            (!match || !match->contains(position));
+    }
+
+    void scheduleSearch(UINT delay)
+    {
+        if (!searchScheduled && SetTimer(window, searchTimer, delay, nullptr))
+            searchScheduled = true;
+    }
+
+    void clearSearchFrom(int row)
+    {
+        searchMatches.erase(matchAtOrAfter({row, 0}), searchMatches.cend());
+        searchRow = row;
+        searchLine.reset(row);
+    }
+
+    void synchronizeSearch()
+    {
+        const auto discardedRows = screen.discarded();
+        const int history = screen.history();
+        const int columns = screen.cols();
+        const int rows = screen.rows();
+        const bool alternateScreen = screen.alternate();
+        const auto delta = discardedRows - indexedDiscarded;
+        if (columns != indexedColumns || rows != indexedRows || alternateScreen != indexedAlternate ||
+            delta < 0 || delta > indexedHistory)
+            clearSearchFrom(0);
+        else if (searchOutput)
         {
-            std::vector<int> columns;
-            const auto line = screen.text(row, &columns);
-            text += line;
-            for (size_t i = 0; i < line.size(); ++i)
-                positions.push_back({row, i < columns.size() ? columns[i] : 0});
-        }
-        if (text.size() < query.size())
-            return std::nullopt;
-        std::optional<Selection> result;
-        const int length = static_cast<int>(text.size());
-        const int size = static_cast<int>(query.size());
-        int start = 0;
-        while (start <= length - size)
-        {
-            const int offset = FindStringOrdinal(FIND_FROMSTART, text.data() + start,
-                length - start, query.data(), size, TRUE);
-            if (offset < 0)
-                break;
-            const int found = start + offset;
-            const auto first = positions[found];
-            const auto last = positions[found + size - 1];
-            const bool allowed = !boundary || (backwards ? first < *boundary :
-                inclusive ? !(first < *boundary) : *boundary < first);
-            if (allowed)
+            const int shift = static_cast<int>(delta);
+            const int stableRows = logicalStart(std::clamp(indexedHistory - shift, 0, history));
+            if (shift)
             {
-                result = Selection{first, {last.row, glyphEnd(last)}};
-                if (!backwards)
-                    break;
+                searchMatches.erase(searchMatches.cbegin(), matchAtOrAfter({shift, 0}));
+                for (auto& range : searchMatches)
+                {
+                    range.start.row -= shift;
+                    range.end.row -= shift;
+                }
+                searchRow = (std::max)(0, searchRow - shift);
             }
-            start = found + 1;
+            if (shift || searchRow >= stableRows)
+                clearSearchFrom((std::min)(searchRow, stableRows));
         }
-        return result;
+        indexedHistory = history;
+        indexedColumns = columns;
+        indexedRows = rows;
+        indexedAlternate = alternateScreen;
+        indexedDiscarded = discardedRows;
+        searchOutput = false;
+    }
+
+    void beginSearch()
+    {
+        queryChanged = false;
+        invalidQuery = false;
+        clearSearchFrom(0);
+        match.reset();
+        expression.reset();
+        const int length = GetWindowTextLengthW(search[queryEdit]);
+        query.resize(static_cast<size_t>(length) + 1);
+        query.resize(static_cast<size_t>(GetWindowTextW(search[queryEdit], query.data(), length + 1)));
+        if (!query.empty() && useRegex)
+        {
+            boost::regex_constants::syntax_option_type flags = boost::regex_constants::normal;
+            if (!matchCase)
+                flags |= boost::regex_constants::icase;
+            expression.emplace(query, flags);
+        }
+    }
+
+    void appendSearchMatch(size_t begin, size_t end)
+    {
+        if (begin >= end || end > searchLine.cells.size())
+            return;
+        const auto first = searchLine.cells[begin];
+        const auto last = searchLine.cells[end - 1];
+        const Position finish{last.row, glyphEnd(last)};
+        // Both UTF-16 units of a surrogate pair, and combining marks, map to the same terminal cell.
+        if (!searchMatches.empty() && !(searchMatches.back().start < first) && !(searchMatches.back().end < finish))
+            return;
+        searchMatches.push_back({first, finish});
+    }
+
+    void scanSearchStep()
+    {
+        auto& line = searchLine;
+        if (!line.matching)
+        {
+            const int row = line.nextRow++;
+            const auto text = screen.text(row, &line.columns);
+            line.text += text;
+            for (size_t index = 0; index < text.size(); ++index)
+                line.cells.push_back({row, line.columns[index]});
+            if (line.nextRow < totalRows() && screen.wrapped(line.nextRow))
+                return;
+            line.matching = true;
+            if (expression && !line.text.empty())
+                line.regex = RegexIterator(RegexPosition(line.text.data()),
+                    RegexPosition(line.text.data() + line.text.size()), *expression, boost::match_not_null);
+            return;
+        }
+        if (expression)
+        {
+            if (line.regex != RegexIterator{})
+            {
+                const auto& range = (*line.regex)[0];
+                appendSearchMatch(static_cast<size_t>(range.first.current - line.text.data()),
+                    static_cast<size_t>(range.second.current - line.text.data()));
+                ++line.regex;
+                return;
+            }
+        }
+        else
+        {
+            const int length = static_cast<int>(line.text.size());
+            const int size = static_cast<int>(query.size());
+            if (line.literalOffset <= length - size)
+            {
+                const int found = FindStringOrdinal(FIND_FROMSTART, line.text.data() + line.literalOffset,
+                    length - line.literalOffset, query.data(), size, !matchCase);
+                if (found >= 0)
+                {
+                    const int start = line.literalOffset + found;
+                    line.literalOffset = start + size;
+                    appendSearchMatch(static_cast<size_t>(start), static_cast<size_t>(line.literalOffset));
+                    return;
+                }
+            }
+        }
+        searchRow = line.nextRow;
+        line.reset(searchRow);
+    }
+
+    void selectSearchMatch(SearchRequest request)
+    {
+        match.reset();
+        if (searchMatches.empty())
+            return;
+        selection.reset();
+        auto found = request.backwards == request.inclusive ? matchAfter(request.start) : matchAtOrAfter(request.start);
+        if (request.backwards)
+        {
+            if (found == searchMatches.cbegin())
+                found = searchMatches.cend();
+            --found;
+        }
+        else if (found == searchMatches.cend())
+            found = searchMatches.cbegin();
+        match = *found;
+        if (match->start.row < firstRow() || match->start.row >= firstRow() + screen.rows())
+            scrollTo(match->start.row);
+        else if (match->end.row >= firstRow() + screen.rows() && match->end.row - match->start.row < screen.rows())
+            scrollTo(match->end.row - screen.rows() + 1);
+    }
+
+    void refreshSearch()
+    {
+        try
+        {
+            if (queryChanged)
+                beginSearch();
+            synchronizeSearch();
+            if (!query.empty() && !invalidQuery)
+            {
+                const auto deadline = GetTickCount64() + 7;
+                while (searchRow < totalRows() && GetTickCount64() <= deadline)
+                    scanSearchStep();
+                if (searchRow < totalRows())
+                {
+                    repaint();
+                    scheduleSearch(searchRefresh);
+                    return;
+                }
+            }
+        }
+        catch (const std::runtime_error&)
+        {
+            // Invalid or too complex patterns leave the query editable and the terminal responsive.
+            invalidQuery = true;
+            clearSearchFrom(0);
+            expression.reset();
+            match.reset();
+        }
+        if (const auto request = std::exchange(searchRequest, std::nullopt))
+            selectSearchMatch(*request);
+        else if (match)
+        {
+            const auto found = matchAtOrAfter(match->start);
+            if (found == searchMatches.cend() || match->start < found->start ||
+                match->end < found->end || found->end < match->end)
+                match.reset();
+        }
+        miss = invalidQuery || (!query.empty() && searchMatches.empty());
+        InvalidateRect(search[queryEdit], nullptr, TRUE);
+        repaint();
     }
 
     void find(bool backwards, bool incremental = false)
     {
-        if (!search[0])
+        if (!searchOpen())
             return;
-        const int length = GetWindowTextLengthW(search[0]);
-        std::wstring query(static_cast<size_t>(length) + 1, L'\0');
-        query.resize(GetWindowTextW(search[0], query.data(), length + 1));
         const auto* previous = activeSelection();
-        Position start = previous ? previous->start : Position{firstRow(), 0};
-        match.reset();
-        if (!query.empty() && totalRows() > 0)
+        const SearchRequest request{previous ? previous->start : Position{firstRow(), 0},
+            backwards, incremental || !previous};
+        if (incremental)
         {
-            start.row = std::clamp(start.row, 0, totalRows() - 1);
-            const int initial = logicalStart(start.row);
-            int row = initial;
-            bool circled = false;
-            do
+            queryChanged = true;
+            if (searchScheduled)
             {
-                const int end = logicalEnd(row);
-                const auto boundary = row == initial && !circled ? std::optional{start} : std::nullopt;
-                match = findInLine(row, end, query, backwards, boundary, incremental || !previous);
-                if (match || circled)
-                    break;
-                row = backwards ? logicalStart(row > 0 ? row - 1 : totalRows() - 1) :
-                    end + 1 < totalRows() ? end + 1 : 0;
-                circled = row == initial;
-            } while (true);
-            selection.reset();
-            if (match)
-            {
-                if (match->start.row < firstRow())
-                    scrollTo(match->start.row);
-                else if (match->end.row >= firstRow() + screen.rows())
-                    scrollTo(match->end.row - screen.rows() + 1);
+                KillTimer(window, searchTimer);
+                searchScheduled = false;
             }
         }
-        miss = !query.empty() && !match;
-        InvalidateRect(search[0], nullptr, TRUE);
-        repaint();
+        if (queryChanged || searchOutput || searchScheduled)
+        {
+            searchRequest = request;
+            scheduleSearch(incremental ? searchDebounce : searchRefresh);
+        }
+        else
+        {
+            selectSearchMatch(request);
+            repaint();
+        }
     }
 
     bool drawSearchButton(const DRAWITEMSTRUCT& item) const
     {
         if (std::find(search.begin() + 1, search.end(), item.hwndItem) == search.end())
             return false;
-        const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+        const bool toggled = (item.hwndItem == search[matchCaseButton] && matchCase) ||
+            (item.hwndItem == search[regexButton] && useRegex);
+        const bool pressed = toggled || (item.itemState & ODS_SELECTED) != 0;
         SetDCBrushColor(item.hDC, dark ? (pressed ? RGB(78, 78, 78) : RGB(58, 58, 58)) :
             (pressed ? RGB(205, 220, 237) : RGB(242, 242, 242)));
         const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
         FillRect(item.hDC, &item.rcItem, brush);
-        SetDCBrushColor(item.hDC, dark ? RGB(100, 100, 100) : RGB(175, 175, 175));
+        SetDCBrushColor(item.hDC, toggled ? (dark ? RGB(155, 208, 255) : RGB(32, 98, 160)) :
+            (dark ? RGB(100, 100, 100) : RGB(175, 175, 175)));
         FrameRect(item.hDC, &item.rcItem, brush);
         wchar_t text[8]{};
         GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
@@ -1249,28 +1560,69 @@ struct TerminalInteraction::Impl
             return true;
         case WM_VSCROLL:
             return scrollBar(wp);
+        case WM_MOUSELEAVE:
+            trackingMouse = false;
+            clearLinkHover();
+            return true;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && reinterpret_cast<HWND>(wp) == window && linkHover)
+            {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                result = TRUE;
+                return true;
+            }
+            return false;
+        case WM_CANCELMODE:
+            localRightDown = false;
+            clearLinkHover();
+            if (GetCapture() == window)
+                ReleaseCapture();
+            return false;
         case WM_CAPTURECHANGED:
         {
             selecting = false;
+            localRightDown = false;
+            clearLinkHover();
             const int buttons = std::exchange(reportedButtons, 0);
             for (int button = 1; button <= 3; ++button)
                 if (buttons & (1 << button))
                     screen.button(button, false, modifiers(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT)));
             return false;
         }
+        case WM_TIMER:
+            if (wp != searchTimer)
+                return false;
+            if (searchScheduled)
+            {
+                KillTimer(window, searchTimer);
+                searchScheduled = false;
+                if (searchOpen())
+                    refreshSearch();
+            }
+            return true;
         case WM_COMMAND:
         {
             const auto source = reinterpret_cast<HWND>(lp);
             if (!source || std::find(search.begin(), search.end(), source) == search.end())
                 return false;
-            if (source == search[0] && HIWORD(wp) == EN_CHANGE && searchOpen() && !settingQuery)
+            if (source == search[queryEdit] && HIWORD(wp) == EN_CHANGE && searchOpen() && !settingQuery)
                 find(false, true);
-            else if (source == search[1] && HIWORD(wp) == BN_CLICKED)
-                find(true);
-            else if (source == search[2] && HIWORD(wp) == BN_CLICKED)
-                find(false);
-            else if (source == search[3] && HIWORD(wp) == BN_CLICKED)
-                closeSearch();
+            else if (HIWORD(wp) == BN_CLICKED)
+            {
+                if (source == search[matchCaseButton] || source == search[regexButton])
+                {
+                    auto& option = source == search[matchCaseButton] ? matchCase : useRegex;
+                    option = !option;
+                    InvalidateRect(source, nullptr, FALSE);
+                    find(false, true);
+                }
+                else if (source == search[previousButton])
+                    find(true);
+                else if (source == search[nextButton])
+                    find(false);
+                else if (source == search[closeButton])
+                    closeSearch();
+            }
             return true;
         }
         case WM_CTLCOLOREDIT:
@@ -1322,6 +1674,7 @@ struct TerminalInteraction::Impl
 
     void output()
     {
+        clearLinkHover();
         const auto removed = screen.discarded();
         const bool newAlternate = screen.alternate();
         if (alternate != newAlternate || removed < discarded)
@@ -1363,6 +1716,11 @@ struct TerminalInteraction::Impl
         }
         updateScroll();
         placeIme();
+        if (searchOpen() && !query.empty() && !invalidQuery)
+        {
+            searchOutput = true;
+            scheduleSearch(searchRefresh);
+        }
     }
 };
 
@@ -1404,6 +1762,21 @@ const TerminalPreedit* TerminalInteraction::preedit() const
 int TerminalInteraction::firstRow() const
 {
     return _impl->firstRow();
+}
+
+bool TerminalInteraction::searchHit(int row, int col) const
+{
+    if (_impl->queryChanged || _impl->searchMatches.empty() || row < 0 || row >= _impl->totalRows() ||
+        col < 0 || col >= _impl->screen.cols())
+        return false;
+    if (col > 0 && _impl->screen.cell(row, col).width == 0)
+        --col;
+    return _impl->searchHit({row, col});
+}
+
+bool TerminalInteraction::linkHovered(int row, int col) const
+{
+    return _impl->links.hovered(row, col);
 }
 
 bool TerminalInteraction::selected(int row, int col) const

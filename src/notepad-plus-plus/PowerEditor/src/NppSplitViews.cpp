@@ -231,12 +231,14 @@ void Notepad_plus::hideView(int id)
 	layoutGroups();
 }
 
+bool splitPluginPage(DocumentPage* page, HWND editor);
+
 void Notepad_plus::splitCurrentView(bool vertical)
 {
-	splitTabAt(currentView(),vertical,false,false);
+	splitTabAt(currentView(),vertical,false,false,true);
 }
 
-void Notepad_plus::splitTabAt(int target,bool vertical,bool before,bool clone)
+void Notepad_plus::splitTabAt(int target,bool vertical,bool before,bool clone,bool fromCommand)
 {
 	const int source = currentView();
 	const auto buffer = resolvePendingClose(_pEditView->getCurrentBufferID());
@@ -247,7 +249,15 @@ void Notepad_plus::splitTabAt(int target,bool vertical,bool before,bool clone)
 	const auto mode = clone || (source == target && _pDocTab->nbItem() == 1) ? TransferClone : TransferMove;
 	insertGroup(dest,&tabsForView(target),vertical,50,before);
 	if (currentView() == source && buffer == _pEditView->getCurrentBufferID())
-		transferToView(dest,mode);
+	{
+		// Dragging a tab moves it. A split command (or a lone tab which
+		// cannot move out of its own group) may create new plugin content.
+		auto page = buffer->pageHandle().lock();
+		const bool handled = page && !clone && (fromCommand || mode == TransferClone) &&
+			splitPluginPage(page.get(),editorForView(dest).getHSelf());
+		if (!handled && currentView() == source && buffer == _pEditView->getCurrentBufferID() && viewVisible(dest))
+			transferToView(dest,mode);
+	}
 	if (viewVisible(dest) && tabsForView(dest).getIndexByBuffer(buffer) < 0 &&
 		tabsForView(dest).nbItem() == 1)
 	{

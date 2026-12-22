@@ -10,6 +10,7 @@
 namespace terminal
 {
 struct PaneDiagnosticCounters;
+class TerminalView;
 struct TerminalAppearance;
 
 enum class TabCommand { New, Close };
@@ -20,6 +21,10 @@ struct ViewEvents
     std::function<void(std::string)> reply;
     std::function<void(int, int)> resize;
     std::function<void()> ready;
+    std::function<TerminalView*()> cloneSource;
+    std::function<void(const std::wstring&, int, int)> openFile;
+    std::wstring directory;
+    bool remote = false;
     std::function<void()> drained;
     std::function<void()> focused;
     std::function<void()> failed;
@@ -39,6 +44,7 @@ public:
     TerminalView& operator=(const TerminalView&) = delete;
 
     HWND window() const;
+    std::wstring directory() const;
     void focus();
     void visible(bool show);
     void theme(const TerminalAppearance& appearance);

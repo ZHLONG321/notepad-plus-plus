@@ -50,7 +50,7 @@ struct PtyDiagnosticCounters
 struct PaneDiagnosticCounters
 {
 	Counter present;
-	Counter side;
+	Counter group;
 	Counter visible;
 	Counter ready;
 	Counter focused;
@@ -69,72 +69,63 @@ struct PaneDiagnosticCounters
 	Counter resizeCount;
 	Counter lastResizeTick;
 	Counter postError;
-
-	void reset() noexcept
-	{
-		// This slot belongs to the UI thread. Retire it before reusing it.
-		present.set(0);
-		side.set(0);
-		visible.set(0);
-		ready.set(0);
-		focused.set(0);
-		focusTick.set(0);
-		lastInputTick.set(0);
-		inputBytes.set(0);
-		sentBatches.set(0);
-		sentBytes.set(0);
-		lastSendTick.set(0);
-		ackedBatches.set(0);
-		lastAckTick.set(0);
-		outstanding.set(0);
-		failed.set(0);
-		paintCount.set(0);
-		lastPaintTick.set(0);
-		resizeCount.set(0);
-		lastResizeTick.set(0);
-		postError.set(0);
-	}
 };
 
-// Keep the V2 layout in sync with terminal_status.py. Never place pointers,
-// strings, terminal data, key codes or connection details in this mapping.
+// Keep the live V3 layouts in sync with terminal_status.py. The window IDs
+// are numeric identifiers. Never publish pointers, strings, terminal data,
+// key codes or connection details.
+constexpr LONG64 diagnosticBottomPanel = -1;
+constexpr LONG64 diagnosticUnknownGroup = -2;
+
 struct Diagnostics
 {
 	Counter version;
 	Counter size;
 	Counter startedTick;
+	Counter owner;
 	Counter ssh;
 	Counter dispatches;
 	Counter lastDispatchTick;
 	PtyDiagnosticCounters pty;
-	PaneDiagnosticCounters panes[2];
 };
-static_assert(sizeof(Diagnostics) == 568, "Terminal diagnostic layout changed");
+static_assert(sizeof(Diagnostics) == 256, "Terminal diagnostic layout changed");
 
-inline std::shared_ptr<Diagnostics> createDiagnostics(HWND receiver) noexcept
+struct PaneDiagnostics
 {
-	wchar_t name[96]{};
-	swprintf_s(name, L"Local\\Npp.Terminal.v2.%lu.%lu", GetCurrentProcessId(),
-		static_cast<DWORD>(reinterpret_cast<UINT_PTR>(receiver)));
+	Counter version;
+	Counter size;
+	Counter receiver;
+	PaneDiagnosticCounters counters;
+};
+static_assert(sizeof(PaneDiagnostics) == 184, "Terminal pane diagnostic layout changed");
+
+inline DWORD diagnosticWindowId(HWND window) noexcept
+{
+	return static_cast<DWORD>(reinterpret_cast<UINT_PTR>(window));
+}
+
+template<class Record, class Initialize>
+std::shared_ptr<Record> createDiagnosticMapping(const wchar_t* name, Initialize initialize) noexcept
+{
 	const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-		0, sizeof(Diagnostics), name);
+		0, static_cast<DWORD>(sizeof(Record)), name);
 	if (!mapping) return {};
 	// Never write to an object that was already present under this name.
 	if (GetLastError() == ERROR_ALREADY_EXISTS) {
 		CloseHandle(mapping);
 		return {};
 	}
-	void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Diagnostics));
+	void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Record));
 	if (!view) {
 		CloseHandle(mapping);
 		return {};
 	}
-	auto* data = new (view) Diagnostics{};
-	data->size.set(sizeof(Diagnostics));
-	data->startedTick.tick();
-	data->version.set(2);
+	auto* data = new (view) Record{};
+	data->size.set(sizeof(Record));
+	initialize(*data);
+	data->version.set(3);
 	try {
-		return std::shared_ptr<Diagnostics>(data, [mapping](Diagnostics* record) noexcept {
+		return std::shared_ptr<Record>(data, [mapping](Record* record) noexcept {
 			record->version.set(0);
 			UnmapViewOfFile(record);
 			CloseHandle(mapping);
@@ -143,5 +134,26 @@ inline std::shared_ptr<Diagnostics> createDiagnostics(HWND receiver) noexcept
 		// The shared_ptr constructor invokes its deleter on allocation failure.
 		return {};
 	}
+}
+
+inline std::shared_ptr<Diagnostics> createDiagnostics(HWND receiver, HWND owner) noexcept
+{
+	wchar_t name[96]{};
+	swprintf_s(name, L"Local\\Npp.Terminal.v3.%lu.%lu", GetCurrentProcessId(), diagnosticWindowId(receiver));
+	return createDiagnosticMapping<Diagnostics>(name, [owner](Diagnostics& record) noexcept {
+		record.startedTick.tick();
+		record.owner.set(diagnosticWindowId(owner));
+	});
+}
+
+inline std::shared_ptr<PaneDiagnosticCounters> createPaneDiagnostics(HWND window, HWND receiver) noexcept
+{
+	wchar_t name[96]{};
+	swprintf_s(name, L"Local\\Npp.Terminal.Pane.v3.%lu.%lu", GetCurrentProcessId(), diagnosticWindowId(window));
+	auto record = createDiagnosticMapping<PaneDiagnostics>(name, [receiver](PaneDiagnostics& pane) noexcept {
+		pane.receiver.set(diagnosticWindowId(receiver));
+		pane.counters.group.set(diagnosticUnknownGroup);
+	});
+	return record ? std::shared_ptr<PaneDiagnosticCounters>(record, &record->counters) : nullptr;
 }
 }

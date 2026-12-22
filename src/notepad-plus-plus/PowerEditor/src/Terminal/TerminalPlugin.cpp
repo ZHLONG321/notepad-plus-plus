@@ -210,7 +210,7 @@ struct Saved
 	}
 };
 
-// A session owns the process. The two native views can each own a display.
+// A session owns the process. Each group displaying it owns a terminal pane.
 struct Pane
 {
 	std::weak_ptr<Tab> tab;
@@ -232,11 +232,31 @@ struct Pane
 		if (diagnostics) diagnostics->present.set(0);
 		view.reset();
 		if (window) DestroyWindow(window);
-		if (diagnostics) diagnostics->reset();
 	}
-	void updateDiagnosticSide()
+	void updateDiagnosticGroup(bool inPanel)
 	{
-		if (diagnostics) diagnostics->side.set(editor == npp._scintillaSecondHandle ? 2 : 1);
+		if (!diagnostics) return;
+		if (inPanel) {
+			diagnostics->group.set(diagnosticBottomPanel);
+			return;
+		}
+		if (editor == npp._scintillaMainHandle) {
+			diagnostics->group.set(MAIN_VIEW);
+			return;
+		}
+		if (editor == npp._scintillaSecondHandle) {
+			diagnostics->group.set(SUB_VIEW);
+			return;
+		}
+		DocumentViewRequest request{DocumentViewOp::NextGroup};
+		request.view = SUB_VIEW;
+		while (documentView(request)) {
+			if (request.editor == editor) {
+				diagnostics->group.set(request.view);
+				return;
+			}
+		}
+		diagnostics->group.set(diagnosticUnknownGroup);
 	}
 	void layout()
 	{
@@ -352,7 +372,7 @@ struct Tab : std::enable_shared_from_this<Tab>
 			receiver = CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,module,nullptr);
 			if (!receiver || !SetWindowSubclass(receiver,dispatch,1,reinterpret_cast<DWORD_PTR>(this)))
 				throw std::runtime_error("Cannot create the terminal notification window.");
-			diagnostics = createDiagnostics(receiver);
+			diagnostics = createDiagnostics(receiver,owner());
 			if (diagnostics && profile) diagnostics->ssh.set(profile->ssh);
 		}
 		auto pane = find(editor);
@@ -368,16 +388,11 @@ struct Tab : std::enable_shared_from_this<Tab>
 			pane = item.get();
 			panes.push_back(std::move(item));
 			if (diagnostics) {
-				for (auto& slot : diagnostics->panes) {
-					if (std::any_of(panes.begin(),panes.end(),[&](const auto& existing) {
-						return existing->diagnostics.get() == &slot;
-					})) continue;
-					slot.reset();
-					pane->diagnostics = std::shared_ptr<PaneDiagnosticCounters>(diagnostics,&slot);
-					pane->updateDiagnosticSide();
-					slot.visible.set(IsWindowVisible(pane->window) != FALSE);
-					slot.present.set(1);
-					break;
+				pane->diagnostics = createPaneDiagnostics(pane->window,receiver);
+				if (pane->diagnostics) {
+					pane->updateDiagnosticGroup(inPanel);
+					pane->diagnostics->visible.set(IsWindowVisible(pane->window) != FALSE);
+					pane->diagnostics->present.set(1);
 				}
 			}
 			// Native move adds the destination before detaching the source.
@@ -393,9 +408,12 @@ struct Tab : std::enable_shared_from_this<Tab>
 	{
 		auto pane = find(editor);
 		if (!pane) return;
-		if (panes.size() == 2 && pane->view) {
-			auto other = panes[0].get() == pane ? panes[1].get() : panes[0].get();
-			if (!other->view && GetParent(other->window) == GetParent(pane->window)) {
+		if (pane->view) {
+			const auto pending = std::find_if(panes.rbegin(),panes.rend(),[pane](const auto& item) {
+				return !item->view && item->window && GetParent(item->window) == GetParent(pane->window);
+			});
+			if (pending != panes.rend()) {
+				auto other = pending->get();
 				// Keep the terminal view and its scrollback when moving a tab.
 				RECT r{};
 				GetWindowRect(other->window,&r);
@@ -404,7 +422,7 @@ struct Tab : std::enable_shared_from_this<Tab>
 				if (other->diagnostics) other->diagnostics->present.set(0);
 				pane->editor = other->editor;
 				pane->applyAppearance();
-				pane->updateDiagnosticSide();
+				pane->updateDiagnosticGroup(inPanel);
 				SetWindowPos(pane->window,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW|SWP_NOACTIVATE);
 				pane->view->visible(true);
 				if (focus && host->permitsFocus()) pane->view->focus();
@@ -527,6 +545,27 @@ void Pane::initialize()
 	}
 	if (p->diagnostics) p->diagnostics->ssh.set(p->profile->ssh);
 	ViewEvents events;
+	events.remote = p->profile->ssh;
+	events.directory = p->profile->directory;
+	events.cloneSource = [this]() -> TerminalView* {
+		auto session = tab.lock();
+		if (session) {
+			for (const auto& other : session->panes)
+				if (other.get()!=this && other->ready && other->view) return other->view.get();
+		}
+		return nullptr;
+	};
+	events.openFile = [](const wstring& path,int line,int column) {
+		if (!SendMessageW(owner(),NPPM_DOOPEN,0,reinterpret_cast<LPARAM>(path.c_str())) || line <= 0) return;
+		const auto editor = currentEditor();
+		if (!IsWindow(editor)) return;
+		const auto lines = SendMessageW(editor,SCI_GETLINECOUNT,0,0);
+		const auto row = (std::min)(static_cast<LRESULT>(line - 1),lines - 1);
+		if (row < 0) return;
+		SendMessageW(editor,SCI_ENSUREVISIBLE,row,0);
+		const auto position = SendMessageW(editor,SCI_FINDCOLUMN,row,(std::max)(0,column - 1));
+		if (position >= 0) SendMessageW(editor,SCI_GOTOPOS,position,0);
+	};
 	events.input = [this](std::string bytes) {
 		if (auto session = tab.lock(); session && session->pty) session->pty->input(std::move(bytes));
 	};
@@ -599,6 +638,7 @@ LRESULT CALLBACK Pane::proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWOR
 	auto& pane = *reinterpret_cast<Pane*>(data);
 	switch (msg) {
 	case WM_NCDESTROY:
+		if (pane.diagnostics) pane.diagnostics->present.set(0);
 		pane.window = nullptr;
 		RemoveWindowSubclass(hwnd,proc,1);
 		break;
@@ -622,7 +662,11 @@ LRESULT CALLBACK Pane::proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWOR
 	case WM_WINDOWPOSCHANGED: {
 		const auto flags = reinterpret_cast<WINDOWPOS*>(lp)->flags;
 		if (flags & (SWP_SHOWWINDOW|SWP_HIDEWINDOW)) {
-			if (pane.diagnostics) pane.diagnostics->visible.set(IsWindowVisible(hwnd) != FALSE);
+			if (pane.diagnostics) {
+				pane.diagnostics->visible.set(IsWindowVisible(hwnd) != FALSE);
+				if (flags & SWP_SHOWWINDOW)
+					if (auto session = pane.tab.lock()) pane.updateDiagnosticGroup(session->inPanel);
+			}
 			if (pane.view) pane.view->visible((flags & SWP_SHOWWINDOW) != 0);
 		}
 		break;
@@ -754,10 +798,17 @@ void togglePanel()
 bool translateTab(Tab& tab,MSG& msg)
 {
 	if (msg.message!=WM_KEYDOWN && msg.message!=WM_SYSKEYDOWN) return false;
+	const PageShortcutKey key{GetKeyState(VK_CONTROL)<0,GetKeyState(VK_MENU)<0,
+		GetKeyState(VK_SHIFT)<0,static_cast<UINT>(msg.wParam)};
+	// The fixed panel is outside the editor split tree. Consume these even
+	// when its tab strip has focus, before the host can act on an editor tab.
+	constexpr UINT editorTabCommands[]{IDM_VIEW_GOTO_ANOTHER_VIEW,IDM_VIEW_CLONE_TO_ANOTHER_VIEW};
+	if (tab.inPanel && host && !stopping &&
+		host->shortcuts->matchMenuShortcut(&key,editorTabCommands,static_cast<UINT>(std::size(editorTabCommands))))
+		return true;
 	for (const auto& pane : tab.panes) {
 		if (msg.hwnd!=pane->window && !IsChild(pane->window,msg.hwnd)) continue;
-		if (route(tab,static_cast<UINT>(msg.wParam),GetKeyState(VK_CONTROL)<0,
-			GetKeyState(VK_MENU)<0,GetKeyState(VK_SHIFT)<0)) return true;
+		if (route(tab,key.key,key.control,key.alt,key.shift)) return true;
 		return pane->view && pane->view->translate(msg);
 	}
 	return false;
@@ -1422,6 +1473,32 @@ void restorePanelState()
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID)
 {
 	if (reason==DLL_PROCESS_ATTACH) module=instance;
+	return TRUE;
+}
+
+extern "C" __declspec(dllexport) BOOL __cdecl splitDocumentPage(UINT version,void* token,HWND editor)
+{
+	if (version!=DOCUMENT_PAGE_API_VERSION || !token || !IsWindow(editor)) return FALSE;
+	command([&] {
+		auto tab = retain(token);
+		if (!tab || !tab->live()) return;
+		auto profile = tab->profile;
+		if (!profile) {
+			for (const auto& item : profiles().list())
+				if (item.id == tab->saved.profile) { profile = item; break; }
+		}
+		if (!profile) throw std::runtime_error("The terminal profile is no longer available.");
+		auto directory = profile->ssh ? wstring{} : tab->saved.directory;
+		if (!profile->ssh) {
+			const auto source = tab->find(currentEditor());
+			if (source && source->view) {
+				auto current = source->view->directory();
+				if (!current.empty()) directory = std::move(current);
+			}
+		}
+		if (!launch(std::move(*profile),editor,std::move(directory)))
+			throw std::runtime_error("Could not open the split terminal.");
+	});
 	return TRUE;
 }
 

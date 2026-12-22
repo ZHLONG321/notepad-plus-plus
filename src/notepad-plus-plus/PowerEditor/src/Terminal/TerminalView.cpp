@@ -142,10 +142,10 @@ struct TerminalFont
         return next != ranges.begin() && cp <= (next - 1)->last;
     }
 
-    bool covers(const VTermScreenCell& cell) const
+    bool covers(TerminalGlyph cell) const
     {
         if (!handle) return false;
-        for (auto cp : cell.chars)
+        for (auto cp : cell)
         {
             if (!cp) break;
             if (!glyphModifier(cp) && !covers(cp)) return false;
@@ -489,7 +489,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     // Bold slots only contain real bold faces. Prefer the requested weight
     // across all three families before retrying in regular weight.
-    HFONT glyphFont(HDC dc, unsigned style, const VTermScreenCell& cell, std::wstring_view text, int pixels) const
+    HFONT glyphFont(HDC dc, unsigned style, TerminalGlyph cell, std::wstring_view text, int pixels) const
     {
         for (unsigned current = style; ; current &= ~1u)
         {
@@ -498,7 +498,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                 if (family[current].covers(cell)) return family[current].handle;
             if (!(current & 1u)) break;
         }
-        return systemFonts ? systemFonts->find(dc, cell.chars, text, style | (appearance.italic ? 2u : 0u), pixels) : nullptr;
+        return systemFonts ? systemFonts->find(dc, cell, text, style | (appearance.italic ? 2u : 0u), pixels) : nullptr;
     }
 
     HFONT font() const { return font(appearance.bold ? 1u : 0u); }
@@ -688,8 +688,20 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         grid = contentBounds(rc);
 
         const auto [cols, rows] = dimensions();
-        screen = std::make_unique<TerminalScreen>(cols, rows, appearance,
-            [this](std::string bytes) { send(std::move(bytes)); });
+        const auto* other = events.cloneSource ? events.cloneSource() : nullptr;
+        const auto original = other ? other->_state : nullptr;
+        const auto* source = original && original->ready && !original->failed ? original->screen.get() : nullptr;
+        screen = std::make_unique<TerminalScreen>(source ? source->cols() : cols, source ? source->rows() : rows,
+            appearance, [this](std::string bytes) { send(std::move(bytes)); });
+        if (source)
+        {
+            // A new clone missed any batch the host has already dispatched.
+            // Before ready, send() discards parser replies so only the original responds.
+            screen->copyState(*source);
+            if (!original->queued.empty()) screen->write(original->queued);
+            if (cols != source->cols() || rows != source->rows()) screen->resize(cols, rows);
+            screen->theme(appearance);
+        }
         interaction = std::make_unique<TerminalInteraction>(hwnd, *screen, copyOnSelect, middlePaste, events);
         interaction->layout(cellWidth, cellHeight, static_cast<int>(grid.left), static_cast<int>(grid.top),
             font(), appearance.dark);
@@ -1117,7 +1129,14 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             const int width = std::clamp(static_cast<int>(cell.width), 1, cols - col);
             const bool selected = !composing && (interaction->selected(row, col) ||
                 (width > 1 && interaction->selected(row, col + 1)));
-            const auto paint = style(cell, selected);
+            auto paint = style(cell, selected);
+            if (!selected && !composing && interaction->searchHit(row, col))
+            {
+                paint.bg = appearance.dark ? RGB(113, 80, 18) : RGB(255, 226, 123);
+                paint.fg = appearance.dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+                if (cell.attrs.conceal) paint.fg = paint.bg;
+            }
+            if (!composing && interaction->linkHovered(row, col)) paint.underline = 1;
             const uint32_t base = cell.chars[0];
             const auto& primary = fonts[paint.font];
             if (width == 1 && base < 0x7f && cell.chars[1] == 0 &&
@@ -1134,16 +1153,17 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             else
             {
                 flush();
-                wchar_t text[VTERM_MAX_CHARS_PER_CELL * 2]{};
+                const auto glyph = screen->glyph(cell);
+                wchar_t local[VTERM_MAX_CHARS_PER_CELL * 2]{};
+                std::wstring expanded;
+                if (glyph.size > VTERM_MAX_CHARS_PER_CELL) expanded.resize(glyph.size * 2);
+                auto* text = expanded.empty() ? local : expanded.data();
                 size_t length = 0;
-                for (auto cp : cell.chars)
-                {
-                    if (!cp) break;
+                for (auto cp : glyph)
                     length += appendGlyph(cp, text + length);
-                }
                 drawText(dc, {x(col), y, x(col + width), y + cellHeight},
                     paint, text, static_cast<UINT>(length), nullptr,
-                    glyphFont(dc, paint.font, cell, {text, length}, width * cellWidth));
+                    glyphFont(dc, paint.font, glyph, {text, length}, width * cellWidth));
             }
             col += width;
         }
@@ -1310,6 +1330,11 @@ TerminalView::~TerminalView()
 HWND TerminalView::window() const
 {
     return _state->hwnd;
+}
+
+std::wstring TerminalView::directory() const
+{
+    return _state->screen ? _state->screen->directory() : std::wstring{};
 }
 
 void TerminalView::focus()

@@ -295,6 +295,7 @@ typedef struct {
   unsigned int    protected_cell:1;  /* DECSCA-protected against DECSEL/DECSED */
   unsigned int    dwl:1;             /* DECDWL or DECDHL double-width line */
   unsigned int    dhl:2;             /* DECDHL double-height line (1=top 2=bottom) */
+  unsigned int    combining:1;       /* Extend an already painted glyph */
 } VTermGlyphInfo;
 
 typedef struct {
@@ -311,6 +312,7 @@ typedef struct {
 typedef struct {
   VTermPos pos;                /* current cursor position */
   VTermLineInfo *lineinfos[2]; /* [1] may be NULL */
+  bool reflowed_cursor;        /* the screen also remapped deferred wrapping */
 } VTermStateFields;
 
 typedef struct {
@@ -529,6 +531,7 @@ typedef struct {
   char     width;
   VTermScreenCellAttrs attrs;
   VTermColor fg, bg;
+  uint32_t uri, cluster;              /* Host-owned IDs, zero when absent */
 } VTermScreenCell;
 
 typedef struct {
@@ -541,9 +544,21 @@ typedef struct {
   int (*sb_pushline)(int cols, const VTermScreenCell *cells, bool continuation, void *user);
   int (*sb_popline)(int cols, VTermScreenCell *cells, bool *continuation, void *user);
   int (*sb_clear)(void* user);
+  /* Intern an extended cluster; chars is borrowed for this call. */
+  uint32_t (*store_cluster)(const uint32_t *chars, size_t count, void *user);
 } VTermScreenCallbacks;
 
 VTermScreen *vterm_obtain_screen(VTerm *vt);
+
+/* Copy terminal screen/runtime state between equal-sized screens with matching
+ * alternate-screen support and no selection callbacks. Host history and the
+ * tables backing cell IDs are copied by the caller. */
+int vterm_screen_copy_state(VTermScreen *dest, const VTermScreen *source);
+void vterm_screen_set_uri(VTermScreen *screen, uint32_t uri);
+/* Visit active and inactive cell IDs and the current pen URI for host GC.
+ * The visitor must not change the screen, and repeated IDs are allowed. */
+void vterm_screen_visit_ids(const VTermScreen *screen,
+                           void (*visit)(uint32_t uri, uint32_t cluster, void *user), void *user);
 
 void  vterm_screen_set_callbacks(VTermScreen *screen, const VTermScreenCallbacks *callbacks, void *user);
 void *vterm_screen_get_cbdata(VTermScreen *screen);

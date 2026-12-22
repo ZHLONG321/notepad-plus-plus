@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <deque>
 #include <utility>
+#include <cwctype>
+#include <shlwapi.h>
+#include <stdexcept>
+#include <unordered_map>
 
 namespace terminal
 {
@@ -80,6 +84,7 @@ struct TerminalScreen::Impl
         screen = vterm_obtain_screen(vt.get());
         state = vterm_obtain_state(vt.get());
         vterm_screen_enable_altscreen(screen, 1);
+        vterm_screen_enable_reflow(screen, true);
 
         static const auto callbacks = []
         {
@@ -88,6 +93,7 @@ struct TerminalScreen::Impl
             result.sb_pushline = &pushLine;
             result.sb_popline = &popLine;
             result.sb_clear = &clearHistory;
+            result.store_cluster = &storeCluster;
             return result;
         }();
         static const auto fallbacks = []
@@ -215,8 +221,160 @@ struct TerminalScreen::Impl
         return 1;
     }
 
+    template<class Value>
+    struct Entry
+    {
+        Value value;
+        bool live = false;
+    };
+
+    // Only links and text exceeding the inline cell capacity need storage.
+    // IDs survive cell moves, scrolling and screen snapshots.
+    std::unordered_map<uint32_t, Entry<std::wstring>> links;
+    std::unordered_map<uint32_t, Entry<std::vector<uint32_t>>> clusters;
+    uint32_t nextLink = 0;
+    uint32_t nextCluster = 0;
+    size_t nextSweep = pasteChunk;
+    std::string oscText;
+    bool malformed = false;
+    std::wstring workingDirectory;
+
+    static uint32_t storeCluster(const uint32_t* chars, size_t count, void* user) noexcept
+    {
+        auto& self = *static_cast<Impl*>(user);
+        try
+        {
+            do { ++self.nextCluster; } while (!self.nextCluster || self.clusters.count(self.nextCluster));
+            self.clusters.emplace(self.nextCluster, Entry<std::vector<uint32_t>>{{chars, chars + count}});
+            return self.nextCluster;
+        }
+        catch (...) { return 0; }
+    }
+
+    static void mark(uint32_t uri, uint32_t cluster, void* user) noexcept
+    {
+        auto& self = *static_cast<Impl*>(user);
+        if (uri)
+            if (auto it = self.links.find(uri); it != self.links.end()) it->second.live = true;
+        if (cluster)
+            if (auto it = self.clusters.find(cluster); it != self.clusters.end()) it->second.live = true;
+    }
+
+    void collect()
+    {
+        if (links.size() + clusters.size() <= nextSweep) return;
+        vterm_screen_visit_ids(screen, mark, this);
+        for (const auto& row : scrollback)
+            for (const auto& cell : row.cells)
+                if (cell.uri || cell.cluster) mark(cell.uri, cell.cluster, this);
+        const auto sweep = [](auto& items) {
+            for (auto it = items.begin(); it != items.end();)
+            {
+                if (std::exchange(it->second.live, false)) ++it;
+                else it = items.erase(it);
+            }
+        };
+        sweep(links);
+        sweep(clusters);
+        nextSweep = 2 * (links.size() + clusters.size()) + scrollback.size() + pasteChunk;
+    }
+
+    void controlString(int command, VTermStringFragment fragment)
+    {
+        if (fragment.initial)
+        {
+            oscText.clear();
+            malformed = false;
+            if (command == 8) vterm_screen_set_uri(screen, 0);
+        }
+        // Do not retain an unterminated OSC indefinitely. The decoded target
+        // must fit a Windows path or shell argument.
+        if (fragment.len > 4u * SHRT_MAX - oscText.size()) malformed = true;
+        if (malformed) return;
+        if (fragment.len) oscText.append(fragment.str, fragment.len);
+        if (!fragment.final) return;
+        std::string_view raw = oscText;
+        if (command == 8)
+        {
+            const auto sep = raw.find(';');
+            if (sep == raw.npos) return;
+            raw.remove_prefix(sep + 1);
+        }
+        if (raw.empty() || raw.find('\0') != raw.npos) return;
+        const int bytes = static_cast<int>(raw.size());
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), bytes, nullptr, 0);
+        if (count <= 0 || count >= SHRT_MAX) return;
+        std::wstring target(count, L'\0');
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), bytes, target.data(), count)) return;
+        if (command == 7)
+        {
+            if (_wcsnicmp(target.c_str(), L"file://", 7)) return;
+            const auto slash = target.find(L'/', 7);
+            if (slash == target.npos) return;
+            const auto host = target.substr(7, slash - 7);
+            if (!host.empty() && _wcsicmp(host.c_str(), L"localhost"))
+            {
+                wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1]{};
+                DWORD size = static_cast<DWORD>(std::size(machine));
+                if (!GetComputerNameW(machine, &size) || _wcsicmp(host.c_str(), machine)) return;
+            }
+            std::wstring path(SHRT_MAX, L'\0');
+            DWORD length = static_cast<DWORD>(path.size());
+            const auto local = L"file://" + target.substr(slash);
+            if (SUCCEEDED(PathCreateFromUrlW(local.c_str(), path.data(), &length, 0)) &&
+                iswalpha(path[0]) && path[1] == L':' && path[2] == L'\\')
+            {
+                path.resize(wcslen(path.c_str()));
+                workingDirectory = std::move(path);
+            }
+            return;
+        }
+        do { ++nextLink; } while (!nextLink || links.count(nextLink));
+        links.emplace(nextLink, Entry<std::wstring>{std::move(target)});
+        vterm_screen_set_uri(screen, nextLink);
+    }
+
+    void reflowHistory(int columns)
+    {
+        if (scrollback.empty()) return;
+        std::deque<HistoryRow> result;
+        const auto limit = static_cast<size_t>(columns);
+        for (size_t i = 0; i < scrollback.size(); ++i)
+        {
+            auto& row = scrollback[i];
+            if (!row.continuation && row.cells.size() <= limit &&
+                (i + 1 == scrollback.size() || !scrollback[i + 1].continuation))
+            {
+                result.push_back(std::move(row));
+                continue;
+            }
+            if (!row.continuation || result.empty()) result.push_back({{}, row.continuation});
+            for (size_t pos = 0; pos < row.cells.size();)
+            {
+                const size_t span = row.cells[pos].width == 2 && pos + 1 < row.cells.size() ? 2 : 1;
+                if (result.back().cells.size() + span > limit) result.push_back({{}, true});
+                auto& dest = result.back().cells;
+                dest.insert(dest.end(), row.cells.begin() + pos, row.cells.begin() + pos + span);
+                pos += span;
+            }
+        }
+        while (result.size() > historyLimit)
+        {
+            result.pop_front();
+            ++discarded;
+        }
+        scrollback.swap(result);
+    }
+
     static int osc(int command, VTermStringFragment fragment, void* user)
     {
+        if (command == 7 || command == 8)
+        {
+            auto& self = *static_cast<Impl*>(user);
+            try { self.controlString(command, fragment); }
+            catch (...) { self.malformed = true; }
+            return 1;
+        }
         if (command != 133 && command != 633)
             return 0;
 
@@ -271,9 +429,60 @@ TerminalScreen::TerminalScreen(int cols, int rows, const TerminalAppearance& app
 
 TerminalScreen::~TerminalScreen() = default;
 
+void TerminalScreen::copyState(const TerminalScreen& source)
+{
+    auto& dest = *_impl;
+    const auto& from = *source._impl;
+    if (!vterm_screen_copy_state(dest.screen, from.screen))
+        throw std::runtime_error("Cannot initialize the cloned terminal screen.");
+    dest.scrollback = from.scrollback;
+    dest.discarded = from.discarded;
+    dest.promptMarker = from.promptMarker;
+    dest.promptCode = from.promptCode;
+    dest.promptHasSeparator = from.promptHasSeparator;
+    dest.alternate = from.alternate;
+    dest.cursorVisible = from.cursorVisible;
+    dest.mouseEnabled = from.mouseEnabled;
+    dest.reverse = from.reverse;
+    dest.links = from.links;
+    dest.clusters = from.clusters;
+    dest.nextLink = from.nextLink;
+    dest.nextCluster = from.nextCluster;
+    dest.nextSweep = from.nextSweep;
+    dest.oscText = from.oscText;
+    dest.malformed = from.malformed;
+    dest.workingDirectory = from.workingDirectory;
+}
+
+const std::wstring& TerminalScreen::directory() const
+{
+    return _impl->workingDirectory;
+}
+
+std::wstring TerminalScreen::hyperlink(int row, int col) const
+{
+    const auto id = cell(row, col).uri;
+    const auto it = _impl->links.find(id);
+    return it != _impl->links.end() ? it->second.value : std::wstring{};
+}
+
+TerminalGlyph TerminalScreen::glyph(const VTermScreenCell& value) const
+{
+    if (value.cluster)
+    {
+        const auto it = _impl->clusters.find(value.cluster);
+        if (it != _impl->clusters.end()) return {it->second.value.data(), it->second.value.size()};
+    }
+    size_t count = 0;
+    while (count < VTERM_MAX_CHARS_PER_CELL && value.chars[count]) ++count;
+    return {value.chars, count};
+}
+
 void TerminalScreen::resize(int cols, int rows)
 {
-    vterm_set_size(_impl->vt.get(), rowCount(rows), columnCount(cols));
+    const int width = columnCount(cols);
+    if (width != this->cols()) _impl->reflowHistory(width);
+    vterm_set_size(_impl->vt.get(), rowCount(rows), width);
 }
 
 void TerminalScreen::theme(const TerminalAppearance& appearance)
@@ -287,6 +496,7 @@ void TerminalScreen::write(std::string_view bytes)
     {
         vterm_input_write(_impl->vt.get(), bytes.data(), bytes.size());
         vterm_screen_flush_damage(_impl->screen);
+        _impl->collect();
     }
 }
 
@@ -427,7 +637,7 @@ std::wstring TerminalScreen::text(int row, std::vector<int>* columns) const
         for (int gap = end; gap < col; ++gap)
             append(L' ', gap);
 
-        for (uint32_t codepoint : value.chars)
+        for (uint32_t codepoint : glyph(value))
         {
             if (!codepoint)
                 break;

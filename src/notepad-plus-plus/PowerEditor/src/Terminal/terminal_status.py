@@ -13,9 +13,7 @@ ERROR_FILE_NOT_FOUND = 2
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_WINDOW_HANDLE = 1400
 
-VERSION = 2
-RECORD = struct.Struct("<71q")
-PANE_COUNT = 2
+VERSION = 3
 PTY_FIELDS = (
     "childPid", "phase", "phaseTick", "exited", "exitCode", "cancelled",
     "inputAcceptedBytes", "inputQueuedBytes", "writePendingTick", "writtenBytes",
@@ -24,11 +22,13 @@ PTY_FIELDS = (
     "lastPostTick", "postFailures", "postError", "postErrorTick", "startError",
 )
 PANE_FIELDS = (
-    "present", "side", "visible", "ready", "focused", "focusTick", "lastInputTick",
+    "present", "group", "visible", "ready", "focused", "focusTick", "lastInputTick",
     "inputBytes", "sentBatches", "sentBytes", "lastSendTick", "ackedBatches",
     "lastAckTick", "outstanding", "failed", "paintCount",
     "lastPaintTick", "resizeCount", "lastResizeTick", "postError",
 )
+SESSION_RECORD = struct.Struct(f"<{7 + len(PTY_FIELDS)}q")
+PANE_RECORD = struct.Struct(f"<{3 + len(PANE_FIELDS)}q")
 PHASES = (
     "not started", "starting", "running", "closing console",
     "joining reader", "joining writer", "completed",
@@ -56,29 +56,20 @@ def counters(names, values, now, flags):
     return result
 
 
-def decode(data, now, pid, receiver):
-    version, size, started, ssh, dispatches, last_dispatch, *values = RECORD.unpack(data)
-    if (version, size) != (VERSION, RECORD.size):
-        raise ValueError(f"Unexpected Terminal record version {version} and size {size}.")
+def decode_session(data, now, pid, receiver):
+    version, size, started, owner, ssh, dispatches, last_dispatch, *values = SESSION_RECORD.unpack(data)
+    if not version:
+        return None
+    if (version, size) != (VERSION, SESSION_RECORD.size):
+        raise ValueError(f"Unexpected Terminal session record version {version} and size {size}.")
 
-    pty = counters(PTY_FIELDS, values[:len(PTY_FIELDS)], now, ("exited", "cancelled", "outputBlocked"))
+    pty = counters(PTY_FIELDS, values, now, ("exited", "cancelled", "outputBlocked"))
     phase = pty["phase"]
     pty["phase"] = PHASES[phase] if 0 <= phase < len(PHASES) else f"unknown ({phase})"
     if not pty["exited"]:
         pty.pop("exitCode")
 
-    panes = []
-    for slot in range(PANE_COUNT):
-        offset = len(PTY_FIELDS) + slot * len(PANE_FIELDS)
-        sample = values[offset:offset + len(PANE_FIELDS)]
-        if not sample[0]:
-            continue
-        pane = counters(PANE_FIELDS[1:], sample[1:], now, ("visible", "ready", "focused", "failed"))
-        side = pane["side"]
-        pane["side"] = {1: "main", 2: "secondary"}.get(side, f"unknown ({side})")
-        panes.append({"slot": slot, **pane})
-
-    return {
+    return owner, {
         "pid": pid,
         "sessionId": f"{started}:{receiver}",
         "ssh": bool(ssh),
@@ -86,8 +77,21 @@ def decode(data, now, pid, receiver):
         "dispatches": dispatches,
         "lastDispatchAgeMs": age(now, last_dispatch),
         "pty": pty,
-        "panes": panes,
+        "panes": [],
     }
+
+
+def decode_pane(data, now, pane_id):
+    version, size, receiver, present, *values = PANE_RECORD.unpack(data)
+    if not version or not present:
+        return None
+    if (version, size) != (VERSION, PANE_RECORD.size):
+        raise ValueError(f"Unexpected Terminal pane record version {version} and size {size}.")
+
+    pane = counters(PANE_FIELDS[1:], values, now, ("visible", "ready", "focused", "failed"))
+    group = pane.pop("group")
+    side = {-1: "bottom", 0: "main", 1: "secondary"}.get(group, "nested" if group >= 2 else "unknown")
+    return receiver, {"paneId": pane_id, "side": side, "groupId": group if group >= 0 else None, **pane}
 
 
 def snapshot(pid_filter):
@@ -97,6 +101,10 @@ def snapshot(pid_filter):
                       wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
     window_pid = api(user32, "GetWindowThreadProcessId", wintypes.DWORD,
                      wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enum_children = api(user32, "EnumChildWindows", wintypes.BOOL,
+                        wintypes.HWND, callback_type, wintypes.LPARAM)
+    class_name = api(user32, "GetClassNameW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     open_mapping = api(kernel32, "OpenFileMappingW", wintypes.HANDLE,
                        wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
     map_view = api(kernel32, "MapViewOfFile", ctypes.c_void_p, wintypes.HANDLE,
@@ -105,9 +113,36 @@ def snapshot(pid_filter):
     close = api(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
     tick_count = api(kernel32, "GetTickCount64", ctypes.c_uint64)
 
-    sessions = []
     errors = []
+
+    def read_record(name, layout, identity):
+        mapping = open_mapping(FILE_MAP_READ, False, name)
+        if not mapping:
+            error = ctypes.get_last_error()
+            if error != ERROR_FILE_NOT_FOUND:
+                result = {**identity, "operation": "OpenFileMappingW", "winError": error}
+                if error == ERROR_ACCESS_DENIED:
+                    result["message"] = "Access denied while opening Terminal counters."
+                errors.append(result)
+            return None
+        try:
+            view = map_view(mapping, FILE_MAP_READ, 0, 0, layout.size)
+            if not view:
+                errors.append({**identity, "operation": "MapViewOfFile", "winError": ctypes.get_last_error()})
+                return None
+            try:
+                return ctypes.string_at(view, layout.size)
+            finally:
+                if not unmap(view):
+                    errors.append({**identity, "operation": "UnmapViewOfFile", "winError": ctypes.get_last_error()})
+        finally:
+            if not close(mapping):
+                errors.append({**identity, "operation": "CloseHandle", "winError": ctypes.get_last_error()})
+
+    sessions = {}
+    owners = set()
     seen = set()
+    now = tick_count()
     previous = None
     while True:
         ctypes.set_last_error(0)
@@ -127,35 +162,58 @@ def snapshot(pid_filter):
             continue
         receiver = hwnd & 0xffffffff
         identity = {"pid": pid.value, "receiver": receiver}
-        name = f"Local\\Npp.Terminal.v2.{pid.value}.{receiver}"
-        mapping = open_mapping(FILE_MAP_READ, False, name)
-        if not mapping:
-            error = ctypes.get_last_error()
-            if error != ERROR_FILE_NOT_FOUND:
-                result = {**identity, "operation": "OpenFileMappingW", "winError": error}
-                if error == ERROR_ACCESS_DENIED:
-                    result["message"] = "Access denied while opening Terminal counters."
-                errors.append(result)
+        name = f"Local\\Npp.Terminal.v{VERSION}.{pid.value}.{receiver}"
+        data = read_record(name, SESSION_RECORD, identity)
+        if data is None:
             continue
-
         try:
-            view = map_view(mapping, FILE_MAP_READ, 0, 0, RECORD.size)
-            if not view:
-                errors.append({**identity, "operation": "MapViewOfFile", "winError": ctypes.get_last_error()})
+            decoded = decode_session(data, now, pid.value, receiver)
+        except ValueError as error:
+            errors.append({**identity, "operation": "decode", "message": str(error)})
+            continue
+        if decoded is not None:
+            owner, session = decoded
+            sessions[pid.value, receiver] = owner, session
+            owners.add((pid.value, owner))
+
+    for pid, owner in owners:
+        actual_pid = wintypes.DWORD()
+        if not window_pid(owner, ctypes.byref(actual_pid)) or actual_pid.value != pid:
+            continue
+        children = []
+
+        @callback_type
+        def collect_child(hwnd, _):
+            children.append(hwnd)
+            return True
+
+        enum_children(owner, collect_child, 0)
+        name_buffer = ctypes.create_unicode_buffer(16)
+        for hwnd in children:
+            if not class_name(hwnd, name_buffer, len(name_buffer)) or name_buffer.value.casefold() != "static":
+                continue
+            pane_id = hwnd & 0xffffffff
+            identity = {"pid": pid, "paneId": pane_id}
+            name = f"Local\\Npp.Terminal.Pane.v{VERSION}.{pid}.{pane_id}"
+            data = read_record(name, PANE_RECORD, identity)
+            if data is None:
                 continue
             try:
-                data = ctypes.string_at(view, RECORD.size)
-                now = tick_count()
-                sessions.append(decode(data, now, pid.value, receiver))
+                decoded = decode_pane(data, now, pane_id)
             except ValueError as error:
                 errors.append({**identity, "operation": "decode", "message": str(error)})
-            finally:
-                if not unmap(view):
-                    errors.append({**identity, "operation": "UnmapViewOfFile", "winError": ctypes.get_last_error()})
-        finally:
-            if not close(mapping):
-                errors.append({**identity, "operation": "CloseHandle", "winError": ctypes.get_last_error()})
-    return sessions, errors
+                continue
+            if decoded is not None:
+                receiver, pane = decoded
+                session = sessions.get((pid, receiver))
+                if session is not None and session[0] == owner:
+                    session[1]["panes"].append(pane)
+
+    result = []
+    for _, session in sessions.values():
+        session["panes"].sort(key=lambda pane: (pane["groupId"] is None, pane["groupId"], pane["paneId"]))
+        result.append(session)
+    return result, errors
 
 
 def main():

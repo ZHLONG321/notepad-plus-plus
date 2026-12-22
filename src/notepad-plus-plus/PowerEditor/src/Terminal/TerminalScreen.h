@@ -16,6 +16,15 @@ namespace terminal
 {
 struct TerminalAppearance;
 
+// Borrowed until the screen changes or the supplied cell goes out of scope.
+struct TerminalGlyph
+{
+    const uint32_t* data;
+    size_t size;
+    const uint32_t* begin() const { return data; }
+    const uint32_t* end() const { return data + size; }
+};
+
 // Rows are absolute within the retained buffer. The live screen starts at
 // history(). A width of zero denotes the second half of a wide glyph.
 class TerminalScreen
@@ -24,7 +33,10 @@ public:
     using Output = std::function<void(std::string)>;
     TerminalScreen(int cols, int rows, const TerminalAppearance& appearance, Output output);
     ~TerminalScreen();
+    void copyState(const TerminalScreen& source);
     void resize(int cols, int rows);
+    std::wstring hyperlink(int row, int col) const;
+    const std::wstring& directory() const;
     void theme(const TerminalAppearance& appearance);
     void write(std::string_view bytes);
     int cols() const;
@@ -40,6 +52,7 @@ public:
     unsigned long long promptMarker() const;
     POINT cursor() const; // x column and y live row, zero-based
     VTermScreenCell cell(int row, int col) const;
+    TerminalGlyph glyph(const VTermScreenCell& value) const;
     COLORREF color(VTermColor value) const;
     // Row text in UTF-16. Optional map associates each UTF-16 code unit
     // with its display column and includes an end-of-line sentinel.
