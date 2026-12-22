@@ -51,6 +51,7 @@ namespace terminal
 		{
 			std::optional<std::wstring> font;
 			std::optional<std::wstring> fallback;
+			std::optional<std::wstring> fallback2;
 			int size100 = TerminalFontSettings{}.size100;
 			bool ligatures = true;
 			int lineSpacing100 = TerminalFontSettings{}.lineSpacing100;
@@ -101,39 +102,62 @@ namespace terminal
 			return 0;
 		}
 
+		constexpr auto yaHei = L"Microsoft YaHei UI";
+		constexpr auto localizedYaHei = L"\u5fae\u8f6f\u96c5\u9ed1 UI";
+
 		void findFont(HDC dc, FontMatch& match)
 		{
-			LOGFONTW query{};
-			query.lfCharSet = DEFAULT_CHARSET;
-			lstrcpynW(query.lfFaceName, match.requested, LF_FACESIZE);
-			EnumFontFamiliesExW(dc, &query, matchFont, reinterpret_cast<LPARAM>(&match), 0);
+			const auto enumerate = [&](const wchar_t* name)
+			{
+				LOGFONTW query{};
+				query.lfCharSet = DEFAULT_CHARSET;
+				lstrcpynW(query.lfFaceName, name, LF_FACESIZE);
+				EnumFontFamiliesExW(dc, &query, matchFont, reinterpret_cast<LPARAM>(&match), 0);
+			};
+			enumerate(match.requested);
+			if (!match.face[0] && match.alias)
+				enumerate(match.alias);
 		}
 
-		TerminalFontSettings automaticFonts()
+		TerminalFontSettings automaticFonts(bool independentSecondFallback = false)
 		{
 			const auto dc = GetDC(nullptr);
 			if (!dc)
 				return {};
 
-			constexpr auto yaHei = L"Microsoft YaHei UI";
-			constexpr auto localizedYaHei = L"\u5fae\u8f6f\u96c5\u9ed1 UI";
 			FontMatch primary{L"JetBrains Mono", nullptr};
 			FontMatch fallback{yaHei, localizedYaHei};
 			findFont(dc, primary);
-			if (primary.face[0])
-			{
+			if (primary.face[0] || independentSecondFallback)
 				findFont(dc, fallback);
-				if (!fallback.face[0])
-				{
-					fallback.requested = localizedYaHei;
-					fallback.alias = yaHei;
-					findFont(dc, fallback);
-				}
-			}
 			ReleaseDC(nullptr, dc);
-			if (!primary.face[0] || !fallback.face[0])
+
+			TerminalFontSettings result;
+			if (primary.face[0] && fallback.face[0])
+			{
+				result.font = primary.face;
+				result.fallback = fallback.face;
+			}
+			if (primary.face[0] || independentSecondFallback)
+				result.fallback2 = fallback.face;
+			return result;
+		}
+
+		std::wstring installedFallback2(const std::wstring& face)
+		{
+			if (face.empty())
 				return {};
-			return {primary.face, fallback.face};
+			FontMatch match{face.c_str(), nullptr};
+			if (equalName(face, yaHei))
+				match.alias = localizedYaHei;
+			else if (equalName(face, localizedYaHei))
+				match.alias = yaHei;
+			if (const auto dc = GetDC(nullptr))
+			{
+				findFont(dc, match);
+				ReleaseDC(nullptr, dc);
+			}
+			return match.face;
 		}
 
 		int CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD, LPARAM data)
@@ -541,6 +565,8 @@ namespace terminal
 					result.fonts.font = face;
 				if (const auto* face = appearance->Attribute(L"fallback"))
 					result.fonts.fallback = face;
+				if (const auto* face = appearance->Attribute(L"fallback2"))
+					result.fonts.fallback2 = face;
 				const auto size = attribute(*appearance, L"size100");
 				if (!size.empty() && validDecimal(size, INT_MAX, false))
 				{
@@ -618,8 +644,9 @@ namespace terminal
 			}
 			const auto& fonts = settings.fonts;
 			const TerminalFontSettings defaults;
-			if (fonts.font || fonts.fallback || fonts.size100 != defaults.size100 || !fonts.ligatures ||
-				fonts.lineSpacing100 != defaults.lineSpacing100 || fonts.columnSpacing100 != defaults.columnSpacing100)
+			if (fonts.font || fonts.fallback || fonts.fallback2 || fonts.size100 != defaults.size100 ||
+				!fonts.ligatures || fonts.lineSpacing100 != defaults.lineSpacing100 ||
+				fonts.columnSpacing100 != defaults.columnSpacing100)
 			{
 				auto* appearance = new TiXmlElement(L"Appearance");
 				root->LinkEndChild(appearance);
@@ -627,6 +654,8 @@ namespace terminal
 					appearance->SetAttribute(L"font", fonts.font->c_str());
 				if (fonts.fallback)
 					appearance->SetAttribute(L"fallback", fonts.fallback->c_str());
+				if (fonts.fallback2)
+					appearance->SetAttribute(L"fallback2", fonts.fallback2->c_str());
 				if (fonts.size100 != defaults.size100)
 					appearance->SetAttribute(L"size100", fonts.size100);
 				if (!fonts.ligatures)
@@ -827,7 +856,7 @@ namespace terminal
 			{
 				return SendDlgItemMessageW(window, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
 			};
-			const auto autoLabel = L"Automatic (" + automatic + L")";
+			const auto autoLabel = automatic.empty() ? std::wstring(L"Automatic") : L"Automatic (" + automatic + L")";
 			add(autoLabel.c_str());
 			add(empty);
 			LRESULT selection = !chosen ? 0 : chosen->empty() ? 1 : CB_ERR;
@@ -925,6 +954,7 @@ namespace terminal
 					automatic.font.empty() ? L"Notepad++ font" : automatic.font, L"Use Notepad++ font");
 				showFontChoices(window, IDC_TERM_FALLBACK_FONT, faces, dialog.fonts.fallback,
 					automatic.fallback.empty() ? L"none" : automatic.fallback, L"None");
+				showFontChoices(window, IDC_TERM_FALLBACK_FONT_2, faces, dialog.fonts.fallback2, {}, L"None");
 				SetDlgItemTextW(window, IDC_TERM_FONT_SIZE, hundredthsText(dialog.fonts.size100).c_str());
 				CheckDlgButton(window, IDC_TERM_LIGATURES, dialog.fonts.ligatures ? BST_CHECKED : BST_UNCHECKED);
 				SetDlgItemTextW(window, IDC_TERM_LINE_SPACING, hundredthsText(dialog.fonts.lineSpacing100).c_str());
@@ -1002,9 +1032,10 @@ namespace terminal
 			edited.middlePaste = IsDlgButtonChecked(window, IDC_TERM_MIDDLE_PASTE) == BST_CHECKED;
 			FontPreferences fonts;
 			if (!readFontChoice(window, IDC_TERM_FONT, fonts.font) ||
-				!readFontChoice(window, IDC_TERM_FALLBACK_FONT, fonts.fallback))
+				!readFontChoice(window, IDC_TERM_FALLBACK_FONT, fonts.fallback) ||
+				!readFontChoice(window, IDC_TERM_FALLBACK_FONT_2, fonts.fallback2))
 			{
-				message(window, L"Choose a font and a fallback setting from the lists.");
+				message(window, L"Choose a font and fallback settings from the lists.");
 				return TRUE;
 			}
 			const auto size100 = parseHundredths(trim(controlText(window, IDC_TERM_FONT_SIZE)), 100, INT_MAX);
@@ -1048,14 +1079,16 @@ namespace terminal
 					previous.environment, previous.closeOnExit, previous.copyOnSelect, previous.middlePaste);
 			const bool fontChanged = fonts.font != dialog->fonts.font;
 			const bool fallbackChanged = fonts.fallback != dialog->fonts.fallback;
+			const bool fallback2Changed = fonts.fallback2 != dialog->fonts.fallback2;
 			const bool sizeChanged = fonts.size100 != dialog->fonts.size100;
 			const bool ligaturesChanged = fonts.ligatures != dialog->fonts.ligatures;
 			const bool lineSpacingChanged = fonts.lineSpacing100 != dialog->fonts.lineSpacing100;
 			const bool columnSpacingChanged = fonts.columnSpacing100 != dialog->fonts.columnSpacing100;
 			const bool typeaheadEnabledChanged = typeahead.enabled != dialog->typeahead.enabled;
 			const bool typeaheadLatencyChanged = typeahead.latencyThresholdMs != dialog->typeahead.latencyThresholdMs;
-			if (!localChanged && !fontChanged && !fallbackChanged && !sizeChanged && !ligaturesChanged &&
-				!lineSpacingChanged && !columnSpacingChanged && !typeaheadEnabledChanged && !typeaheadLatencyChanged)
+			if (!localChanged && !fontChanged && !fallbackChanged && !fallback2Changed && !sizeChanged &&
+				!ligaturesChanged && !lineSpacingChanged && !columnSpacingChanged && !typeaheadEnabledChanged &&
+				!typeaheadLatencyChanged)
 			{
 				EndDialog(window, IDCANCEL);
 				return TRUE;
@@ -1065,6 +1098,7 @@ namespace terminal
 				if (localChanged) settings.local = edited;
 				if (fontChanged) settings.fonts.font = fonts.font;
 				if (fallbackChanged) settings.fonts.fallback = fonts.fallback;
+				if (fallback2Changed) settings.fonts.fallback2 = fonts.fallback2;
 				if (sizeChanged) settings.fonts.size100 = fonts.size100;
 				if (ligaturesChanged) settings.fonts.ligatures = fonts.ligatures;
 				if (lineSpacingChanged) settings.fonts.lineSpacing100 = fonts.lineSpacing100;
@@ -1603,12 +1637,17 @@ namespace terminal
 		load(_file, data);
 		const auto& fonts = data.fonts;
 		TerminalFontSettings appearance;
-		if (!fonts.font || !fonts.fallback)
-			appearance = automaticFonts();
+		const bool automaticSecondFallback = !fonts.fallback2 && (!fonts.fallback || !fonts.fallback->empty());
+		if (!fonts.font || !fonts.fallback || automaticSecondFallback)
+			appearance = automaticFonts(automaticSecondFallback && fonts.font && !fonts.font->empty());
 		if (fonts.font)
 			appearance.font = *fonts.font;
 		if (fonts.fallback)
 			appearance.fallback = *fonts.fallback;
+		if (fonts.fallback2)
+			appearance.fallback2 = installedFallback2(*fonts.fallback2);
+		else if (!automaticSecondFallback)
+			appearance.fallback2.clear();
 		appearance.size100 = fonts.size100;
 		appearance.ligatures = fonts.ligatures;
 		appearance.lineSpacing100 = fonts.lineSpacing100;

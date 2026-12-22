@@ -6,6 +6,8 @@
 #include "TerminalPrediction.h"
 #include "TerminalScreen.h"
 
+#include <dwrite.h>
+#include <wrl/client.h>
 #include <imm.h>
 #include <usp10.h>
 
@@ -18,6 +20,8 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#pragma comment(lib, "dwrite.lib")
 
 namespace terminal
 {
@@ -278,7 +282,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     TerminalPrediction prediction;
     BackBuffer buffer;
     std::array<TerminalFont, 4> fonts;
-    std::array<TerminalFont, 4> fallbackFonts;
+    std::array<std::array<TerminalFont, 4>, 2> fallbackFonts;
     std::array<int, textRunCapacity> advances{};
     std::string queued;
     ULONGLONG lastPaint = 0;
@@ -459,10 +463,27 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     const TerminalFont& primaryFont(unsigned style) const
     {
-        return fonts[style].handle ? fonts[style] : fonts[0];
+        if (fonts[style].handle) return fonts[style];
+        return fonts[style & 2u].handle ? fonts[style & 2u] : fonts[0];
     }
 
-    HFONT font(unsigned style = 0) const
+    // Bold slots only contain real bold faces. Prefer the requested weight
+    // across all three families before retrying in regular weight.
+    HFONT glyphFont(unsigned style, uint32_t cp) const
+    {
+        for (;;)
+        {
+            if (fonts[style].handle && fonts[style].covers(cp)) return fonts[style].handle;
+            for (const auto& family : fallbackFonts)
+                if (family[style].handle && family[style].covers(cp)) return family[style].handle;
+            if (!(style & 1u)) return nullptr;
+            style &= ~1u;
+        }
+    }
+
+    HFONT font() const { return font(appearance.bold ? 1u : 0u); }
+
+    HFONT font(unsigned style) const
     {
         const auto handle = primaryFont(style).handle;
         return handle ? handle : static_cast<HFONT>(GetStockObject(SYSTEM_FIXED_FONT));
@@ -488,12 +509,35 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         const auto face = appearance.font.empty() ? L"Consolas" : appearance.font.c_str();
         // Convert the font size in hundredths of a Windows point to device pixels.
         const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 7200));
-        const auto create = [&](const wchar_t* name, unsigned style, int width = 0) {
-            const bool bold = appearance.bold || (style & 1) != 0;
+        // GDI can report weight 700 even for a synthesized face. Inspect the
+        // actual selection once at font setup, never while painting cells.
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IDWriteFactory> factory;
+        ComPtr<IDWriteGdiInterop> interop;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(factory.GetAddressOf()))))
+            factory->GetGdiInterop(interop.GetAddressOf());
+
+        const auto create = [&](const wchar_t* name, unsigned style, int width = 0) -> HFONT {
+            const bool bold = (style & 1) != 0;
             const bool italic = appearance.italic || (style & 2) != 0;
-            return CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
+            const auto handle = CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, appearance.quality,
                 DEFAULT_PITCH | FF_DONTCARE, name);
+            if (!handle || !bold) return handle;
+            const auto previous = SelectObject(dc, handle);
+            if (previous && previous != HGDI_ERROR)
+            {
+                ComPtr<IDWriteFontFace> selected;
+                TEXTMETRICW metrics{};
+                const bool realBold = interop && GetTextMetricsW(dc, &metrics) && metrics.tmWeight >= FW_SEMIBOLD &&
+                    SUCCEEDED(interop->CreateFontFaceFromHdc(dc, selected.GetAddressOf())) &&
+                    !(selected->GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD);
+                SelectObject(dc, previous);
+                if (realBold) return handle;
+            }
+            DeleteObject(handle);
+            return nullptr;
         };
 
         int intrinsicWidth = 1;
@@ -539,45 +583,53 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         }
 
         cellWidth = (std::max)(1, MulDiv(intrinsicWidth, appearance.columnSpacing100, 100));
-        for (unsigned style = 0; style < fallbackFonts.size(); ++style)
-        {
-            auto& fallback = fallbackFonts[style];
-            fallback.reset();
-            if (appearance.fallback.empty() || appearance.fallback == appearance.font) continue;
-            fallback.handle = create(appearance.fallback.c_str(), style);
-            if (!fallback.handle) continue;
-            const auto previous = SelectObject(dc, fallback.handle);
-            fallback.readCoverage(dc);
-
-            // Keep the primary grid. Fit CJK fallback ink into a wide cell when
-            // the chosen primary face is narrower than the CJK face expects.
-            TEXTMETRICW fontMetrics{};
-            constexpr wchar_t sample = L'\u754c';
-            SIZE sampleSize{};
-            if (GetTextMetricsW(dc, &fontMetrics) && fallback.covers(sample) &&
-                GetTextExtentPoint32W(dc, &sample, 1, &sampleSize) && sampleSize.cx > 2LL * cellWidth)
+        const auto loadFallback = [&](auto& family, const wchar_t* name) {
+            for (unsigned style = 0; style < family.size(); ++style)
             {
-                const int width = (std::max)(1, MulDiv(static_cast<int>(fontMetrics.tmAveCharWidth),
-                    2 * cellWidth, static_cast<int>(sampleSize.cx)));
-                if (const auto fitted = create(appearance.fallback.c_str(), style, width))
+                auto& fallback = family[style];
+                fallback.reset();
+                if (!name) continue;
+                fallback.handle = create(name, style);
+                if (!fallback.handle) continue;
+                const auto previous = SelectObject(dc, fallback.handle);
+                fallback.readCoverage(dc);
+
+                // Keep the primary grid. Fit CJK fallback ink into a wide cell when
+                // the chosen primary face is narrower than the CJK face expects.
+                TEXTMETRICW fontMetrics{};
+                constexpr wchar_t sample = L'\u754c';
+                SIZE sampleSize{};
+                if (GetTextMetricsW(dc, &fontMetrics) && fallback.covers(sample) &&
+                    GetTextExtentPoint32W(dc, &sample, 1, &sampleSize) && sampleSize.cx > 2LL * cellWidth)
                 {
-                    const auto original = SelectObject(dc, fitted);
-                    if (original && original != HGDI_ERROR)
+                    const int width = (std::max)(1, MulDiv(static_cast<int>(fontMetrics.tmAveCharWidth),
+                        2 * cellWidth, static_cast<int>(sampleSize.cx)));
+                    if (const auto fitted = create(name, style, width))
                     {
-                        DeleteObject(fallback.handle);
-                        fallback.handle = fitted;
-                        fallback.ranges.clear();
-                        fallback.readCoverage(dc);
-                    }
-                    else
-                    {
-                        DeleteObject(fitted);
+                        const auto original = SelectObject(dc, fitted);
+                        if (original && original != HGDI_ERROR)
+                        {
+                            DeleteObject(fallback.handle);
+                            fallback.handle = fitted;
+                            fallback.ranges.clear();
+                            fallback.readCoverage(dc);
+                        }
+                        else
+                        {
+                            DeleteObject(fitted);
+                        }
                     }
                 }
+                if (GetTextMetricsW(dc, &fontMetrics)) includeHeight(fontMetrics);
+                if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
             }
-            if (GetTextMetricsW(dc, &fontMetrics)) includeHeight(fontMetrics);
-            if (previous && previous != HGDI_ERROR) SelectObject(dc, previous);
-        }
+        };
+        const auto& firstFace = appearance.fallback;
+        const auto& secondFace = appearance.fallback2;
+        loadFallback(fallbackFonts[0], firstFace.empty() || !_wcsicmp(firstFace.c_str(), face)
+            ? nullptr : firstFace.c_str());
+        loadFallback(fallbackFonts[1], secondFace.empty() || !_wcsicmp(secondFace.c_str(), face) ||
+            !_wcsicmp(secondFace.c_str(), firstFace.c_str()) ? nullptr : secondFace.c_str());
         const int intrinsicHeight = ascent + belowBaseline;
         cellHeight = (std::max)(1, MulDiv(intrinsicHeight, appearance.lineSpacing100, 100));
         baseline = ascent + (cellHeight - intrinsicHeight) / 2;
@@ -776,7 +828,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         const bool fontChanged = appearance.font != settings.font || appearance.size100 != settings.size100 ||
             appearance.lineSpacing100 != settings.lineSpacing100 ||
             appearance.columnSpacing100 != settings.columnSpacing100 ||
-            appearance.fallback != settings.fallback || appearance.ligatures != settings.ligatures ||
+            appearance.fallback != settings.fallback || appearance.fallback2 != settings.fallback2 ||
+            appearance.ligatures != settings.ligatures ||
             appearance.bold != settings.bold || appearance.italic != settings.italic ||
             appearance.quality != settings.quality;
         const bool colorsChanged = appearance.foreground != settings.foreground ||
@@ -967,7 +1020,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             bg = appearance.dark ? RGB(42, 72, 111) : GetSysColor(COLOR_HIGHLIGHT);
         }
         if (cell.attrs.conceal) fg = bg;
-        return {fg, bg, (cell.attrs.bold ? 1u : 0u) | (cell.attrs.italic ? 2u : 0u),
+        return {fg, bg, (appearance.bold || cell.attrs.bold ? 1u : 0u) | (cell.attrs.italic ? 2u : 0u),
             cell.attrs.underline, cell.attrs.strike != 0};
     }
 
@@ -1042,9 +1095,9 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                 (width > 1 && interaction->selected(row, col + 1)));
             const auto paint = style(cell, selected);
             const uint32_t base = cell.chars[0];
-            const auto& primary = primaryFont(paint.font);
+            const auto& primary = fonts[paint.font];
             if (width == 1 && base < 0x7f && cell.chars[1] == 0 &&
-                (base < 0x20 || primary.printableAscii || primary.covers(base)))
+                (base < 0x20 || (primary.handle && (primary.printableAscii || primary.covers(base)))))
             {
                 if (count && (!(paint == runStyle) || count == run.size())) flush();
                 if (!count)
@@ -1064,12 +1117,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                     if (!cp) break;
                     length += appendGlyph(cp, text + length);
                 }
-                const auto& fallback = fallbackFonts[paint.font].handle ?
-                    fallbackFonts[paint.font] : fallbackFonts[0];
-                const auto alternate = fallback.handle && !primary.covers(base) &&
-                    fallback.covers(base) ? fallback.handle : nullptr;
                 drawText(dc, {x(col), y, x(col + width), y + cellHeight},
-                    paint, text, static_cast<UINT>(length), nullptr, alternate);
+                    paint, text, static_cast<UINT>(length), nullptr, glyphFont(paint.font, base));
             }
             col += width;
         }

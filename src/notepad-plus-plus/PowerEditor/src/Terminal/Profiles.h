@@ -12,6 +12,7 @@ namespace terminal
 	{
 		std::wstring font;
 		std::wstring fallback;
+		std::wstring fallback2;
 		int size100 = 1200;
 		bool ligatures = true;
 		int lineSpacing100 = 110;

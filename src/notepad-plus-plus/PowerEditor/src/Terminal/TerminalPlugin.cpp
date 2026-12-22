@@ -105,7 +105,7 @@ TerminalAppearance editorAppearance(HWND editor)
 		static_cast<COLORREF>(SendMessageW(owner(),NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR,0,0)),
 		quality,inherit && SendMessageW(editor,SCI_STYLEGETBOLD,STYLE_DEFAULT,0)!=0,
 		inherit && SendMessageW(editor,SCI_STYLEGETITALIC,STYLE_DEFAULT,0)!=0,
-		font.fallback,font.ligatures,font.lineSpacing100,font.columnSpacing100};
+		font.fallback,font.fallback2,font.ligatures,font.lineSpacing100,font.columnSpacing100};
 }
 
 const wstring& configPath()

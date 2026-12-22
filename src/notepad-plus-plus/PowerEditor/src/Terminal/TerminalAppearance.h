@@ -17,6 +17,7 @@ struct TerminalAppearance
     bool bold;
     bool italic;
     std::wstring fallback;
+    std::wstring fallback2;
     bool ligatures = true;
     int lineSpacing100 = 110;
     int columnSpacing100 = 100;

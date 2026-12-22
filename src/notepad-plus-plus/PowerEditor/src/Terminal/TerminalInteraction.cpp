@@ -984,13 +984,21 @@ struct TerminalInteraction::Impl
         const ImeContext context(window);
         if (!context.get())
             return;
-        const LONG x = left + preedit.caretColumn * width;
+        // Keep the list at the start of raw input as the user types. When
+        // converting part of a phrase the IME moves the caret to that clause.
+        const auto isTarget = [](const VTermScreenCell& cell) { return cell.width && cell.attrs.reverse; };
+        const bool partialTarget = imeCaret < length &&
+            std::any_of(imeCells.begin(), imeCells.end(), isTarget) &&
+            std::any_of(imeCells.begin(), imeCells.end(), [](const VTermScreenCell& cell) {
+                return cell.width && !cell.attrs.reverse;
+            });
+        const LONG x = left + (partialTarget ? preedit.caretColumn : preedit.column) * width;
         const LONG y = top + preedit.row * height;
         CANDIDATEFORM candidate{};
         candidate.dwStyle = CFS_EXCLUDE;
-        candidate.ptCurrentPos = {x, y + height};
-        candidate.rcArea = {left + preedit.column * width, y,
-            left + (preedit.column + (std::max)(1, span)) * width, y + height};
+        // Match Scintilla: anchor near the caret and keep the entire text row clear.
+        candidate.ptCurrentPos = {x, y + (std::max)(4, height / 4)};
+        candidate.rcArea = {left, y, left + cols * width, y + height};
         const DWORD indices = openCandidates ? openCandidates : 1;
         for (DWORD index = 0; index < 32; ++index)
         {
