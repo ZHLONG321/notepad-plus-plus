@@ -119,31 +119,7 @@ namespace terminal
 				enumerate(match.alias);
 		}
 
-		TerminalFontSettings automaticFonts(bool independentSecondFallback = false)
-		{
-			const auto dc = GetDC(nullptr);
-			if (!dc)
-				return {};
-
-			FontMatch primary{L"JetBrains Mono", nullptr};
-			FontMatch fallback{yaHei, localizedYaHei};
-			findFont(dc, primary);
-			if (primary.face[0] || independentSecondFallback)
-				findFont(dc, fallback);
-			ReleaseDC(nullptr, dc);
-
-			TerminalFontSettings result;
-			if (primary.face[0] && fallback.face[0])
-			{
-				result.font = primary.face;
-				result.fallback = fallback.face;
-			}
-			if (primary.face[0] || independentSecondFallback)
-				result.fallback2 = fallback.face;
-			return result;
-		}
-
-		std::wstring installedFallback2(const std::wstring& face)
+		std::wstring installedFont(const std::wstring& face)
 		{
 			if (face.empty())
 				return {};
@@ -560,7 +536,7 @@ namespace terminal
 			}
 			if (const auto* appearance = root->FirstChildElement(L"Appearance"))
 			{
-				// A missing name uses the automatic default. An empty name is an explicit choice.
+				// An omitted or empty primary inherits the editor font. Empty fallbacks are explicit None choices.
 				if (const auto* face = appearance->Attribute(L"font"))
 					result.fonts.font = face;
 				if (const auto* face = appearance->Attribute(L"fallback"))
@@ -850,16 +826,16 @@ namespace terminal
 		}
 
 		void showFontChoices(HWND window, int id, const std::vector<std::wstring>& fonts,
-			const std::optional<std::wstring>& chosen, const std::wstring& automatic, const wchar_t* empty)
+			const std::optional<std::wstring>& chosen, const std::wstring& defaultLabel)
 		{
 			const auto add = [=](const wchar_t* name)
 			{
 				return SendDlgItemMessageW(window, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
 			};
-			const auto autoLabel = automatic.empty() ? std::wstring(L"Automatic") : L"Automatic (" + automatic + L")";
-			add(autoLabel.c_str());
-			add(empty);
-			LRESULT selection = !chosen ? 0 : chosen->empty() ? 1 : CB_ERR;
+			const bool fallback = id != IDC_TERM_FONT;
+			const auto defaultIndex = add(defaultLabel.c_str());
+			const auto emptyIndex = fallback ? add(L"None") : defaultIndex;
+			LRESULT selection = !chosen ? defaultIndex : chosen->empty() ? emptyIndex : CB_ERR;
 			for (const auto& font : fonts)
 			{
 				const auto index = add(font.c_str());
@@ -876,12 +852,15 @@ namespace terminal
 			const auto selected = SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0);
 			if (selected == CB_ERR)
 				return false;
+			const bool fallback = id != IDC_TERM_FONT;
 			if (selected == 0)
 			{
-				choice.reset();
+				// Keep a saved explicit inheritance setting when the editor font is already selected.
+				if (fallback || (choice && !choice->empty()))
+					choice.reset();
 				return true;
 			}
-			if (selected == 1)
+			if (fallback && selected == 1)
 			{
 				choice.emplace();
 				return true;
@@ -895,7 +874,8 @@ namespace terminal
 			if (read == CB_ERR)
 				return false;
 			name.resize(static_cast<size_t>(read));
-			choice = std::move(name);
+			if (!choice || !equalName(*choice, name))
+				choice = std::move(name);
 			return true;
 		}
 
@@ -949,12 +929,11 @@ namespace terminal
 				CheckDlgButton(window, IDC_TERM_COPY_ON_SELECT, dialog.values.copyOnSelect ? BST_CHECKED : BST_UNCHECKED);
 				CheckDlgButton(window, IDC_TERM_MIDDLE_PASTE, dialog.values.middlePaste ? BST_CHECKED : BST_UNCHECKED);
 				const auto faces = installedFonts(window);
-				const auto automatic = automaticFonts();
-				showFontChoices(window, IDC_TERM_FONT, faces, dialog.fonts.font,
-					automatic.font.empty() ? L"Notepad++ font" : automatic.font, L"Use Notepad++ font");
+				const auto automaticFallback = installedFont(yaHei);
+				showFontChoices(window, IDC_TERM_FONT, faces, dialog.fonts.font, L"Use Notepad++ font");
 				showFontChoices(window, IDC_TERM_FALLBACK_FONT, faces, dialog.fonts.fallback,
-					automatic.fallback.empty() ? L"none" : automatic.fallback, L"None");
-				showFontChoices(window, IDC_TERM_FALLBACK_FONT_2, faces, dialog.fonts.fallback2, {}, L"None");
+					automaticFallback.empty() ? L"Automatic (none)" : L"Automatic (" + automaticFallback + L")");
+				showFontChoices(window, IDC_TERM_FALLBACK_FONT_2, faces, dialog.fonts.fallback2, L"Automatic");
 				SetDlgItemTextW(window, IDC_TERM_FONT_SIZE, hundredthsText(dialog.fonts.size100).c_str());
 				CheckDlgButton(window, IDC_TERM_LIGATURES, dialog.fonts.ligatures ? BST_CHECKED : BST_UNCHECKED);
 				SetDlgItemTextW(window, IDC_TERM_LINE_SPACING, hundredthsText(dialog.fonts.lineSpacing100).c_str());
@@ -1030,7 +1009,7 @@ namespace terminal
 			edited.closeOnExit = IsDlgButtonChecked(window, IDC_TERM_CLOSE_ON_EXIT) == BST_CHECKED;
 			edited.copyOnSelect = IsDlgButtonChecked(window, IDC_TERM_COPY_ON_SELECT) == BST_CHECKED;
 			edited.middlePaste = IsDlgButtonChecked(window, IDC_TERM_MIDDLE_PASTE) == BST_CHECKED;
-			FontPreferences fonts;
+			auto fonts = dialog->fonts;
 			if (!readFontChoice(window, IDC_TERM_FONT, fonts.font) ||
 				!readFontChoice(window, IDC_TERM_FALLBACK_FONT, fonts.fallback) ||
 				!readFontChoice(window, IDC_TERM_FALLBACK_FONT_2, fonts.fallback2))
@@ -1637,17 +1616,16 @@ namespace terminal
 		load(_file, data);
 		const auto& fonts = data.fonts;
 		TerminalFontSettings appearance;
-		const bool automaticSecondFallback = !fonts.fallback2 && (!fonts.fallback || !fonts.fallback->empty());
-		if (!fonts.font || !fonts.fallback || automaticSecondFallback)
-			appearance = automaticFonts(automaticSecondFallback && fonts.font && !fonts.font->empty());
 		if (fonts.font)
-			appearance.font = *fonts.font;
-		if (fonts.fallback)
-			appearance.fallback = *fonts.fallback;
+			appearance.font = installedFont(*fonts.font);
+		const bool automaticSecondFallback = !fonts.fallback2 && (!fonts.fallback || !fonts.fallback->empty());
+		const auto automaticFallback = !fonts.fallback || automaticSecondFallback ? installedFont(yaHei) : std::wstring{};
+		appearance.fallback = fonts.fallback ? installedFont(*fonts.fallback) : automaticFallback;
 		if (fonts.fallback2)
-			appearance.fallback2 = installedFallback2(*fonts.fallback2);
-		else if (!automaticSecondFallback)
-			appearance.fallback2.clear();
+			appearance.fallback2 = installedFont(*fonts.fallback2);
+		else if (automaticSecondFallback && !automaticFallback.empty() &&
+			(appearance.fallback.empty() || !equalName(appearance.fallback, automaticFallback)))
+			appearance.fallback2 = automaticFallback;
 		appearance.size100 = fonts.size100;
 		appearance.ligatures = fonts.ligatures;
 		appearance.lineSpacing100 = fonts.lineSpacing100;

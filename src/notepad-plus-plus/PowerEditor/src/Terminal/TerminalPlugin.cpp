@@ -92,6 +92,8 @@ wstring editorFace(HWND editor)
 
 TerminalAppearance editorAppearance(HWND editor)
 {
+	// A bottom session can outlive the document group it was opened from.
+	if (!IsWindow(editor)) editor = currentEditor();
 	const auto& font = terminalSettings().font;
 	const bool inherit = font.font.empty();
 	BYTE quality = DEFAULT_QUALITY;

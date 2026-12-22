@@ -3,6 +3,7 @@
 #include "Diagnostics.h"
 #include "TerminalAppearance.h"
 #include "TerminalInteraction.h"
+#include "TerminalFontFallback.h"
 #include "TerminalPrediction.h"
 #include "TerminalScreen.h"
 
@@ -87,7 +88,7 @@ constexpr OPENTYPE_TAG standardLigatures = openTypeTag('l', 'i', 'g', 'a');
 struct TerminalFont
 {
     HFONT handle = nullptr;
-    std::vector<WCRANGE> ranges;
+    std::vector<DWRITE_UNICODE_RANGE> ranges;
     mutable SCRIPT_CACHE scriptCache = nullptr;
     SCRIPT_ANALYSIS analysis{};
     OPENTYPE_TAG scriptTag = 0;
@@ -107,31 +108,49 @@ struct TerminalFont
         scriptTag = 0;
     }
 
-    void readCoverage(HDC dc)
+    void readCoverage(HDC dc, IDWriteGdiInterop* interop)
     {
+        Microsoft::WRL::ComPtr<IDWriteFontFace> selected;
+        Microsoft::WRL::ComPtr<IDWriteFontFace1> face;
+        UINT32 count = 0;
+        if (interop && SUCCEEDED(interop->CreateFontFaceFromHdc(dc, &selected)) && SUCCEEDED(selected.As(&face)))
+        {
+            face->GetUnicodeRanges(0, nullptr, &count);
+            if (count)
+            {
+                ranges.resize(count);
+                if (SUCCEEDED(face->GetUnicodeRanges(count, ranges.data(), &count))) return;
+                ranges.clear();
+            }
+        }
         const DWORD bytes = GetFontUnicodeRanges(dc, nullptr);
         if (!bytes) return;
         std::vector<DWORD> storage((bytes + sizeof(DWORD) - 1) / sizeof(DWORD));
         const auto set = reinterpret_cast<GLYPHSET*>(storage.data());
         if (GetFontUnicodeRanges(dc, set))
-        {
-            ranges.assign(set->ranges, set->ranges + set->cRanges);
-            std::sort(ranges.begin(), ranges.end(), [](const WCRANGE& a, const WCRANGE& b) {
-                return a.wcLow < b.wcLow;
-            });
-        }
+            for (DWORD i = 0; i < set->cRanges; ++i)
+            {
+                const auto& range = set->ranges[i];
+                ranges.push_back({range.wcLow, range.wcLow + range.cGlyphs - 1u});
+            }
     }
 
     bool covers(uint32_t cp) const
     {
-        if (cp > 0xffff) return false;
         const auto next = std::upper_bound(ranges.begin(), ranges.end(), cp,
-            [](uint32_t ch, const WCRANGE& range) {
-                return ch < static_cast<uint32_t>(range.wcLow);
-            });
-        if (next == ranges.begin()) return false;
-        const auto& range = *(next - 1);
-        return cp - static_cast<uint32_t>(range.wcLow) < range.cGlyphs;
+            [](uint32_t ch, const DWRITE_UNICODE_RANGE& range) { return ch < range.first; });
+        return next != ranges.begin() && cp <= (next - 1)->last;
+    }
+
+    bool covers(const VTermScreenCell& cell) const
+    {
+        if (!handle) return false;
+        for (auto cp : cell.chars)
+        {
+            if (!cp) break;
+            if (!glyphModifier(cp) && !covers(cp)) return false;
+        }
+        return true;
     }
 
     void enableLigatures(HDC dc)
@@ -283,6 +302,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     BackBuffer buffer;
     std::array<TerminalFont, 4> fonts;
     std::array<std::array<TerminalFont, 4>, 2> fallbackFonts;
+    std::unique_ptr<TerminalFontFallback> systemFonts;
     std::array<int, textRunCapacity> advances{};
     std::string queued;
     ULONGLONG lastPaint = 0;
@@ -440,7 +460,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = windowProc;
         wc.hInstance = module;
-        wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = windowClass;
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
             throw std::runtime_error("Could not register the native terminal window.");
@@ -469,16 +489,16 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     // Bold slots only contain real bold faces. Prefer the requested weight
     // across all three families before retrying in regular weight.
-    HFONT glyphFont(unsigned style, uint32_t cp) const
+    HFONT glyphFont(HDC dc, unsigned style, const VTermScreenCell& cell, std::wstring_view text, int pixels) const
     {
-        for (;;)
+        for (unsigned current = style; ; current &= ~1u)
         {
-            if (fonts[style].handle && fonts[style].covers(cp)) return fonts[style].handle;
+            if (fonts[current].covers(cell)) return fonts[current].handle;
             for (const auto& family : fallbackFonts)
-                if (family[style].handle && family[style].covers(cp)) return family[style].handle;
-            if (!(style & 1u)) return nullptr;
-            style &= ~1u;
+                if (family[current].covers(cell)) return family[current].handle;
+            if (!(current & 1u)) break;
         }
+        return systemFonts ? systemFonts->find(dc, cell.chars, text, style | (appearance.italic ? 2u : 0u), pixels) : nullptr;
     }
 
     HFONT font() const { return font(appearance.bold ? 1u : 0u); }
@@ -506,7 +526,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
         dpi = newDpi;
         destroyCaret();
-        const auto face = appearance.font.empty() ? L"Consolas" : appearance.font.c_str();
+        const auto face = appearance.font.c_str();
         // Convert the font size in hundredths of a Windows point to device pixels.
         const int height = -(std::max)(1, MulDiv(appearance.size100, static_cast<int>(dpi), 7200));
         // GDI can report weight 700 even for a synthesized face. Inspect the
@@ -518,12 +538,16 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             reinterpret_cast<IUnknown**>(factory.GetAddressOf()))))
             factory->GetGdiInterop(interop.GetAddressOf());
 
+        systemFonts.reset();
+        if (interop)
+            systemFonts = std::make_unique<TerminalFontFallback>(factory.Get(), interop.Get(), height, appearance.quality);
+
         const auto create = [&](const wchar_t* name, unsigned style, int width = 0) -> HFONT {
             const bool bold = (style & 1) != 0;
             const bool italic = appearance.italic || (style & 2) != 0;
             const auto handle = CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, appearance.quality,
-                DEFAULT_PITCH | FF_DONTCARE, name);
+                *name ? DEFAULT_PITCH | FF_DONTCARE : FIXED_PITCH | FF_MODERN, name);
             if (!handle || !bold) return handle;
             const auto previous = SelectObject(dc, handle);
             if (previous && previous != HGDI_ERROR)
@@ -558,7 +582,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             primary.handle = create(face, style);
             if (style && !primary.handle) continue;
             const auto previous = SelectObject(dc, font(style));
-            primary.readCoverage(dc);
+            primary.readCoverage(dc, interop.Get());
             if (!primary.ranges.empty())
             {
                 for (UINT cp = first; cp <= last; ++cp)
@@ -592,7 +616,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                 fallback.handle = create(name, style);
                 if (!fallback.handle) continue;
                 const auto previous = SelectObject(dc, fallback.handle);
-                fallback.readCoverage(dc);
+                fallback.readCoverage(dc, interop.Get());
 
                 // Keep the primary grid. Fit CJK fallback ink into a wide cell when
                 // the chosen primary face is narrower than the CJK face expects.
@@ -612,7 +636,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                             DeleteObject(fallback.handle);
                             fallback.handle = fitted;
                             fallback.ranges.clear();
-                            fallback.readCoverage(dc);
+                            fallback.readCoverage(dc, interop.Get());
                         }
                         else
                         {
@@ -1118,7 +1142,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                     length += appendGlyph(cp, text + length);
                 }
                 drawText(dc, {x(col), y, x(col + width), y + cellHeight},
-                    paint, text, static_cast<UINT>(length), nullptr, glyphFont(paint.font, base));
+                    paint, text, static_cast<UINT>(length), nullptr,
+                    glyphFont(dc, paint.font, cell, {text, length}, width * cellWidth));
             }
             col += width;
         }
@@ -1143,6 +1168,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             return;
         }
 
+        if (systemFonts) systemFonts->beginFrame(static_cast<size_t>(screen->rows()) * screen->cols());
         SetTextAlign(dc, TA_LEFT | TA_BASELINE | TA_NOUPDATECP);
         VTermColor defaultBackground{};
         defaultBackground.type = VTERM_COLOR_DEFAULT_BG;
