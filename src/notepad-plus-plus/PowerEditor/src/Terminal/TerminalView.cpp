@@ -6,6 +6,7 @@
 #include "TerminalPrediction.h"
 #include "TerminalScreen.h"
 
+#include <imm.h>
 #include <usp10.h>
 
 #include <algorithm>
@@ -301,7 +302,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
     bool terminating = false;
     bool replying = false;
     bool processing = false;
-    bool caretCreated = false;
+    int caretWidth = 0;
     bool caretShown = false;
 
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
@@ -369,6 +370,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         case WM_DPICHANGED_AFTERPARENT:
             arrange();
             return 0;
+        case WM_IME_SETCONTEXT:
+            // Focus can arrive before the asynchronous terminal initialization.
+            lp &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+            break;
         case WM_SETFOCUS:
             changeFocus(true);
             break;
@@ -404,6 +409,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         case WM_MOUSEHWHEEL:
         case WM_VSCROLL:
         case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
             stopPrediction();
             break;
         }
@@ -411,7 +417,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         LRESULT result = 0;
         if (!terminating && !failed && interaction && interaction->message(message, wp, lp, result))
         {
-            if (message == WM_VSCROLL || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+            if (message == WM_VSCROLL || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL ||
+                message == WM_IME_STARTCOMPOSITION || message == WM_IME_COMPOSITION || message == WM_IME_ENDCOMPOSITION)
                 updateCaret();
             return result;
         }
@@ -707,8 +714,9 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     void destroyCaret()
     {
-        if (caretCreated) DestroyCaret();
-        caretCreated = caretShown = false;
+        if (caretWidth) DestroyCaret();
+        caretWidth = 0;
+        caretShown = false;
     }
 
     int firstRow() const
@@ -718,8 +726,9 @@ struct TerminalView::State : std::enable_shared_from_this<State>
 
     void updateCaret()
     {
+        const auto* preedit = interaction ? interaction->preedit() : nullptr;
         if (terminating || !focused || !showing() || !ready || !screen || !interaction || failed ||
-            !screen->cursorVisible() ||
+            (!preedit && !screen->cursorVisible()) ||
             firstRow() != screen->history())
         {
             if (caretShown && hwnd) HideCaret(hwnd);
@@ -727,9 +736,10 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             return;
         }
         const auto cursor = screen->cursor();
-        const int col = std::clamp(prediction.visible() ? prediction.cursorColumn() : static_cast<int>(cursor.x),
-            0, screen->cols() - 1);
-        const int row = std::clamp(static_cast<int>(cursor.y), 0, screen->rows() - 1);
+        const int inputCol = preedit ? preedit->caretColumn :
+            (prediction.visible() ? prediction.cursorColumn() : static_cast<int>(cursor.x));
+        const int col = std::clamp(inputCol, 0, screen->cols() - 1);
+        const int row = std::clamp(preedit ? preedit->row : static_cast<int>(cursor.y), 0, screen->rows() - 1);
         const int x = static_cast<int>(grid.left) + col * cellWidth;
         const int y = static_cast<int>(grid.top) + row * cellHeight;
         if (x > grid.right - cellWidth || y > grid.bottom - cellHeight)
@@ -737,8 +747,13 @@ struct TerminalView::State : std::enable_shared_from_this<State>
             destroyCaret();
             return;
         }
-        if (!caretCreated) caretCreated = CreateCaret(hwnd, nullptr, cellWidth, cellHeight) != FALSE;
-        if (!caretCreated) return;
+        const int width = preedit ? 1 : cellWidth;
+        if (width != caretWidth)
+        {
+            destroyCaret();
+            if (!CreateCaret(hwnd, nullptr, width, cellHeight)) return;
+            caretWidth = width;
+        }
         SetCaretPos(x, y);
         if (!caretShown) caretShown = ShowCaret(hwnd) != FALSE;
     }
@@ -978,7 +993,7 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         }
     }
 
-    void paintRow(HDC dc, int row, int y, const RECT& dirty, bool preview) const
+    void paintRow(HDC dc, int row, int y, const RECT& dirty, bool preview, const TerminalPreedit* preedit) const
     {
         const auto x = [this](int col) { return grid.left + col * cellWidth; };
         std::array<wchar_t, textRunCapacity> run{};
@@ -1005,8 +1020,17 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         while (col < end)
         {
             if (ligatureRuns && col % textRunCapacity == 0) flush();
-            auto cell = screen->cell(row, col);
+            const bool composing = preedit && col >= preedit->column &&
+                static_cast<size_t>(col - preedit->column) < preedit->cells.size();
+            auto cell = composing ? preedit->cells[col - preedit->column] : screen->cell(row, col);
             if (preview) prediction.apply(col, cell);
+            if (preedit && cell.width == 2 && col + 1 == preedit->column)
+            {
+                // A wide glyph underneath must not consume the first preedit column.
+                cell.width = 1;
+                cell.chars[0] = L' ';
+                cell.chars[1] = 0;
+            }
             if (!cell.width)
             {
                 flush();
@@ -1014,8 +1038,8 @@ struct TerminalView::State : std::enable_shared_from_this<State>
                 continue;
             }
             const int width = std::clamp(static_cast<int>(cell.width), 1, cols - col);
-            const bool selected = interaction->selected(row, col) ||
-                (width > 1 && interaction->selected(row, col + 1));
+            const bool selected = !composing && (interaction->selected(row, col) ||
+                (width > 1 && interaction->selected(row, col + 1)));
             const auto paint = style(cell, selected);
             const uint32_t base = cell.chars[0];
             const auto& primary = primaryFont(paint.font);
@@ -1081,12 +1105,13 @@ struct TerminalView::State : std::enable_shared_from_this<State>
         const int topRow = firstRow();
         const int first = static_cast<int>(gridDirty.top - grid.top) / cellHeight;
         const int last = (std::min)(screen->rows(), static_cast<int>(gridDirty.bottom - grid.top - 1) / cellHeight + 1);
-        // Paint the preview through the regular renderer. Selection, copy,
-        // scrollback and the terminal model only ever read confirmed cells.
-        const int previewRow = focused && topRow == screen->history() && prediction.visible()
-            ? static_cast<int>(screen->cursor().y) : -1;
+        // Both previews use normal fonts and colors without changing copy or scrollback.
+        const bool live = focused && topRow == screen->history();
+        const auto* preedit = live ? interaction->preedit() : nullptr;
+        const int previewRow = live && !preedit && prediction.visible() ? static_cast<int>(screen->cursor().y) : -1;
         for (int row = first; row < last; ++row)
-            paintRow(dc, topRow + row, static_cast<int>(grid.top) + row * cellHeight, gridDirty, row == previewRow);
+            paintRow(dc, topRow + row, static_cast<int>(grid.top) + row * cellHeight, gridDirty,
+                row == previewRow, preedit && row == preedit->row ? preedit : nullptr);
 
         if (!focused && topRow == screen->history() && screen->cursorVisible())
         {

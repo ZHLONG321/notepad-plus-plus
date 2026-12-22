@@ -6,6 +6,14 @@ namespace terminal
 {
 struct ViewEvents;
 
+struct TerminalPreedit
+{
+    int row = 0; // live screen row
+    int column = 0;
+    int caretColumn = 0;
+    std::vector<VTermScreenCell> cells; // indexed by column relative to column above
+};
+
 class TerminalInteraction
 {
 public:
@@ -18,6 +26,7 @@ public:
     bool message(UINT msg, WPARAM wp, LPARAM lp, LRESULT& result);
     int firstRow() const; // absolute top displayed row
     bool selected(int row, int col) const; // selection or current search highlight
+    const TerminalPreedit* preedit() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> _impl;

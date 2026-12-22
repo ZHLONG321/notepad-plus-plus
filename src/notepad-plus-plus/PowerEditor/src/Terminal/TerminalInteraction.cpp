@@ -14,6 +14,8 @@
 
 #pragma comment(lib, "imm32.lib")
 
+extern "C" int vterm_unicode_width(uint32_t codepoint);
+
 namespace terminal
 {
 namespace
@@ -144,6 +146,56 @@ std::string clipboardText(HWND window)
     return result;
 }
 
+class ImeContext
+{
+public:
+    explicit ImeContext(HWND window) : _window(window), _context(ImmGetContext(window)) {}
+    ~ImeContext() { if (_context) ImmReleaseContext(_window, _context); }
+    ImeContext(const ImeContext&) = delete;
+    ImeContext& operator=(const ImeContext&) = delete;
+    HIMC get() const { return _context; }
+
+private:
+    HWND _window;
+    HIMC _context;
+};
+
+template <typename Buffer>
+std::optional<Buffer> imeBuffer(HIMC context, DWORD kind)
+{
+    constexpr auto unitSize = static_cast<LONG>(sizeof(typename Buffer::value_type));
+    const LONG bytes = ImmGetCompositionStringW(context, kind, nullptr, 0);
+    if (bytes < 0 || bytes % unitSize != 0)
+        return std::nullopt;
+    Buffer buffer;
+    buffer.resize(static_cast<size_t>(bytes / unitSize));
+    if (bytes > 0)
+    {
+        const LONG received = ImmGetCompositionStringW(context, kind, buffer.data(), static_cast<DWORD>(bytes));
+        if (received < 0 || received > bytes || received % unitSize != 0)
+            return std::nullopt;
+        buffer.resize(static_cast<size_t>(received / unitSize));
+    }
+    return buffer;
+}
+
+uint32_t imeCodepoint(std::wstring_view text, size_t& offset)
+{
+    const uint32_t first = text[offset++];
+    if (first < 0xd800 || first > 0xdfff)
+        return first;
+    if (first < 0xdc00 && offset < text.size())
+    {
+        const uint32_t second = text[offset];
+        if (second >= 0xdc00 && second <= 0xdfff)
+        {
+            ++offset;
+            return 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
+        }
+    }
+    return 0xfffd;
+}
+
 constexpr int searchEditId = 100;
 constexpr int findPreviousId = 101;
 constexpr int findNextId = 102;
@@ -163,6 +215,10 @@ struct TerminalInteraction::Impl
     bool alternate, follow = true;
     bool dark = false, miss = false, settingQuery = false;
     bool composing = false;
+    DWORD openCandidates = 0;
+    std::vector<VTermScreenCell> imeCells;
+    size_t imeCaret = 0;
+    TerminalPreedit preedit;
     wchar_t highSurrogate = 0;
     std::optional<Selection> selection, match;
     Position anchor{};
@@ -220,6 +276,7 @@ struct TerminalInteraction::Impl
         if (old != viewRow)
         {
             updateScroll();
+            placeIme();
             repaint();
         }
     }
@@ -835,26 +892,171 @@ struct TerminalInteraction::Impl
         return active;
     }
 
+    void clearPreedit()
+    {
+        if (!preedit.cells.empty())
+            repaint();
+        preedit.cells.clear();
+        imeCells.clear();
+        imeCaret = 0;
+    }
+
+    void endComposition()
+    {
+        clearPreedit();
+        composing = false;
+        openCandidates = 0;
+    }
+
+    void setPreedit(std::wstring_view text, const std::vector<BYTE>& attributes, LONG caret)
+    {
+        imeCells.clear();
+        imeCaret = 0;
+        const size_t caretOffset = caret < 0 ? text.size() : static_cast<size_t>(caret);
+        for (size_t offset = 0; offset < text.size();)
+        {
+            const size_t start = offset;
+            const uint32_t value = imeCodepoint(text, offset);
+            const int columns = vterm_unicode_width(value);
+            if (columns < 0)
+                continue;
+            if (columns == 0 && !imeCells.empty())
+            {
+                const size_t base = imeCells.size() - (imeCells.back().width == 0 ? 2 : 1);
+                auto& chars = imeCells[base].chars;
+                const auto free = std::find(std::begin(chars), std::end(chars), 0u);
+                if (free != std::end(chars))
+                    *free = value;
+            }
+            else
+            {
+                const BYTE attribute = start < attributes.size() ? attributes[start] : ATTR_INPUT;
+                VTermScreenCell cell{};
+                cell.chars[0] = columns == 0 ? 0x25ccu : value;
+                if (columns == 0)
+                    cell.chars[1] = value;
+                cell.width = static_cast<char>((std::max)(1, columns));
+                cell.fg.type = VTERM_COLOR_DEFAULT_FG;
+                cell.bg.type = VTERM_COLOR_DEFAULT_BG;
+                cell.attrs.reverse = attribute == ATTR_TARGET_CONVERTED || attribute == ATTR_TARGET_NOTCONVERTED;
+                cell.attrs.underline = attribute == ATTR_INPUT_ERROR ? VTERM_UNDERLINE_DOUBLE : VTERM_UNDERLINE_SINGLE;
+                imeCells.push_back(cell);
+                if (columns == 2)
+                    imeCells.push_back({});
+            }
+            if (start < caretOffset)
+                imeCaret = imeCells.size();
+        }
+        placeIme();
+        repaint();
+    }
+
     void placeIme()
     {
-        if (!composing)
+        if (!composing || GetFocus() != window || firstRow() != screen.history())
             return;
-        if (auto context = ImmGetContext(window))
+        const auto cursor = screen.cursor();
+        const int cols = screen.cols();
+        const int cursorColumn = std::clamp(static_cast<int>(cursor.x), 0, cols - 1);
+        preedit.row = std::clamp(static_cast<int>(cursor.y), 0, screen.rows() - 1);
+        preedit.column = preedit.caretColumn = cursorColumn;
+
+        const auto capacity = static_cast<size_t>(cols);
+        const auto length = imeCells.size();
+        size_t start = 0;
+        if (length > capacity && imeCaret >= capacity)
+            start = (std::min)(imeCaret - capacity + 1, length - capacity);
+        if (start < length && imeCells[start].width == 0)
+            ++start;
+        size_t end = (std::min)(length, start + capacity);
+        if (end > start && end < length && imeCells[end].width == 0)
+            --end;
+        preedit.cells.assign(imeCells.begin() + start, imeCells.begin() + end);
+        const int span = static_cast<int>(end - start);
+        if (span)
         {
-            const auto cursor = screen.cursor();
-            const LONG x = left + cursor.x * width;
-            const LONG y = top + (screen.history() + cursor.y - firstRow()) * height;
-            COMPOSITIONFORM composition{};
-            composition.dwStyle = CFS_POINT;
-            composition.ptCurrentPos = {x, y};
-            ImmSetCompositionWindow(context, &composition);
-            CANDIDATEFORM candidate{};
-            candidate.dwStyle = CFS_EXCLUDE;
-            candidate.ptCurrentPos = {x, y + height};
-            candidate.rcArea = {x, y, x + width, y + height};
-            ImmSetCandidateWindow(context, &candidate);
-            ImmReleaseContext(window, context);
+            // Shift left at the right edge so a candidate remains visible without splitting a wide cell.
+            preedit.column = (std::min)(cursorColumn, cols - span);
+            const auto relativeCaret = std::clamp(imeCaret, start, end) - start;
+            preedit.caretColumn = (std::min)(cols - 1, preedit.column + static_cast<int>(relativeCaret));
         }
+
+        const ImeContext context(window);
+        if (!context.get())
+            return;
+        const LONG x = left + preedit.caretColumn * width;
+        const LONG y = top + preedit.row * height;
+        CANDIDATEFORM candidate{};
+        candidate.dwStyle = CFS_EXCLUDE;
+        candidate.ptCurrentPos = {x, y + height};
+        candidate.rcArea = {left + preedit.column * width, y,
+            left + (preedit.column + (std::max)(1, span)) * width, y + height};
+        const DWORD indices = openCandidates ? openCandidates : 1;
+        for (DWORD index = 0; index < 32; ++index)
+        {
+            if (indices & (DWORD{1} << index))
+            {
+                candidate.dwIndex = index;
+                ImmSetCandidateWindow(context.get(), &candidate);
+            }
+        }
+    }
+
+    bool updateComposition(WPARAM unit, LPARAM flags)
+    {
+        constexpr LPARAM updates = GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS | GCS_COMPCLAUSE | CS_INSERTCHAR;
+        if (!flags)
+        {
+            endComposition();
+            return true;
+        }
+        if (GetFocus() != window)
+            return true;
+
+        std::optional<std::wstring> committed, current;
+        std::vector<BYTE> attributes;
+        LONG caret = -1;
+        {
+            const ImeContext context(window);
+            if (!context.get())
+                return false;
+            if (flags & GCS_RESULTSTR)
+                committed = imeBuffer<std::wstring>(context.get(), GCS_RESULTSTR);
+            if (flags & updates)
+            {
+                current = imeBuffer<std::wstring>(context.get(), GCS_COMPSTR);
+                if ((flags & CS_INSERTCHAR) && (!current || current->empty()) && unit <= 0xffff)
+                    current.emplace(1, static_cast<wchar_t>(unit));
+                if (current && !current->empty())
+                {
+                    if (auto read = imeBuffer<std::vector<BYTE>>(context.get(), GCS_COMPATTR))
+                        attributes = std::move(*read);
+                    caret = (flags & CS_NOMOVECARET) ? 0 :
+                        ImmGetCompositionStringW(context.get(), GCS_CURSORPOS, nullptr, 0);
+                }
+            }
+        }
+
+        if (flags & GCS_RESULTSTR)
+        {
+            clearPreedit();
+            if (!committed)
+                return false;
+            if (!committed->empty())
+            {
+                highSurrogate = 0;
+                beforeInput();
+                for (size_t offset = 0; offset < committed->size();)
+                    screen.character(imeCodepoint(*committed, offset), VTERM_MOD_NONE);
+            }
+        }
+        if (current)
+        {
+            composing = true;
+            scrollTo(screen.history());
+            setPreedit(*current, attributes, caret);
+        }
+        return true;
     }
 
     void codepoint(unsigned value, bool alt)
@@ -997,17 +1199,36 @@ struct TerminalInteraction::Impl
             else if (wp <= 0x10ffff && (wp < 0xd800 || wp > 0xdfff))
                 codepoint(static_cast<unsigned>(wp), false);
             return true;
+        case WM_IME_SETCONTEXT:
+            if (!wp)
+                endComposition();
+            return false;
         case WM_IME_STARTCOMPOSITION:
+            endComposition();
+            highSurrogate = 0;
             composing = true;
             scrollTo(screen.history());
             placeIme();
-            return false;
+            return true;
+        case WM_IME_COMPOSITION:
+            // Default processing would deliver another character message for a result we consume here.
+            return updateComposition(wp, lp);
         case WM_IME_ENDCOMPOSITION:
-            composing = false;
+            endComposition();
+            result = DefWindowProcW(window, msg, wp, lp);
+            return true;
+        case WM_IME_NOTIFY:
+            if (wp == IMN_OPENCANDIDATE)
+            {
+                openCandidates |= static_cast<DWORD>(lp);
+                placeIme();
+            }
+            else if (wp == IMN_CLOSECANDIDATE)
+                openCandidates &= ~static_cast<DWORD>(lp);
             return false;
         case WM_KILLFOCUS:
             highSurrogate = 0;
-            composing = false;
+            endComposition();
             return false;
         case WM_GETDLGCODE:
             result = DLGC_WANTALLKEYS | DLGC_WANTCHARS;
@@ -1163,6 +1384,13 @@ bool TerminalInteraction::translate(MSG& msg)
 bool TerminalInteraction::message(UINT msg, WPARAM wp, LPARAM lp, LRESULT& result)
 {
     return _impl->message(msg, wp, lp, result);
+}
+
+const TerminalPreedit* TerminalInteraction::preedit() const
+{
+    if (!_impl->composing || _impl->preedit.cells.empty() || _impl->firstRow() != _impl->screen.history())
+        return nullptr;
+    return &_impl->preedit;
 }
 
 int TerminalInteraction::firstRow() const
