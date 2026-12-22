@@ -73,7 +73,8 @@ class TerminalPrediction
     {
         struct Binding { std::string_view bytes; Key key; };
         static constexpr Binding bindings[] = {
-            { "\x7f", Key::backspace }, { "\b", Key::backspace },
+            // BS is shared by Ctrl+Backspace and Ctrl+H. Wait for the actual edit.
+            { "\x7f", Key::backspace },
             { "\x1b[3~", Key::erase },
             { "\x1b[D", Key::left }, { "\x1bOD", Key::left },
             { "\x1b[C", Key::right }, { "\x1bOC", Key::right },

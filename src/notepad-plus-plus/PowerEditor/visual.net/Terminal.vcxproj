@@ -117,6 +117,35 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="DeployTerminalAssets" AfterTargets="Build">
+    <PropertyGroup>
+      <_TerminalConPtyArch Condition="'$(Platform)'=='Win32'">x86</_TerminalConPtyArch>
+      <_TerminalConPtyArch Condition="'$(Platform)'=='x64'">x64</_TerminalConPtyArch>
+      <_TerminalConPtyArch Condition="'$(Platform)'=='ARM64'">arm64</_TerminalConPtyArch>
+      <_TerminalConPtyVersion>1.25.261218001</_TerminalConPtyVersion>
+      <_TerminalConPtyPackageName>microsoft.windows.console.conpty.$(_TerminalConPtyVersion).nupkg</_TerminalConPtyPackageName>
+      <_TerminalConPtyDir>$(IntDir)ConPTY\$(_TerminalConPtyVersion)\</_TerminalConPtyDir>
+      <!-- The Win32 IntDir is outside the project's ignored Debug and Release directories. -->
+      <_TerminalConPtyDir Condition="'$(Platform)'=='Win32'">$(MSBuildThisFileDirectory)$(Configuration)\Terminal\ConPTY\$(_TerminalConPtyVersion)\</_TerminalConPtyDir>
+      <_TerminalConPtyArchive>$(_TerminalConPtyDir)$(_TerminalConPtyPackageName)</_TerminalConPtyArchive>
+      <_TerminalConPtyDll>runtimes\win-$(_TerminalConPtyArch)\native\conpty.dll</_TerminalConPtyDll>
+      <_TerminalConPtyHost>build\native\runtimes\$(_TerminalConPtyArch)\OpenConsole.exe</_TerminalConPtyHost>
+    </PropertyGroup>
+    <Error Condition="'$(_TerminalConPtyArch)'==''" Text="No ConPTY package architecture is defined for $(Platform)." />
+    <DownloadFile Condition="!Exists('$(_TerminalConPtyArchive)')"
+                  SourceUrl="https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/$(_TerminalConPtyVersion)/$(_TerminalConPtyPackageName)"
+                  DestinationFolder="$(_TerminalConPtyDir)" DestinationFileName="$(_TerminalConPtyPackageName)" />
+    <GetFileHash Files="$(_TerminalConPtyArchive)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_TerminalConPtySha256" />
+    </GetFileHash>
+    <Error Condition="'$(_TerminalConPtySha256)'!='86e2d70f26646b6d717471d31d3c66651de9c2d96fd3e893a798e1682c9054ed'"
+           Text="The ConPTY package failed SHA-256 verification at $(_TerminalConPtyArchive)." />
+    <Unzip SourceFiles="$(_TerminalConPtyArchive)" DestinationFolder="$(_TerminalConPtyDir)"
+           Include="$(_TerminalConPtyDll);$(_TerminalConPtyHost)" />
+    <Error Condition="!Exists('$(_TerminalConPtyDir)$(_TerminalConPtyDll)') Or !Exists('$(_TerminalConPtyDir)$(_TerminalConPtyHost)')"
+           Text="The ConPTY package did not extract the required $(_TerminalConPtyArch) DLL and console host." />
+    <Copy SourceFiles="$(_TerminalConPtyDir)$(_TerminalConPtyDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(_TerminalConPtyDir)$(_TerminalConPtyHost)" DestinationFolder="$(OutDir)$(_TerminalConPtyArch)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\src\Terminal\conpty.LICENSE.txt" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="..\src\Terminal\libvterm\LICENSE" DestinationFiles="$(OutDir)libvterm.LICENSE.txt" SkipUnchangedFiles="true" />
     <Copy SourceFiles="..\src\Terminal\terminal_status.py" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

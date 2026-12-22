@@ -53,6 +53,128 @@ private:
 	HANDLE _handle;
 };
 
+struct ConsoleBackend
+{
+	decltype(&::CreatePseudoConsole) create;
+	decltype(&::ResizePseudoConsole) resize;
+	decltype(&::ClosePseudoConsole) close;
+};
+
+bool supportsBundledConsole()
+{
+	using GetVersion = LONG (WINAPI*)(OSVERSIONINFOW*);
+	const auto query = reinterpret_cast<GetVersion>(
+		::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+	OSVERSIONINFOW version{};
+	version.dwOSVersionInfoSize = sizeof(version);
+	return query && query(&version) == 0 &&
+		(version.dwMajorVersion > 10 || (version.dwMajorVersion == 10 && version.dwBuildNumber >= 19041));
+}
+
+USHORT nativeConsoleMachine()
+{
+	using GetProcessMachines = BOOL (WINAPI*)(HANDLE, USHORT*, USHORT*);
+	const auto query = reinterpret_cast<GetProcessMachines>(
+		::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2"));
+	USHORT process = 0, native = 0;
+	return query && query(::GetCurrentProcess(), &process, &native) ? native : 0;
+}
+
+std::wstring terminalModuleDirectory()
+{
+	static const wchar_t moduleAddress = 0;
+	HMODULE self = nullptr;
+	if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		&moduleAddress, &self))
+		return {};
+
+	std::wstring path(MAX_PATH, L'\0');
+	constexpr size_t maxPath = 32768;
+	for (;;)
+	{
+		const DWORD length = ::GetModuleFileNameW(self, path.data(), static_cast<DWORD>(path.size()));
+		if (!length) return {};
+		if (length < path.size())
+		{
+			const auto slash = path.rfind(L'\\', length - 1);
+			if (slash == std::wstring::npos) return {};
+			path.resize(slash + 1);
+			return path;
+		}
+		if (path.size() == maxPath) return {};
+		path.resize((std::min)(path.size() * 2, maxPath));
+	}
+}
+
+bool isNativeConsoleHost(const std::wstring& path, USHORT machine)
+{
+	const HANDLE opened = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (opened == INVALID_HANDLE_VALUE) return false;
+	const Handle file(opened);
+
+	IMAGE_DOS_HEADER dos{};
+	DWORD bytes = 0;
+	if (!::ReadFile(file.get(), &dos, sizeof(dos), &bytes, nullptr) || bytes != sizeof(dos) ||
+		dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)))
+		return false;
+
+	LARGE_INTEGER offset{};
+	offset.QuadPart = dos.e_lfanew;
+	struct { DWORD signature; IMAGE_FILE_HEADER header; } pe{};
+	return ::SetFilePointerEx(file.get(), offset, nullptr, FILE_BEGIN) &&
+		::ReadFile(file.get(), &pe, sizeof(pe), &bytes, nullptr) && bytes == sizeof(pe) &&
+		pe.signature == IMAGE_NT_SIGNATURE && pe.header.Machine == machine &&
+		(pe.header.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) && !(pe.header.Characteristics & IMAGE_FILE_DLL);
+}
+
+ConsoleBackend loadConsoleBackend()
+{
+	const ConsoleBackend inbox{::CreatePseudoConsole, ::ResizePseudoConsole, ::ClosePseudoConsole};
+	if (!supportsBundledConsole()) return inbox;
+
+	const USHORT machine = nativeConsoleMachine();
+	const wchar_t* hostFolder = nullptr;
+	switch (machine)
+	{
+	case IMAGE_FILE_MACHINE_I386: hostFolder = L"x86\\"; break;
+	case IMAGE_FILE_MACHINE_AMD64: hostFolder = L"x64\\"; break;
+	case IMAGE_FILE_MACHINE_ARM64: hostFolder = L"arm64\\"; break;
+	default: return inbox;
+	}
+	const auto directory = terminalModuleDirectory();
+	if (directory.empty()) return inbox;
+
+	// The shim looks beside itself before checking the native architecture folder.
+	const auto flatHost = directory + L"OpenConsole.exe";
+	if (::GetFileAttributesW(flatHost.c_str()) != INVALID_FILE_ATTRIBUTES) return inbox;
+	const DWORD flatHostError = ::GetLastError();
+	if (flatHostError != ERROR_FILE_NOT_FOUND && flatHostError != ERROR_PATH_NOT_FOUND) return inbox;
+	if (!isNativeConsoleHost(directory + hostFolder + L"OpenConsole.exe", machine)) return inbox;
+
+	const auto dllPath = directory + L"conpty.dll";
+	const HMODULE bundled = ::LoadLibraryExW(dllPath.c_str(), nullptr,
+		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!bundled) return inbox;
+
+	const ConsoleBackend api{
+		reinterpret_cast<decltype(ConsoleBackend::create)>(::GetProcAddress(bundled, "ConptyCreatePseudoConsole")),
+		reinterpret_cast<decltype(ConsoleBackend::resize)>(::GetProcAddress(bundled, "ConptyResizePseudoConsole")),
+		reinterpret_cast<decltype(ConsoleBackend::close)>(::GetProcAddress(bundled, "ConptyClosePseudoConsole"))
+	};
+	if (api.create && api.resize && api.close)
+		return api; // Detached coordinator threads may use the DLL until process exit.
+
+	::FreeLibrary(bundled);
+	return inbox;
+}
+
+const ConsoleBackend& consoleBackend()
+{
+	static const auto backend = loadConsoleBackend();
+	return backend;
+}
+
 struct Failure
 {
 	const char* operation;
@@ -334,6 +456,7 @@ struct Pty::State
 		Handle input, output, consoleInput, consoleOutput, process, primaryThread;
 		Handle job;
 		HPCON console = nullptr;
+		const ConsoleBackend* backend = nullptr;
 		std::thread reader, writer;
 		DWORD readError = 0, writeError = 0, exitCode = 0;
 		Failure failure{};
@@ -353,7 +476,8 @@ struct Pty::State
 			auto variables = environmentBlock(environment);
 			check(::CreatePipe(consoleInput.receive(), input.receive(), nullptr, 0), "create input pipe");
 			check(::CreatePipe(output.receive(), consoleOutput.receive(), nullptr, 0), "create output pipe");
-			const HRESULT created = ::CreatePseudoConsole(initialSize, consoleInput.get(), consoleOutput.get(), 0, &console);
+			backend = &consoleBackend();
+			const HRESULT created = backend->create(initialSize, consoleInput.get(), consoleOutput.get(), 0, &console);
 			if (FAILED(created)) throw Failure{"create pseudoconsole", static_cast<DWORD>(created)};
 
 			// The reader owns the pipe so that a read or queue failure closes
@@ -400,7 +524,7 @@ struct Pty::State
 								std::lock_guard lock(mutex);
 								size = desiredSize;
 							}
-							const HRESULT resized = ::ResizePseudoConsole(console, size);
+							const HRESULT resized = backend->resize(console, size);
 							if (FAILED(resized))
 							{
 								const auto message = errorText({"resize pseudoconsole", static_cast<DWORD>(resized)});
@@ -450,7 +574,7 @@ struct Pty::State
 		// Win10 ClosePseudoConsole waits. Leave the read worker draining while
 		// it closes, or close the read end first when no reader could be started.
 		if (!reader.joinable()) output.reset();
-		if (console) ::ClosePseudoConsole(console);
+		if (console) backend->close(console);
 		if (reader.joinable())
 		{
 			setPhase(PtyPhase::joiningReader);

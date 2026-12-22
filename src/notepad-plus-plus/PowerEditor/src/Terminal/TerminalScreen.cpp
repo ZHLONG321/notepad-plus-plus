@@ -452,6 +452,13 @@ std::wstring TerminalScreen::text(int row, std::vector<int>* columns) const
 
 void TerminalScreen::key(VTermKey key, VTermModifier mods)
 {
+    // Use the legacy VT pair understood by ConPTY and JediTerm: DEL for
+    // Backspace and BS for Ctrl+Backspace. The shell owns the edit.
+    if (key == VTERM_KEY_BACKSPACE && mods == VTERM_MOD_CTRL)
+    {
+        _impl->transmit("\b", 1);
+        return;
+    }
     vterm_keyboard_key(_impl->vt.get(), key, mods);
 }
 

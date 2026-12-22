@@ -29,7 +29,7 @@
 
 ## 构建与运行
 
-DESKTOP 的 Release x64 便携版使用主程序 `220f2ae8` 和原生终端插件 `6ef2255d`。
+DESKTOP 的 Release x64 便携版使用主程序 `220f2ae8` 和原生终端插件 `769daf2f`。
 
 标签右键里的 Split Right 和 Split Down 作用于当前标签组。组内有多个标签时移出当前标签，只有一个时在两组显示同一文档。把标签拖到已有组可移动，按住 Ctrl 拖动可在两组查看同一文档。会话沿用 mainView 和 subView，另存分栏方向、比例、标签归属和选中项。旧插件仍使用主、副两个编辑器句柄。
 
@@ -47,9 +47,9 @@ DESKTOP 的 Release x64 便携版使用主程序 `220f2ae8` 和原生终端插�
 
 在主程序 `3223a6c2` 上，普通编辑器和终端内使用 `Ctrl+Shift+P` 均能打开会话选择菜单，编辑器内容和终端输入未受影响。`Alt+F12` 已验证创建终端、返回编辑器以及切回同一终端。已核对终端数量为 0、1、2 时改名和切换命令的状态。便携版正常退出后菜单绑定仍保留。
 
-`feature/terminal-tabs` 在 Git 工作区分支的文档页面接口上增加可选的标签重命名回调。用 `PowerEditor/visual.net/notepadPlus.sln` 构建 Release x64。使用 Visual Studio 2022 的 v143 工具集和 Windows SDK 10.0.22621.0。终端项目将随源码提供的 libvterm 0.3.3 静态编入 `Terminal.dll`，通过 Win32 子窗口绘制。隐藏标签释放绘图缓存，继续接收命令输出。部署时连同 `libvterm.LICENSE.txt` 和 `terminal_status.py` 复制整个 `plugins/Terminal` 目录。
+`feature/terminal-tabs` 在 Git 工作区分支的文档页面接口上增加可选的标签重命名回调。用 `PowerEditor/visual.net/notepadPlus.sln` 构建 Release x64。使用 Visual Studio 2022 的 v143 工具集和 Windows SDK 10.0.22621.0。终端项目将随源码提供的 libvterm 0.3.3 静态编入 `Terminal.dll`，通过 Win32 子窗口绘制。隐藏标签释放绘图缓存，继续接收命令输出。首次构建从 NuGet 获取并校验 Microsoft.Windows.Console.ConPTY 1.25.261218001。部署时复制整个 `plugins/Terminal` 目录。x64 版包括 `Terminal.dll`、`conpty.dll`、`x64/OpenConsole.exe`、`conpty.LICENSE.txt`、`libvterm.LICENSE.txt` 和 `terminal_status.py`，保留架构子目录。
 
-终端用 Windows ConPTY 启动本地命令行或系统 OpenSSH。设置位于 Notepad++ 插件配置目录的 `terminal-profiles.xml`。本地参数和环境变量按文本保存，SSH 密码和私钥口令由 OpenSSH 交互询问。标签会话只保存配置标识和标题，选中时再启动对应进程。
+本地命令行和系统 OpenSSH 通过同一套 Windows ConPTY 启动。Windows 10 内部版本 19041 起优先加载随插件提供的组件。系统版本更早、找不到匹配的组件或无法加载时使用系统控制台。普通退格发送 DEL，Ctrl+Backspace 发送 BS，由命令行决定删除范围。旧版系统控制台可能将两者都按单个字符处理。设置位于 Notepad++ 插件配置目录的 `terminal-profiles.xml`。本地参数和环境变量按文本保存，SSH 密码和私钥口令由 OpenSSH 交互询问。标签会话只保存配置标识和标题，选中时再启动对应进程。
 
 原生版在隔离桌面用模拟按键验证了 `Ctrl+Shift+P`、`Alt+F12`、历史命令、`Ctrl+F` 和 `Esc`。两个分栏各运行一个 CMD，右栏退出后左栏仍可输入。调整窗口大小后子进程报告的行列数随之改变。CMD 使用 UTF-8 时中文和表情输出正常，输入表情时提交前的回显可能出现方框。Windows 子进程会继承启动器的 Ctrl+C 忽略状态。隔离测试中，启动器恢复正常处理后，前台 Python 收到 `CTRL_C_EVENT` 和 `KeyboardInterrupt`。开启忽略后同一测试超时。独立 ConPTY 对照结果一致。
 
